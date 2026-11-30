@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api.ts';
 import { TOAST_EVENT } from './approve.ts';
 import { FilterBar } from './components/FilterBar.tsx';
@@ -21,6 +21,7 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { ReleaseBoard } from './views/Release.tsx';
 import { syncSummary } from './state/sync.ts';
 import { TalentBoard } from './views/Talent.tsx';
+import { useBoardEnabled } from './state/boards.ts';
 import { TeamHeader } from './components/TeamHeader.tsx';
 import { ViewNav, type ViewGroup } from './components/ViewNav.tsx';
 import { TeamColorProvider } from './components/TeamColor.tsx';
@@ -43,6 +44,10 @@ const VIEW_MENU_LABEL: Partial<Record<View, string>> = { longleave: 'Long Leave'
 
 export default function App() {
   const ui = useUi();
+  // the Talent Grid (9-box) is opt-in: Settings → Boards
+  const talentOn = useBoardEnabled('talent');
+  const groups = useMemo(() => (talentOn ? VIEW_GROUPS : VIEW_GROUPS.filter((g) => !g.views.some((v) => v.id === 'talent'))), [talentOn]);
+  useEffect(() => { if (!talentOn && ui.view === 'talent') setState({ view: 'dashboard' }); }, [talentOn, ui.view]);
   const theme = useTheme();
   const themeInfo = THEMES.find((t) => t.id === theme)!;
   const [status, setStatus] = useState<Status | null>(null);
@@ -169,7 +174,7 @@ export default function App() {
   }, [refreshStatus]);
 
   // menu bar item: people out today + quick actions
-  useTray(status, dataVersion, { sync: () => void syncNow(), settings: () => setSheet('settings') }, VIEW_GROUPS);
+  useTray(status, dataVersion, { sync: () => void syncNow(), settings: () => setSheet('settings') }, groups);
 
   const doExport = useCallback(async (kind: 'csv' | 'xlsx') => {
     const { filters, sort } = getState();
@@ -210,7 +215,7 @@ export default function App() {
       ] },
       { role: 'edit' },
       // one menu per board category, between Edit and View
-      ...VIEW_GROUPS.map((g) => ({
+      ...groups.map((g) => ({
         title: g.title,
         items: g.views.map((v) => ({ id: 'view:' + v.id, label: (VIEW_MENU_LABEL[v.id] ?? v.label) + (ui.view === v.id ? '  ✓' : ''), key: VIEW_KEYS[v.id], enabled: configured })),
       })),
@@ -233,7 +238,7 @@ export default function App() {
         ...(views.length ? [{ separator: true }, ...views.map((v) => ({ id: 'saved:' + v.name, label: v.name, enabled: configured }))] : []),
       ] },
     ]);
-  }, [views, status?.configured, status?.teams, status?.selected, theme, ui.view]);
+  }, [views, status?.configured, status?.teams, status?.selected, theme, ui.view, groups]);
 
   useEffect(() => {
     const off = tiny.menu.on((id: string) => {
@@ -296,7 +301,7 @@ export default function App() {
             onColor={async (id, c) => { try { await api.setTeamColor(id, c); await refreshStatus(); } catch (e: any) { setToast({ text: String(e?.message ?? e) }); } }} />
           {status.demo && <span className="tag demo">demo data</span>}
         </div>
-        <ViewNav groups={VIEW_GROUPS} view={ui.view} onPick={(v) => setState({ view: v })}
+        <ViewNav groups={groups} view={ui.view} onPick={(v) => setState({ view: v })}
           badge={(id) => id === 'projects' && offTrack > 0 ? <span className="band red tab-count" title="Projects off track">{offTrack}</span> : null} />
         <span className={'sync-state small' + (status.lastError || status.jira.errors.length ? ' warn-text' : ' muted')} title={sync.lines.join('\n')}>
           {sync.label}
@@ -351,7 +356,7 @@ export default function App() {
             {ui.view === 'projects' && <ProjectHealthView version={dataVersion} onRed={setOffTrack} />}
             {ui.view === 'people' && <PeopleView version={dataVersion} />}
             {ui.view === 'release' && <ReleaseBoard version={dataVersion} />}
-            {ui.view === 'talent' && <TalentBoard version={dataVersion} />}
+            {ui.view === 'talent' && talentOn && <TalentBoard version={dataVersion} />}
             {ui.view === 'overview' && <OverviewView version={dataVersion} onOpenProject={() => setState({ view: 'projects' })} />}
             </ErrorBoundary>
           </main>
