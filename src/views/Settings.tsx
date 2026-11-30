@@ -6,6 +6,7 @@ import { fmtAgo } from '../format.ts';
 import { ColorPicker, TeamGroup, TeamTag } from '../components/TeamColor.tsx';
 import { groupByTeam, useTeamOrder } from '../teamColors.ts';
 import { Select } from '../components/Select.tsx';
+import { setBoardEnabled, useBoardEnabled } from '../state/boards.ts';
 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -135,6 +136,8 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
           {!draft.people.length && <div className="muted small">People appear here after the first sync.</div>}
         </section>
 
+        <BoardsSection />
+
         <section>
           <h3>Overlap alerts</h3>
           <div className="row wrap">
@@ -247,6 +250,20 @@ function JiraSection() {
         {st?.configured && <button type="button" className="link" onClick={async () => { setSt(await api.clearJira()); setMsg('Disconnected.'); }}>Disconnect</button>}
       </div>
       <p className="muted small">{st?.configured ? `Connected to ${st.site}.` : 'Not connected.'} Estimates are read in 6-hour days. {msg}</p>
+    </section>
+  );
+}
+
+/** optional boards: hidden until turned on here (per viewer, applied at once) */
+function BoardsSection() {
+  const talent = useBoardEnabled('talent');
+  return (
+    <section>
+      <h3>Boards <span className="muted small">— optional boards, hidden until you turn them on (only on this Mac, applies at once)</span></h3>
+      <label className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
+        <input type="checkbox" checked={talent} onChange={(e) => setBoardEnabled('talent', e.target.checked)} />
+        <span><b>Talent Grid</b> <span className="muted small">— the 9-box performance × potential grid for your direct reports. Turning it off only hides it; ratings are kept.</span></span>
+      </label>
     </section>
   );
 }

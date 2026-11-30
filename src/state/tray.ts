@@ -327,5 +327,5 @@ export function useTray(status: Status | null, dataVersion: number, actions: Tra
     });
     return () => { stale = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [configured, dataVersion, status?.syncing, status?.selected, status?.teams, status?.lastSyncAt]);
+  }, [configured, dataVersion, status?.syncing, status?.selected, status?.teams, status?.lastSyncAt, groups]);
 }
