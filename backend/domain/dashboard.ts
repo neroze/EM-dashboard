@@ -30,7 +30,7 @@ export interface Ranked {
 }
 /** one working day of the month: distinct people away, days by type */
 export interface DailyPoint { day: string; people: number; byType: Record<string, number> }
-export interface DashSection { today: DashPeriod; nextWeek: DashPeriod; month: DashPeriod; sameDay: SameDay[]; ranking: Ranked[]; daily: DailyPoint[] }
+export interface DashSection { today: DashPeriod; week: DashPeriod; nextWeek: DashPeriod; month: DashPeriod; sameDay: SameDay[]; ranking: Ranked[]; daily: DailyPoint[] }
 export type SprintRole = 'previous' | 'current' | 'next' | 'upcoming';
 export interface SprintPerson {
   employeeId: string; person: string; team: string;
@@ -49,6 +49,7 @@ export interface SprintDef { name: string; startDate: string; endDate: string }
 
 export interface Dashboard {
   today: string;
+  week: { from: string; to: string };
   nextWeek: { from: string; to: string };
   month: { from: string; to: string };
   leave: DashSection;
@@ -58,6 +59,56 @@ export interface Dashboard {
   types: string[];
   /** leave (not WFH) per sprint: previous, current, next and the one after */
   sprints: SprintLeave[];
+  /** leave applied for on days whose WFH is already approved, from the start of
+   *  this week / month (so the widgets can mark past days) to 6 weeks out;
+   *  upcomingClashes() keeps today onwards for the alert and the menu bar */
+  wfhConflicts?: WfhConflict[];
+}
+
+/** a leave request that lands on days the person's WFH is already approved for:
+ *  the WFH should be cancelled or the leave questioned. Dates and status only —
+ *  never the leave type. */
+export interface WfhConflict {
+  employeeId: string; person: string; team: string;
+  leaveId: string; leaveStatus: 'planned' | 'draft'; url?: string;
+  /** the whole leave request's dates (the clash may be only part of it) */
+  leaveFrom: string; leaveTo: string;
+  wfhId: string; wfhUrl?: string; wfhFrom: string; wfhTo: string;
+  /** the overlapping days, sorted */
+  days: string[];
+}
+
+export const WFH_CONFLICT_WEEKS = 6;
+
+/** the clashes still ahead: days before today dropped, emptied entries removed */
+export function upcomingClashes(list: WfhConflict[] | undefined, today: string): WfhConflict[] {
+  return (list ?? []).map((c) => ({ ...c, days: c.days.filter((d) => d >= today) })).filter((c) => c.days.length > 0);
+}
+
+/** approved WFH days that also carry a pending or approved leave request, from
+ *  `from` to `to`; one entry per leave request, most urgent (earliest) first */
+export function wfhConflicts(recs: DashRecord[], days: DashDay[], from: string, to: string): WfhConflict[] {
+  const byId = new Map(recs.map((r) => [r.id, r]));
+  const wfhOn = new Map<string, string>(); // employee|day → approved WFH request id
+  for (const d of days) {
+    const r = byId.get(d.requestId);
+    if (!r || d.day < from || d.day > to || r.status !== 'planned' || !isWfhType(r.typeName)) continue;
+    wfhOn.set(d.employeeId + '|' + d.day, r.id);
+  }
+  const out = new Map<string, WfhConflict>();
+  for (const d of days) {
+    const r = byId.get(d.requestId);
+    if (!r || d.day < from || d.day > to || isWfhType(r.typeName) || (r.status !== 'planned' && r.status !== 'draft')) continue;
+    const wfhId = wfhOn.get(d.employeeId + '|' + d.day);
+    if (!wfhId) continue;
+    const w = byId.get(wfhId)!;
+    const c = out.get(r.id) ?? { employeeId: r.employeeId, person: r.person, team: r.team, leaveId: r.id, leaveStatus: r.status, url: r.url,
+      leaveFrom: r.startDate, leaveTo: r.endDate, wfhId, wfhUrl: w.url, wfhFrom: w.startDate, wfhTo: w.endDate, days: [] };
+    if (!c.days.includes(d.day)) c.days.push(d.day);
+    out.set(r.id, c);
+  }
+  return [...out.values()].map((c) => ({ ...c, days: c.days.sort() }))
+    .sort((a, b) => a.days[0].localeCompare(b.days[0]) || a.person.localeCompare(b.person));
 }
 
 /** previous, current, next (+1) around today; with no current sprint the
@@ -113,7 +164,9 @@ export function dashRanges(t: string) {
   const wd = new Date(parse(t)).getUTCDay(); // 0 = Sunday
   const nextMon = addDays(t, ((8 - wd) % 7) || 7);
   const monthFrom = t.slice(0, 8) + '01';
+  const thisMon = addDays(nextMon, -7);
   return {
+    week: { from: thisMon, to: addDays(thisMon, 6) },
     nextWeek: { from: nextMon, to: addDays(nextMon, 6) },
     month: { from: monthFrom, to: addDays(addMonths(monthFrom, 1), -1) },
   };
@@ -186,6 +239,7 @@ function section(t: string, r: ReturnType<typeof dashRanges>, recs: DashRecord[]
   return {
     daily,
     today: period(t, t, byId, mine, ['planned', 'draft', 'denied']),
+    week: period(r.week.from, r.week.to, byId, mine, ['planned', 'draft']),
     nextWeek: period(r.nextWeek.from, r.nextWeek.to, byId, mine, ['planned', 'draft']),
     month: period(r.month.from, r.month.to, byId, mine, ['planned', 'draft']),
     sameDay,

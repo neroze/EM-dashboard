@@ -14,18 +14,37 @@ import { ListView } from './views/List.tsx';
 import { ResourcesPanel } from './views/Resources.tsx';
 import { SettingsSheet } from './views/Settings.tsx';
 import { SetupView } from './views/Setup.tsx';
+import { PeopleView } from './views/People.tsx';
+import { OverviewView } from './views/Overview.tsx';
+import { ProjectHealthView } from './views/ProjectHealth.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import { ReleaseBoard } from './views/Release.tsx';
+import { syncSummary } from './state/sync.ts';
+import { TalentBoard } from './views/Talent.tsx';
 import { TeamHeader } from './components/TeamHeader.tsx';
+import { ViewNav, type ViewGroup } from './components/ViewNav.tsx';
 import { TeamColorProvider } from './components/TeamColor.tsx';
 import { useTray } from './state/tray.ts';
+import { nextTheme, setTheme, THEMES, useTheme } from './state/theme.ts';
 import { MonthRangePicker } from './components/MonthRange.tsx';
 import { monthDays, ym } from './months.ts';
 
-const VIEWS: { id: View; label: string }[] = [
-  { id: 'dashboard', label: 'Dashboard' }, { id: 'longleave', label: 'Long leave' }, { id: 'calendar', label: 'Calendar' }, { id: 'list', label: 'List' }, { id: 'capacity', label: 'Capacity' },
+/** the boards, in two groups: leave (BambooHR) and projects (Jira + leave) */
+const VIEW_GROUPS: ViewGroup[] = [
+  { title: 'Leave', views: [{ id: 'dashboard', label: 'Dashboard' }, { id: 'longleave', label: 'Long leave' }, { id: 'calendar', label: 'Calendar' }, { id: 'list', label: 'List' }, { id: 'capacity', label: 'Capacity' }] },
+  { title: 'Projects', views: [{ id: 'overview', label: 'Overview' }, { id: 'projects', label: 'Projects' }, { id: 'people', label: 'People' }] },
+  { title: 'Releases', views: [{ id: 'release', label: 'Readiness' }] },
+  { title: 'Talent', views: [{ id: 'talent', label: 'Talent Grid' }] },
 ];
+
+/** native menu shortcuts (⌘0–⌘9) and the longer names some boards use there */
+const VIEW_KEYS: Partial<Record<View, string>> = { dashboard: '0', calendar: '1', list: '2', capacity: '3', projects: '4', people: '5', overview: '6', release: '7', talent: '8', longleave: '9' };
+const VIEW_MENU_LABEL: Partial<Record<View, string>> = { longleave: 'Long Leave', release: 'Release Readiness' };
 
 export default function App() {
   const ui = useUi();
+  const theme = useTheme();
+  const themeInfo = THEMES.find((t) => t.id === theme)!;
   const [status, setStatus] = useState<Status | null>(null);
   const [lookups, setLookups] = useState<Lookups | null>(null);
   const [views, setViews] = useState<SavedView[]>([]);
@@ -33,6 +52,7 @@ export default function App() {
   const [cal, setCal] = useState<CalendarData | null>(null);
   const [rows, setRows] = useState<LeaveRecord[] | null>(null);
   const [cap, setCap] = useState<CapacityPeriod[] | null>(null);
+  const [offTrack, setOffTrack] = useState(0);
   const [dash, setDash] = useState<Dashboard | null>(null);
   const [sideCollapsed, setSideCollapsed] = useState(() => {
     try { return localStorage.getItem('sideCollapsed') === '1'; } catch { return false; }
@@ -134,7 +154,7 @@ export default function App() {
     const f = ui.filters;
     const ok = () => n === seq.current;
     if (ui.view === 'dashboard') { void api.getDashboard(f).then((d) => ok() && setDash(d)); return; }
-    if (ui.view === 'longleave') return; // the view fetches its own year
+    if (ui.view === 'longleave' || ui.view === 'projects' || ui.view === 'people' || ui.view === 'overview' || ui.view === 'release' || ui.view === 'talent') return; // these views fetch their own data
     void api.getSummary(f).then((s) => ok() && setSummary(s));
     if (ui.view === 'calendar') void api.getCalendar(f).then((d) => ok() && setCal(d));
     if (ui.view === 'list') void api.getLeave(f, ui.sort).then((d) => ok() && setRows(d));
@@ -149,7 +169,7 @@ export default function App() {
   }, [refreshStatus]);
 
   // menu bar item: people out today + quick actions
-  useTray(status, dataVersion, { sync: () => void syncNow(), settings: () => setSheet('settings') });
+  useTray(status, dataVersion, { sync: () => void syncNow(), settings: () => setSheet('settings') }, VIEW_GROUPS);
 
   const doExport = useCallback(async (kind: 'csv' | 'xlsx') => {
     const { filters, sort } = getState();
@@ -189,12 +209,14 @@ export default function App() {
         { id: 'export-xlsx', label: 'Export Excel…', key: 'E', enabled: configured },
       ] },
       { role: 'edit' },
+      // one menu per board category, between Edit and View
+      ...VIEW_GROUPS.map((g) => ({
+        title: g.title,
+        items: g.views.map((v) => ({ id: 'view:' + v.id, label: (VIEW_MENU_LABEL[v.id] ?? v.label) + (ui.view === v.id ? '  ✓' : ''), key: VIEW_KEYS[v.id], enabled: configured })),
+      })),
       { title: 'View', items: [
-        { id: 'view:dashboard', label: 'Dashboard', key: '0', enabled: configured },
-        { id: 'view:longleave', label: 'Long Leave', key: '9', enabled: configured },
-        { id: 'view:calendar', label: 'Calendar', key: '1', enabled: configured },
-        { id: 'view:list', label: 'List', key: '2', enabled: configured },
-        { id: 'view:capacity', label: 'Capacity', key: '3', enabled: configured },
+        { id: 'group:appearance', label: 'Appearance', enabled: false },
+        ...THEMES.map((t) => ({ id: 'theme:' + t.id, label: `  ${t.label}${theme === t.id ? '  ✓' : ''}` })),
         { separator: true },
         { id: 'toggle-filters', label: 'Toggle Filters', key: 'b', enabled: configured },
         { id: 'resources', label: 'Resources', key: 'R' },
@@ -211,7 +233,7 @@ export default function App() {
         ...(views.length ? [{ separator: true }, ...views.map((v) => ({ id: 'saved:' + v.name, label: v.name, enabled: configured }))] : []),
       ] },
     ]);
-  }, [views, status?.configured, status?.teams, status?.selected]);
+  }, [views, status?.configured, status?.teams, status?.selected, theme, ui.view]);
 
   useEffect(() => {
     const off = tiny.menu.on((id: string) => {
@@ -223,6 +245,7 @@ export default function App() {
       else if (id === 'save-view') void saveView();
       else if (id === 'toggle-filters') toggleSide();
       else if (id.startsWith('view:')) setState({ view: id.slice(5) as View });
+      else if (id.startsWith('theme:')) setTheme(id.slice(6) as 'system' | 'light' | 'dark');
       else if (id.startsWith('saved:')) openView(id.slice(6));
       else if (id.startsWith('team:')) void switchTeam(id.slice(5));
     });
@@ -263,31 +286,30 @@ export default function App() {
   }
 
   const f = ui.filters;
+  const sync = syncSummary(status);
   return (
     <TeamColorProvider teams={status.teams}>
     <div className="app">
       <header className="top">
         <div className="brand-stack">
-          <div className="brand-small">Leave Radar</div>
-          <span className="brand-sep" aria-hidden="true">/</span>
           <TeamHeader teams={status.teams} selected={status.selected} onSelect={selectTeams} onRename={renameTeamTo} onAdd={() => setSheet('addteam')}
             onColor={async (id, c) => { try { await api.setTeamColor(id, c); await refreshStatus(); } catch (e: any) { setToast({ text: String(e?.message ?? e) }); } }} />
           {status.demo && <span className="tag demo">demo data</span>}
         </div>
-        <nav className="seg">
-          {VIEWS.map((v) => (
-            <button type="button" key={v.id} className={'chip' + (ui.view === v.id ? ' on' : '')} onClick={() => setState({ view: v.id })}>{v.label}</button>
-          ))}
-        </nav>
-        <div className="spacer" />
-        <span className={'sync-state small' + (status.lastError ? ' warn-text' : ' muted')} title={status.lastAttemptAt ? `last attempt ${fmtAgo(status.lastAttemptAt)}` : ''}>
-          {status.syncing ? 'Syncing…' : `Synced ${fmtAgo(status.lastSyncAt)}`}
+        <ViewNav groups={VIEW_GROUPS} view={ui.view} onPick={(v) => setState({ view: v })}
+          badge={(id) => id === 'projects' && offTrack > 0 ? <span className="band red tab-count" title="Projects off track">{offTrack}</span> : null} />
+        <span className={'sync-state small' + (status.lastError || status.jira.errors.length ? ' warn-text' : ' muted')} title={sync.lines.join('\n')}>
+          {sync.label}
         </span>
-        <button type="button" onClick={syncNow} disabled={status.syncing} title="Sync now (⌘R)">⟳ Sync</button>
-        <button type="button" onClick={() => doExport('csv')} title="Export CSV (⌘E) · Excel: ⌘⇧E">Export</button>
-        <button type="button" onClick={() => setSheet('settings')} title="Settings (⌘,)">Settings</button>
+        <button type="button" className={'top-act sync-btn' + (status.syncing ? ' syncing' : '')} onClick={syncNow} disabled={status.syncing} aria-label={status.syncing ? 'Syncing BambooHR and Jira' : 'Sync BambooHR and Jira'} aria-busy={status.syncing}
+          title={`Sync BambooHR leave and Jira projects (⌘R)\n${sync.lines.join('\n')}`}><span className="sync-icon" aria-hidden="true">⟳</span><span className="lbl"> {status.syncing ? 'Syncing' : 'Sync'}</span></button>
+        <button type="button" className="top-act" onClick={() => doExport('csv')} title="Export CSV (⌘E) · Excel: ⌘⇧E" aria-label="Export"><span aria-hidden="true">⤓</span><span className="lbl"> Export</span></button>
+        <button type="button" className="top-act" onClick={() => setTheme(nextTheme(theme))}
+          title={`Appearance: ${themeInfo.label} — click for ${THEMES.find((t) => t.id === nextTheme(theme))!.label}`} aria-label={`Appearance: ${themeInfo.label}`}>
+          <span aria-hidden="true">{themeInfo.icon}</span><span className="lbl"> {themeInfo.label}</span></button>
+        <button type="button" className="top-act" onClick={() => setSheet('settings')} title="Settings (⌘,)" aria-label="Settings"><span aria-hidden="true">⚙</span><span className="lbl"> Settings</span></button>
         <button type="button" className={'icon-btn' + (sideCollapsed ? '' : ' on')} onClick={toggleSide}
-          title={(sideCollapsed ? 'Show' : 'Hide') + ' filters (⌘B)'} aria-label="Toggle filters">⫶ Filters</button>
+          title={(sideCollapsed ? 'Show' : 'Hide') + ' filters (⌘B)'} aria-label="Toggle filters"><span aria-hidden="true">⫶</span><span className="lbl"> Filters</span></button>
       </header>
 
       {status.lastError && (
@@ -296,10 +318,17 @@ export default function App() {
           <button type="button" className="link" onClick={syncNow}>Retry</button>
         </div>
       )}
+      {status.jira.errors.length > 0 && !status.syncing && (
+        <div className="banner">
+          Jira: {status.jira.errors.length === 1 ? status.jira.errors[0] : `${status.jira.errors.length} projects could not be pulled — ${status.jira.errors.join(' · ')}`}.
+          Showing their last pulled data.
+          <button type="button" className="link" onClick={syncNow}>Retry</button>
+        </div>
+      )}
 
       <div className="body">
         <div className="content">
-          {ui.view !== 'dashboard' && ui.view !== 'longleave' && <SummaryCards s={summary} range={fmtRange(f.from, f.to)}
+          {ui.view !== 'dashboard' && ui.view !== 'longleave' && ui.view !== 'projects' && ui.view !== 'people' && ui.view !== 'overview' && ui.view !== 'release' && ui.view !== 'talent' && <SummaryCards s={summary} range={fmtRange(f.from, f.to)}
             rangeSlot={(ui.view === 'list' || ui.view === 'capacity') && lookups ? (
               <MonthRangePicker today={lookups.today}
                 years={[0, 1, 2].map((i) => Number(lookups.today.slice(0, 4)) - 1 + i)}
@@ -310,18 +339,24 @@ export default function App() {
             rangeNote={ui.view === 'capacity' ? (f.preset === 'months' ? 'Capacity shown per month' : `${fmtRange(f.from, f.to)} · per sprint`)
               : f.preset === 'months' ? undefined : fmtRange(f.from, f.to)} />}
           <main className="main">
+            <ErrorBoundary view={ui.view}>
             {ui.view === 'dashboard' && <DashboardView data={dash} typeOrder={lookups?.types.map((t) => t.name) ?? []}
-              onRefresh={syncNow} syncing={status.syncing} lastSyncAt={status.lastSyncAt}
               filters={f} version={dataVersion} />}
             {ui.view === 'longleave' && (
-              <LongLeaveView filters={f} version={dataVersion} typeOrder={lookups?.types.map((t) => t.name) ?? []} onRefresh={syncNow} syncing={status.syncing} lastSyncAt={status.lastSyncAt} />
+              <LongLeaveView filters={f} version={dataVersion} typeOrder={lookups?.types.map((t) => t.name) ?? []} />
             )}
             {ui.view === 'calendar' && <CalendarView data={cal} today={lookups?.today ?? ''} />}
-            {ui.view === 'list' && <ListView rows={rows} />}
+            {ui.view === 'list' && <ListView rows={rows} sprints={lookups?.sprints} today={lookups?.today} />}
             {ui.view === 'capacity' && <CapacityView periods={cap} filters={f} version={dataVersion} />}
+            {ui.view === 'projects' && <ProjectHealthView version={dataVersion} onRed={setOffTrack} />}
+            {ui.view === 'people' && <PeopleView version={dataVersion} />}
+            {ui.view === 'release' && <ReleaseBoard version={dataVersion} />}
+            {ui.view === 'talent' && <TalentBoard version={dataVersion} />}
+            {ui.view === 'overview' && <OverviewView version={dataVersion} onOpenProject={() => setState({ view: 'projects' })} />}
+            </ErrorBoundary>
           </main>
         </div>
-        {lookups && (
+        {lookups && ui.view !== 'projects' && ui.view !== 'people' && ui.view !== 'overview' && ui.view !== 'release' && ui.view !== 'talent' && (
           <FilterBar lookups={lookups} views={views} onSaveView={saveView} onDeleteView={deleteView}
             dashboard={ui.view === 'dashboard' || ui.view === 'longleave'} collapsed={sideCollapsed} onToggle={toggleSide} />
         )}

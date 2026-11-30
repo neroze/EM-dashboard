@@ -1,4 +1,4 @@
-# Leave Radar
+# Capacity Radar
 
 One view of every leave request in your reporting line — **Draft** (requested,
 awaiting approval) and **Planned** (approved) — sourced from BambooHR, with
@@ -11,7 +11,7 @@ npm install
 tinyjs dev            # hot reload
 npm test              # unit tests (mappers, status, org tree, capacity, export)
 npm run typecheck
-tinyjs build          # dist/Leave Radar.app (ad-hoc signed, ~10 MB)
+tinyjs build          # dist/Capacity Radar.app (ad-hoc signed, ~10 MB)
                       # --universal for one app on Apple Silicon + Intel
 ```
 
@@ -36,14 +36,22 @@ backend/sync/orgTree.ts    reports-to tree, my subtree
 backend/db/schema.ts       SQLite schema   backend/db/repo.ts  queries
 backend/domain/            status, capacity/overlap, dates, sort, export (CSV + .xlsx), resources
 backend/queries.ts         read side for every view
+backend/domain/release.ts  release readiness metrics (one LP "Release Activity" epic's children)
+backend/releases.ts        hand-picked planning dates per release epic (<data>/releases.json)
+backend/domain/talent.ts   Talent Grid rules: 10 criteria, level weights, bands, boxes, zones,
+                           recommendations, moves, CSV, backup (shared with the UI)
+backend/talent.ts          Talent Grid data: reports, ratings, history, weights (<data>/talent.json);
+                           optional <data>/talent-copy.json replaces box titles / actions
 backend/secrets.ts         Keychain (tinyjs app.secrets)
 resources/config/          sprints.json (Sprint Mapping - Webx), squads.json, holidays.json
 src/                       React UI: views/, components/, state/filters.ts, api.ts
 test/                      node:test + anonymised fixtures
 ```
 
-Edited config lives in `~/Library/Application Support/<id>/config/` and wins
-over the bundled copy. Squads are edited in **Settings → Squads**.
+Edited config lives in `<data>/config/` and wins over the bundled copy, where
+`<data>` is the app's data dir from `app.paths()` (macOS:
+`~/Library/Application Support/<id>`, Linux: `$XDG_DATA_HOME/<id>` or
+`~/.local/share/<id>`). Squads are edited in **Settings → Squads**.
 
 ## Things to verify against your tenant
 

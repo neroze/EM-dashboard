@@ -7,6 +7,11 @@ import { expandDays, mapEmployees, mapHolidays, mapRequest, mapTypes, requestDat
 import { cleanDomain } from '../backend/bamboo/client.ts';
 import { capacityByTeam, teamLoad, workingDays } from '../backend/domain/capacity.ts';
 import { addMonths, eachDay, isWeekend } from '../backend/domain/dates.ts';
+import { band, baselineOf, closedOutByEpic, closeWithEpics, evaluateProject, quarterTotals, schedulable, mapSprint, matchPerson, sprintBreakdown, sprintParts, withCalendarDates, windowDays, workTotals, type DayFn, type ProjectEpic, type Ticket } from '../backend/domain/projectHealth.ts';
+import { allocation } from '../backend/domain/allocation.ts';
+import { buildReport } from '../backend/domain/forecastReport.ts';
+import { mergeBurn } from '../src/burn.ts';
+import { cleanSite, mapEpic, mapTicket, quarterLabels } from '../backend/jira/mappers.ts';
 import { toCsv, toXlsx } from '../backend/domain/export.ts';
 import { sortRecords } from '../backend/domain/sort.ts';
 import { appStatus, bambooStatusesFor } from '../backend/domain/status.ts';
@@ -202,7 +207,9 @@ test('resource sampling: ps + launchctl parsing', async () => {
 test('dashboard: windows, WFH split, same-day clashes, ranking', async () => {
   const { buildDashboard, dashRanges, isWfhType } = await import('../backend/domain/dashboard.ts');
   // Thursday 2026-11-12 -> next week Mon 16 .. Sun 22, month Nov 1..30
-  assert.deepEqual(dashRanges('2026-11-12'), { nextWeek: { from: '2026-11-16', to: '2026-11-22' }, month: { from: '2026-11-01', to: '2026-11-30' } });
+  assert.deepEqual(dashRanges('2026-11-12'), { week: { from: '2026-11-09', to: '2026-11-15' }, nextWeek: { from: '2026-11-16', to: '2026-11-22' }, month: { from: '2026-11-01', to: '2026-11-30' } });
+  assert.deepEqual(dashRanges('2026-11-15').week, { from: '2026-11-09', to: '2026-11-15' }); // Sunday ends its week
+  assert.deepEqual(dashRanges('2026-11-16').week.from, '2026-11-16');                       // Monday starts one
   assert.deepEqual(dashRanges('2026-11-15').nextWeek.from, '2026-11-16'); // Sunday -> tomorrow
   assert.deepEqual(dashRanges('2026-11-16').nextWeek.from, '2026-11-23'); // Monday -> a week on
   assert.ok(isWfhType('Work From Home') && isWfhType('WFH') && isWfhType('Remote work') && !isWfhType('Vacation'));
@@ -393,4 +400,887 @@ test('auto layout keeps widths the user set and packs around them', async () => 
   // a user width wider than the window is capped for layout, but kept
   p = autoPlan([it('a', 4, 200, true), it('b', 1, 200)], 2);
   assert.equal(p.spans.a, 2);
+});
+
+// ---- project health --------------------------------------------------------------
+// Fri 13 – Thu 26 Nov 2026 = 10 working days (Mon–Fri, no holidays)
+const PR = { startDate: '2026-11-13', deadline: '2026-11-26' };
+const dayOf = (leave: Record<string, number> = {}): DayFn => (id, d) =>
+  isWeekend(d) ? { working: false, out: 0 } : { working: true, out: leave[id + '|' + d] ?? 0 };
+let rank = 0;
+const tk = (key: string, x: Partial<Ticket> = {}): Ticket => ({
+  key, summary: key, status: x.done ? 'Done' : 'To Do', done: false, epicKey: 'E-1', assigneeId: null, assigneeName: null,
+  originalDays: null, remainingDays: null, sprint: null, rank: rank++, ...x,
+});
+const E1: ProjectEpic = { key: 'E-1', summary: 'Epic one', status: 'In Progress', done: false, dueDate: null };
+const same = (id: string | null) => id;
+
+test('project: totals — done = burned estimate, remaining, scope growth', () => {
+  const ts = [
+    tk('T-1', { originalDays: 3, remainingDays: 0, done: true }),
+    tk('T-2', { originalDays: 4, remainingDays: 1.5 }), // 2.5 burned
+    tk('T-3', { originalDays: 2, remainingDays: 3 }),   // grew: 0 burned, 3 left
+    tk('T-4'),                                           // unestimated
+  ];
+  assert.deepEqual(workTotals(ts), { original: 9, current: 10, done: 5.5, remaining: 4.5, tickets: 4, open: 3, unestimated: 1 });
+});
+
+test('project: capacity = working days − booked leave, everyone at 100%', () => {
+  const day = dayOf({ 'a|2026-11-16': 1, 'a|2026-11-17': 1, 'a|2026-11-18': 0.5 });
+  assert.deepEqual(windowDays('a', PR.startDate, PR.deadline, day), { working: 10, unavailable: 2.5, available: 7.5 });
+});
+
+test('project: health bands — green ≤ 80%, amber ≤ 100%, red above', () => {
+  assert.equal(band(0.8), 'green');
+  assert.equal(band(0.80001), 'amber');
+  assert.equal(band(1.0), 'amber');
+  assert.equal(band(1.01), 'red');
+  assert.equal(band(Infinity), 'red');
+});
+
+test('project: forecast walks each person’s tickets around their leave', () => {
+  const ts = [tk('T-1', { assigneeId: 'a', originalDays: 5 }), tk('T-2', { assigneeId: 'a', originalDays: 3 })];
+  let h = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-01');
+  assert.equal(h.ticketFinish['T-1'], '2026-11-19'); // 5 days from Fri 13
+  assert.equal(h.finish, '2026-11-24');
+  assert.equal(h.lateDays, 0);
+  assert.equal(h.status, 'green'); // 8 / 10
+  // 4 days of booked leave: 6 available, finishes 2 working days late
+  h = evaluateProject(PR, [E1], ts, same, dayOf({ 'a|2026-11-16': 1, 'a|2026-11-17': 1, 'a|2026-11-18': 1, 'a|2026-11-19': 1 }), '2026-11-01');
+  assert.equal(h.finish, '2026-11-30');
+  assert.equal(h.lateDays, 2);
+  assert.equal(h.status, 'red');
+  assert.equal(h.epics[0].health, 'red');
+  assert.equal(h.people[0].leave, 4);
+});
+
+test('project: active sprint first, then future, then backlog', () => {
+  const s = (state: 'active' | 'future', startDate: string) => ({ name: state, state, startDate, endDate: '2026-12-31' });
+  const ts = [tk('B', { assigneeId: 'a', originalDays: 1 }), tk('F', { assigneeId: 'a', originalDays: 1, sprint: s('future', '2026-11-27') }),
+    tk('A', { assigneeId: 'a', originalDays: 1, sprint: s('active', '2026-11-13') })];
+  const h = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-01');
+  assert.equal(h.ticketFinish['A'], '2026-11-13');
+  assert.equal(h.ticketFinish['F'], '2026-11-16');
+  assert.equal(h.ticketFinish['B'], '2026-11-17');
+});
+
+test('project: unassigned work goes to whoever frees up first; pooled finish', () => {
+  const ts = [tk('T-1', { assigneeId: 'a', originalDays: 6 }), tk('T-2', { assigneeId: 'b', originalDays: 2 }), tk('T-3', { originalDays: 2 })];
+  const h = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-01');
+  assert.equal(h.ticketFinish['T-3'], '2026-11-18'); // b is free after 2 days
+  assert.equal(h.finish, '2026-11-20');                // a's 6 days
+  assert.equal(h.pooledFinish, '2026-11-19');          // 10 days ÷ 2 people
+  assert.deepEqual(h.unassigned, { remaining: 2, tickets: 1 });
+});
+
+test('project: mid-way — capacity burned, pace, remaining from today', () => {
+  const ts = [tk('T-1', { assigneeId: 'a', originalDays: 4, remainingDays: 0, done: true }), tk('T-2', { assigneeId: 'a', originalDays: 6, remainingDays: 6 })];
+  const h = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-19'); // Thu: 4 days burned (13, 16, 17, 18)
+  assert.equal(h.burned, 4);
+  assert.equal(h.availableAhead, 6);
+  assert.equal(h.capacityUsedPct, 0.4);
+  assert.equal(h.workDonePct, 0.4);
+  assert.deepEqual(h.pace, { rate: 1, capacityNeeded: 6 });
+  assert.equal(h.finish, '2026-11-26');
+  assert.equal(h.status, 'amber'); // 6 left / 6 available = 100%
+});
+
+test('project: match Jira assignees — manual, email, unique name', () => {
+  const people = [{ id: '1', displayName: 'Ana Núñez', email: 'ana@x.io' }, { id: '2', displayName: 'Bo Li', email: null }, { id: '3', displayName: 'Bo Li', email: null }];
+  assert.deepEqual(matchPerson({ accountId: 'j1', name: 'Someone', email: 'ANA@x.io' }, people, {}), { id: '1', how: 'email' });
+  assert.deepEqual(matchPerson({ accountId: 'j1', name: 'ana nunez', email: null }, people, {}), { id: '1', how: 'name' });
+  assert.deepEqual(matchPerson({ accountId: 'j2', name: 'Bo Li', email: null }, people, {}), { id: null, how: 'none' }); // ambiguous
+  assert.deepEqual(matchPerson({ accountId: 'j2', name: 'Bo Li', email: null }, people, { j2: '3' }), { id: '3', how: 'manual' });
+});
+
+test('project: Jira mapper — 6-hour days, sprint pick, parent epic', () => {
+  const t = mapTicket({ key: 'P-7', fields: { summary: 'x', status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } },
+    parent: { key: 'E-1' }, assignee: { accountId: 'acc', displayName: 'A' },
+    timeoriginalestimate: 6 * 3600 * 2, timeestimate: 3 * 3600, resolution: null, issuetype: { subtask: false },
+    customfield_10020: [{ name: 'S3', state: 'closed', endDate: '2026-11-12T10:00:00Z' }, { name: 'S4', state: 'active', startDate: '2026-11-13T09:00:00Z', endDate: '2026-11-26T17:00:00Z' }] } }, 0, 'customfield_10020')!;
+  assert.equal(t.originalDays, 2);
+  assert.equal(t.remainingDays, 0.5);
+  assert.equal(t.epicKey, 'E-1');
+  assert.deepEqual(t.sprint, { id: null, name: 'S4', state: 'active', startDate: '2026-11-13', endDate: '2026-11-26', startedAt: '2026-11-13T09:00:00Z' }); // the exact start moment is kept
+  assert.equal(t.assignee?.accountId, 'acc');
+  assert.equal(cleanSite('acme'), 'acme.atlassian.net');
+});
+
+// two-week calendar sprints: S4 13–26 Nov, S5 27 Nov – 10 Dec (each 10 working days)
+const CAL = [
+  { name: 'Q4 2026 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26' },
+  { name: 'Q4 2026 Sprint 5', startDate: '2026-11-27', endDate: '2026-12-10' },
+];
+
+test('sprints: Jira sprint → calendar sprint by name, else by date', () => {
+  assert.equal(mapSprint({ name: 'q4 2026 sprint 4', state: 'active', startDate: null, endDate: null }, CAL), 'Q4 2026 Sprint 4');
+  assert.equal(mapSprint({ name: 'SOC Sprint 41', state: 'future', startDate: '2026-11-27', endDate: '2026-12-10' }, CAL), 'Q4 2026 Sprint 5');
+  assert.equal(mapSprint({ name: 'Old', state: 'closed', startDate: '2026-01-01', endDate: '2026-01-14' }, CAL), null);
+  assert.equal(mapSprint(null, CAL), null);
+});
+
+test('sprints: capacity, burned, Jira load and forecast load per sprint', () => {
+  const P2 = { startDate: '2026-11-13', deadline: '2026-12-10' };
+  const s4 = { name: 'Q4 2026 Sprint 4', state: 'active' as const, startDate: '2026-11-13', endDate: '2026-11-26' };
+  const s5 = { name: 'Q4 2026 Sprint 5', state: 'future' as const, startDate: '2026-11-27', endDate: '2026-12-10' };
+  const ts = [
+    tk('T-1', { assigneeId: 'a', originalDays: 4, remainingDays: 0, done: true, sprint: s4 }),
+    tk('T-2', { assigneeId: 'a', originalDays: 6, remainingDays: 6, sprint: s4 }),
+    tk('T-3', { assigneeId: 'a', originalDays: 3, sprint: s5 }),
+    tk('T-4', { assigneeId: 'a', originalDays: 2 }), // backlog
+  ];
+  const day = dayOf({ 'a|2026-11-30': 1, 'a|2026-12-01': 1 }); // 2 days leave in S5
+  const today = '2026-11-19'; // Thu of S4: 13, 16, 17, 18 have passed
+  const r = evaluateProject(P2, [E1], ts, same, day, today);
+  const b = sprintBreakdown(P2, CAL, ts, same, r, day, today);
+  const [x4, x5] = b.sprints;
+  assert.equal(x4.state, 'active');
+  assert.equal(x4.available, 10);
+  assert.equal(x4.elapsed, 4);
+  assert.equal(x4.elapsedPct, 0.4);
+  assert.equal(x4.burnedPct, 0.4); // 4 estimate-days done of 10 available
+  assert.equal(x4.pace, 'on-pace');
+  assert.equal(x5.burnedPct, 0);
+  assert.equal(x4.people[0].done, 4);
+  assert.equal(x4.committed, 10);
+  assert.equal(x4.done, 4);
+  assert.equal(x4.remaining, 6);
+  assert.equal(x4.band, 'amber');  // 6 left / 6 days left
+  assert.equal(x4.forecast, 6);    // T-2 fills the rest of S4
+  assert.equal(x5.leave, 2);
+  assert.equal(x5.available, 8);
+  assert.equal(x5.committed, 3);
+  assert.equal(x5.forecast, 5);    // T-3 (3) + backlog T-4 (2)
+  assert.equal(x5.people[0].utilisation, 3 / 8);
+  assert.deepEqual(b.backlog, { remaining: 2, tickets: 1 });
+});
+
+test('sprints: the table starts at Sprint 1, even before the project start', () => {
+  const cal = [{ name: 'Q4 2026 Sprint 1', startDate: '2026-10-02', endDate: '2026-10-15' }, ...CAL];
+  const P3 = { startDate: '2026-11-13', deadline: '2026-11-26' };
+  const ts = [tk('T-1', { assigneeId: 'a', originalDays: 2, remainingDays: 0, done: true, sprint: { name: 'Q4 2026 Sprint 1', state: 'closed', startDate: null, endDate: null } })];
+  const r = evaluateProject(P3, [E1], ts, same, dayOf(), '2026-11-19');
+  const b = sprintBreakdown(P3, cal, ts, same, r, dayOf(), '2026-11-19');
+  assert.deepEqual(b.sprints.map((s) => s.name), ['Q4 2026 Sprint 1', 'Q4 2026 Sprint 4']); // ends at the deadline sprint
+  assert.equal(b.sprints[0].beforeStart, true);
+  assert.equal(b.sprints[0].state, 'past');
+  assert.equal(b.sprints[0].available, 10); // full sprint, not clipped
+  assert.equal(b.sprints[0].done, 2);
+  assert.equal(b.sprints[1].beforeStart, false);
+});
+
+test('sprints: capacity counts only people with tickets in that sprint', () => {
+  const P4 = { startDate: '2026-11-13', deadline: '2026-12-10' };
+  const s4 = { name: 'Q4 2026 Sprint 4', state: 'active' as const, startDate: '2026-11-13', endDate: '2026-11-26' };
+  const ts = [
+    tk('A-1', { assigneeId: 'a', originalDays: 3, sprint: s4 }),   // a: in Sprint 4
+    tk('B-1', { assigneeId: 'b', originalDays: 2 }),               // b: backlog only
+  ];
+  const day = dayOf({ 'b|2026-11-16': 1 });
+  const r = evaluateProject(P4, [E1], ts, same, day, '2026-11-01');
+  const [x4, x5] = sprintBreakdown(P4, CAL, ts, same, r, day, '2026-11-01').sprints;
+  // Sprint 4: only a counts — b's leave and days are not in its capacity
+  assert.equal(x4.assignedPeople, 1);
+  assert.equal(x4.working, 10);
+  assert.equal(x4.leave, 0);
+  assert.equal(x4.available, 10);
+  assert.equal(x4.committed, 3);
+  // b still shows, as forecast-only (they'll do their backlog ticket in Sprint 4)
+  const b = x4.people.find((q) => q.id === 'b')!;
+  assert.equal(b.assigned, false);
+  assert.equal(b.forecast, 2);
+  assert.equal(x4.forecast, 3);
+  assert.equal(x4.forecastOthers, 2);
+  // Sprint 5: nobody has tickets → no capacity
+  assert.equal(x5.assignedPeople, 0);
+  assert.equal(x5.available, 0);
+  assert.equal(x5.people.length, 0);
+});
+
+test('sprints: board naming schemes and undated future sprints still map', () => {
+  assert.deepEqual(sprintParts('Q4 2026 Sprint 4'), { year: 2026, quarter: 4, num: 4 });
+  assert.deepEqual(sprintParts('Data_Platform_2026_Q4_Sprint4'), { year: 2026, quarter: 4, num: 4 });
+  assert.deepEqual(sprintParts('DI_Q4_26Sprint5'), { year: 2026, quarter: 4, num: 5 });
+  assert.equal(sprintParts('Hardening week'), null);
+  const cal = CAL.map((c, i) => ({ ...c, boards: { 'Data Platform': 8575 + i } }));
+  const fut = (name: string, id: string | null = null) => ({ id, name, state: 'future' as const, startDate: null, endDate: null });
+  assert.equal(mapSprint(fut('Data_Platform_2026_Q4_Sprint4'), cal), 'Q4 2026 Sprint 4');   // by name parts, no dates
+  assert.equal(mapSprint(fut('Data_Platform_2026_Q3_Sprint4'), cal), null);                 // another quarter
+  assert.equal(mapSprint(fut('Anything at all', '8576'), cal), 'Q4 2026 Sprint 5');         // by Jira sprint id
+  // undated tickets get the calendar's dates, so the forecast orders Sprint 4 before Sprint 5
+  const [t] = withCalendarDates([tk('X', { sprint: fut('Data_Platform_2026_Q4_Sprint5') })], cal);
+  assert.deepEqual([t.sprint!.startDate, t.sprint!.endDate], ['2026-11-27', '2026-12-10']);
+});
+
+test('people: one window, done-only people not counted ahead, late flagged', () => {
+  const ts = [
+    tk('A-1', { assigneeId: 'a', originalDays: 12 }),                                  // a: open work
+    tk('D-1', { assigneeId: 'd', originalDays: 3, remainingDays: 0, done: true }),     // d: finished their part
+    tk('U-1', { originalDays: 1 }),                                                    // unassigned
+  ];
+  const day = dayOf({ 'a|2026-11-16': 1 });
+  const h = evaluateProject(PR, [E1], ts, same, day, '2026-11-01');
+  const a = h.people.find((x) => x.id === 'a')!, d = h.people.find((x) => x.id === 'd')!;
+  // working − leave = available, same window
+  assert.equal(a.workingAhead - a.leaveAhead, a.availableAhead);
+  assert.deepEqual([a.workingAhead, a.leaveAhead, a.availableAhead], [10, 1, 9]);
+  assert.equal(a.active, true);
+  assert.equal(a.openTickets, 1);
+  assert.equal(d.active, false);
+  // team ahead = active people only; d's 10 free days don't hide a's overload
+  assert.equal(h.availableAhead, 9);
+  assert.equal(h.ticketFinish['U-1'], '2026-12-02'); // queued behind a (done 1 Dec), not handed to d
+  assert.equal(a.lateDays, 3);                       // a: 13 days of work, 9 available
+  assert.equal(h.people[0].id, 'a');                 // people with open work listed first
+});
+
+test('progress: one cut-off (start of today), delivered estimate only, carried-in work set apart', () => {
+  const old = { name: 'Q3 Sprint 6', state: 'closed' as const, startDate: '2026-09-18', endDate: '2026-10-01' };
+  const ts = [
+    tk('O-1', { assigneeId: 'a', originalDays: 6, remainingDays: 0, done: true, sprint: old }),                  // delivered before the window
+    tk('N-1', { assigneeId: 'a', originalDays: 2, remainingDays: 0, done: true, resolvedDate: '2026-10-20' }),  // no sprint, resolved before
+    tk('W-1', { assigneeId: 'a', originalDays: 2, remainingDays: 0, done: true, resolvedDate: '2026-11-17' }),  // delivered in the window
+    tk('X-1', { assigneeId: 'a', originalDays: 1, remainingDays: 0, done: true, resolvedDate: '2026-11-19' }),  // delivered today
+    tk('Y-1', { assigneeId: 'a', originalDays: 4, remainingDays: 2 }),                                          // open, 2 d burned: not counted
+  ];
+  const h = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-19'); // Thu: 13, 16, 17, 18 have passed
+  assert.equal(h.burned, 4);                 // capacity used up to the start of today
+  assert.equal(h.carriedIn, 8);
+  assert.equal(h.workDone, 2);               // W-1 only: X-1 counts from tomorrow, Y-1's partial burn has no date
+  assert.equal(h.deliveredToday, 1);
+  assert.equal(h.workTaken, 7);              // 15 estimate − 8 delivered before the start
+  assert.equal(h.windowDonePct, 0.29);       // 2 of 7
+  assert.equal(h.workDonePct, 0.73);         // overall: 11 of 15 delivered
+  assert.equal(h.firstWorkDate, '2026-09-18');
+  assert.deepEqual(h.pace, { rate: 0.5, capacityNeeded: 4 }); // 2 d delivered in 4 d of capacity; 2 d remaining
+  // day one: nothing used yet → no pace, and nothing counted as done in the window
+  const fresh = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-13');
+  assert.equal(fresh.burned, 0);
+  assert.equal(fresh.capacityUsedPct, 0);
+  assert.equal(fresh.workDone, 0);
+  assert.equal(fresh.pace, null);
+});
+
+test('progress: the window team excludes people whose work all finished before the start', () => {
+  const old = { name: 'Q3 Sprint 6', state: 'closed' as const, startDate: '2026-09-18', endDate: '2026-10-01' };
+  const ts = [tk('A-1', { assigneeId: 'a', originalDays: 3 }), tk('Z-1', { assigneeId: 'z', originalDays: 5, remainingDays: 0, done: true, sprint: old })];
+  const h = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-19');
+  assert.equal(h.team, 1);
+  assert.equal(h.available, 10);             // a only — z's days don't inflate capacity
+  assert.equal(h.burned, 4);
+});
+
+test('progress: a ticket resolved inside the window stays in it, sprint or not', () => {
+  const ts = [tk('K-1', { assigneeId: 'a', originalDays: 3, remainingDays: 0, done: true, resolvedDate: '2026-11-17' }),
+    tk('K-2', { assigneeId: 'a', originalDays: 3, remainingDays: 3 })];
+  const h = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-19');
+  assert.equal(h.carriedIn, 0);
+  assert.equal(h.workDone, 3);
+  assert.equal(h.windowDonePct, 0.5);
+});
+
+test('people: leave dates behind the leave total', () => {
+  const ts = [tk('A-1', { assigneeId: 'a', originalDays: 3 })];
+  const day = dayOf({ 'a|2026-11-16': 1, 'a|2026-11-17': 1, 'a|2026-11-20': 0.5 });
+  const h = evaluateProject(PR, [E1], ts, same, day, '2026-11-01');
+  const a = h.people[0];
+  assert.deepEqual(a.leaveDatesAhead, [{ day: '2026-11-16', out: 1 }, { day: '2026-11-17', out: 1 }, { day: '2026-11-20', out: 0.5 }]);
+  assert.equal(a.leaveDatesAhead.reduce((s, d) => s + d.out, 0), a.leaveAhead); // dates add up to the total
+});
+
+// ---- forecast report: parity with the epic-capacity-forecast skill ----------------
+// forecast-report.md is the skill's own compute.py output for the same input.
+test('forecast report: identical to the skill (tables, rounding, change table, snapshot)', async () => {
+  const { buildReport, parseSnapshot } = await import('../backend/domain/forecastReport.ts');
+  const raw = fx('forecast-issues.json');
+  const byKey = new Map(raw.map((x: any) => [x.key, x]));
+  const epicOf = (x: any): string => (x.parent.startsWith('EP-') ? x.parent : epicOf(byKey.get(x.parent)));
+  const tickets = raw.map((x: any, i: number) => ({
+    key: x.key, summary: '', status: x.status, done: x.category === 'done', epicKey: epicOf(x), assigneeId: null, assigneeName: null,
+    originalDays: null, remainingDays: null, origSec: x.orig, remSec: x.rem, resolution: x.resolution, rank: i, sprint: null,
+    sprints: x.sprints.map((s: any) => ({ id: String(s.id), name: s.name, state: s.state, startDate: null, endDate: null })),
+  }));
+  const cal = [
+    { name: 'Q4 2026 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26', boards: { 'Data Platform': 8575 } },
+    { name: 'Q4 2026 Sprint 5', startDate: '2026-11-27', endDate: '2026-12-10', boards: { 'Data Platform': 8576 } },
+    { name: 'Q4 2026 Sprint 6', startDate: '2026-12-11', endDate: '2026-12-24', boards: { 'Data Platform': 8577 } },
+  ];
+  const r = buildReport({
+    project: 'Parity', date: '2026-11-13', tickets, cal, engineers: 4,
+    epics: [{ key: 'EP-1', summary: 'M2 Block indexing', status: '', done: false, dueDate: null }, { key: 'EP-2', summary: 'M3 Record-scoped search', status: '', done: false, dueDate: null }],
+    sprints: [{ name: 'Q4 2026 Sprint 4', label: 'Sprint 4', days: 8, capacity: 32 }, { name: 'Q4 2026 Sprint 5', label: 'Sprint 5', days: 8, capacity: 32 }],
+    prev: parseSnapshot(JSON.stringify(fx('forecast-prev.json'))),
+  });
+  assert.equal(r.markdown, readFileSync(new URL('./fixtures/forecast-report.md', import.meta.url), 'utf8'));
+  assert.equal(r.snapshot.rt, 13.75);
+  assert.deepEqual(r.snapshot.t['LP-5'], [43200, 43200, 'c']);
+  assert.throws(() => parseSnapshot('not json'));
+  // the per-person split (unassigned here) adds up to the table's total
+  const split = Object.values(r.loadByPerson).reduce((t, x) => t + x.sprints.reduce((a, b) => a + b, 0) + x.none, 0);
+  assert.ok(Math.abs(split - r.totalRemaining) < 1e-9);
+});
+
+test('progress: measured from Sprint 1 when that is earlier than the project start', () => {
+  const s1 = { name: 'Q4 2026 Sprint 1', state: 'closed' as const, startDate: '2026-10-02', endDate: '2026-10-15' };
+  const ts = [
+    tk('D-1', { assigneeId: 'a', originalDays: 5, remainingDays: 0, done: true, resolvedDate: '2026-10-09', sprint: s1 }), // delivered in Sprint 1
+    tk('O-1', { assigneeId: 'a', originalDays: 5 }),
+  ];
+  const own = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-19');
+  assert.equal(own.progressFrom, '2026-11-13');
+  assert.equal(own.carriedIn, 5); // before the project start
+  assert.equal(own.workDone, 0);
+  const s1on = evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-19', { progressFrom: '2026-10-02' });
+  assert.equal(s1on.progressFrom, '2026-10-02');
+  assert.equal(s1on.carriedIn, 0);
+  assert.equal(s1on.workDone, 5);             // Sprint 1's delivery now counts
+  assert.equal(s1on.workTaken, 10);
+  assert.equal(s1on.burned, 34);              // 2 Oct → 18 Nov: 34 weekdays
+  assert.equal(s1on.available, 40);           // 2 Oct → 26 Nov
+  // a later "progressFrom" never moves the start forward
+  assert.equal(evaluateProject(PR, [E1], ts, same, dayOf(), '2026-11-19', { progressFrom: '2026-12-01' }).progressFrom, '2026-11-13');
+});
+
+// ---- people allocation ------------------------------------------------------------
+test('allocation: one person across two projects, per sprint, after their own leave', () => {
+  const S4 = { name: 'Q4 2026 Sprint 4', state: 'active' as const, startDate: '2026-11-13', endDate: '2026-11-26' };
+  const S5 = { name: 'Q4 2026 Sprint 5', state: 'future' as const, startDate: null, endDate: null };
+  const E2: ProjectEpic = { key: 'E-2', summary: 'Epic two', status: 'To Do', done: false, dueDate: null };
+  const shared = tk('T-3', { epicKey: 'E-1', assigneeId: 'a', originalDays: 2, remainingDays: 2, sprint: S5 });
+  const sources = [
+    { projectId: 'p1', projectName: 'One', epics: [E1], tickets: [
+      tk('T-1', { assigneeId: 'a', originalDays: 4, remainingDays: 1, sprint: S4 }), // 3 burned + 1 left
+      shared,
+      tk('T-5', { assigneeId: 'a', originalDays: 1, remainingDays: 1 }),           // no sprint → backlog
+      tk('T-6', { originalDays: 2, remainingDays: 2, sprint: S4 }),                // unassigned
+    ] },
+    { projectId: 'p2', projectName: 'Two', epics: [E2, E1], tickets: [
+      tk('T-2', { epicKey: 'E-2', assigneeId: 'a', originalDays: 5, remainingDays: 5, sprint: S4 }),
+      shared, // linked to both projects: counted once
+      tk('T-4', { epicKey: 'E-2', assigneeId: 'b', originalDays: 1, remainingDays: 0, done: true, sprint: S4 }),
+    ] },
+  ];
+  // a: 2 days of leave in Sprint 4 (one of them half) → 10 working, 1.5 leave, 8.5 available
+  const day = dayOf({ 'a|2026-11-16': 1, 'a|2026-11-17': 0.5 });
+  const r = allocation(sources, CAL, same, day, '2026-11-19', '2026-11-26');
+  assert.deepEqual(r.sprints.map((s) => [s.name, s.state]), [['Q4 2026 Sprint 4', 'active'], ['Q4 2026 Sprint 5', 'future']]); // S5 kept: open work there
+  const a = r.people.find((p) => p.id === 'a')!;
+  const [c4, c5] = a.cells;
+  assert.deepEqual([c4.working, c4.leave, c4.available], [10, 1.5, 8.5]);
+  assert.deepEqual(c4.leaveDates, [{ day: '2026-11-16', out: 1 }, { day: '2026-11-17', out: 0.5 }]);
+  assert.deepEqual(c4.items.map((i) => [i.epicKey, i.jira, i.remaining]), [['E-2', 5, 5], ['E-1', 4, 1]]);
+  assert.equal(c4.jira, 9);
+  assert.equal(Math.round(c4.load * 1000) / 1000, 1.059); // 9 ÷ 8.5 → over
+  assert.equal(c4.band, 'red');
+  assert.equal(c4.availableAhead, 6);       // Thu 19 – Thu 26: 6 working days, no leave left
+  assert.equal(c4.loadAhead, 1);            // 6 left ÷ 6 ahead
+  assert.deepEqual([c5.available, c5.jira, c5.items.length], [10, 2, 1]);
+  assert.deepEqual(a.backlog, { remaining: 1, tickets: 1, items: [{ epicKey: 'E-1', jira: 1, done: 0, remaining: 1, tickets: 1, open: 1 }] });
+  assert.deepEqual(a.epics, ['E-1', 'E-2']); // most days first: E-1 4+2+1, E-2 5
+  assert.deepEqual(a.projects.sort(), ['p1', 'p2']);
+  // epic E-1 knows both projects; unassigned work is kept apart
+  assert.deepEqual(r.epics.find((e) => e.key === 'E-1')!.projects.map((p) => p.id), ['p1', 'p2']);
+  assert.deepEqual(r.unassigned[0], { jira: 2, remaining: 2, tickets: 1 });
+  // b only has a done ticket in S4: still on the board for that sprint
+  const b = r.people.find((p) => p.id === 'b')!;
+  assert.deepEqual([b.cells[0].jira, b.cells[0].remaining, b.cells[1].tickets], [1, 0, 0]);
+});
+
+// ---- projects side bar: capacity burn across projects ------------------------------
+test('burn: per sprint across projects, each person counted once', () => {
+  const person = (id: string, available: number, elapsed: number, assigned = true) => ({ id, working: 10, leave: 10 - available, available, elapsed, assigned });
+  const sp = (name: string, startDate: string, state: 'past' | 'active' | 'future', x: Partial<Parameters<typeof mergeBurn>[0][0]['sprints'][0]>) =>
+    ({ name, startDate, endDate: startDate, state, available: 0, done: 0, committed: 0, remaining: 0, tickets: 0, open: 0, assignedPeople: 0, people: [], ...x });
+  const r = mergeBurn([
+    { id: 'p1', name: 'One', sprints: [
+      sp('S3', '2026-10-30', 'past', { available: 10, done: 6, committed: 6, tickets: 2, assignedPeople: 1, people: [person('a', 10, 10)] }),
+      sp('S4', '2026-11-13', 'active', { available: 18, done: 4, committed: 12, remaining: 8, tickets: 3, open: 2, assignedPeople: 2, people: [person('a', 8, 4), person('b', 10, 5)] }),
+      sp('S5', '2026-11-27', 'future', {}), // no tickets: left out
+    ] },
+    { id: 'p2', name: 'Two', sprints: [
+      sp('S4', '2026-11-13', 'active', { available: 8, done: 1, committed: 6, remaining: 5, tickets: 1, open: 1, assignedPeople: 1,
+        people: [person('a', 8, 4), person('c', 10, 5, false)] }), // a again; c has no ticket here
+    ] },
+  ]);
+  assert.deepEqual(r.sprints.map((s) => s.name), ['S3', 'S4']);
+  const s4 = r.sprints[1];
+  assert.deepEqual([s4.people, s4.available, s4.elapsed, s4.done, s4.committed, s4.remaining], [2, 18, 9, 5, 18, 13]); // a once, not 26 d
+  assert.equal(Math.round(s4.burnedPct! * 100), 28);
+  assert.equal(s4.load, 1);
+  assert.equal(s4.pace, 'behind'); // 28% burned vs 50% of the time passed
+  assert.deepEqual(s4.parts.map((p) => [p.name, p.available, p.committed]), [['One', 18, 12], ['Two', 8, 6]]);
+  assert.deepEqual([r.total.available, r.total.elapsed, r.total.done, r.total.committed], [28, 19, 11, 24]);
+  assert.deepEqual(mergeBurn([]).total, { sprints: 0, available: 0, elapsed: 0, done: 0, committed: 0, remaining: 0, burnedPct: 0, elapsedPct: 0, load: 0 });
+});
+
+// ---- baseline: the project's high-level original estimate --------------------------
+test('baseline: project issue estimate first, else the epics’ own, else none', () => {
+  // COS-3815-like: 1,015,200 s on the project issue = 47 d of 6 h; tickets now 75.34 d
+  const e = mapEpic({ key: 'E-1', fields: { summary: 'x', status: { name: 'Done', statusCategory: { key: 'done' } }, timeoriginalestimate: 172800 } })!;
+  assert.equal(e.estimateDays, 8);
+  assert.deepEqual(baselineOf({ estimateDays: 47 }, [e], 75.34), { days: 47, source: 'project', epicSum: 8, tickets: 75.34, growth: 28.34, growthPct: 0.603, fetched: true });
+  // an Idea has no estimate: fall back to its epics' own
+  assert.deepEqual(baselineOf({ estimateDays: null }, [{ estimateDays: 8 }, { estimateDays: null }, { estimateDays: 12 }], 18), { days: 20, source: 'epics', epicSum: 20, tickets: 18, growth: -2, growthPct: -0.1, fetched: true });
+  // nothing estimated anywhere
+  assert.equal(baselineOf({ estimateDays: null }, [{ estimateDays: null }], 5).days, null);
+  // a snapshot from before estimates were read: ask for a refresh
+  assert.equal(baselineOf({}, [{}], 5).fetched, false);
+});
+
+// ---- estimate by quarter label ------------------------------------------------------
+test('quarters: labels parsed; estimate split by epic label, multi-quarter epics by sprint', () => {
+  assert.deepEqual(quarterLabels(['Q4-2026', 'block-join', 'q3_2026', 'Q3 2026', 'nested-json']), ['Q3-2026', 'Q4-2026']);
+  assert.deepEqual(quarterLabels(undefined), []);
+  const S = (name: string) => ({ name, state: 'closed' as const, startDate: null, endDate: null });
+  const ep = (key: string, quarters?: string[]): ProjectEpic => ({ key, summary: key, status: '', done: false, dueDate: null, quarters });
+  const epics = [ep('A', ['Q3-2026']), ep('B', ['Q3-2026', 'Q4-2026']), ep('C')];
+  const r = quarterTotals(epics, [
+    tk('A-1', { epicKey: 'A', originalDays: 4, remainingDays: 0, done: true }),
+    tk('B-1', { epicKey: 'B', originalDays: 3, remainingDays: 0, done: true, sprint: S('Data_Platform_2026_Q3_Sprint6') }), // → Q3
+    tk('B-2', { epicKey: 'B', originalDays: 5, remainingDays: 2, sprint: S('Q4 2026 Sprint 4') }),                         // → Q4
+    tk('B-3', { epicKey: 'B', originalDays: 1, remainingDays: 1 }),                                                        // no sprint → latest (Q4)
+    tk('C-1', { epicKey: 'C', originalDays: 2, remainingDays: 2 }),                                                        // unlabelled
+  ]);
+  assert.deepEqual(r.map((q) => [q.quarter, q.epics, q.estimate, q.done, q.remaining]), [
+    ['Q3-2026', ['A', 'B'], 7, 7, 0],
+    ['Q4-2026', ['B'], 6, 3, 3],
+    [null, ['C'], 2, 0, 2],
+  ]);
+  assert.equal(r.reduce((a, q) => a + q.estimate, 0), 15); // parts add up to the total
+  assert.deepEqual(quarterTotals([ep('X')], [tk('X-1', { epicKey: 'X', originalDays: 1 })]), []); // no labels anywhere: nothing to split
+});
+
+// ---- a closed epic closes its open tickets ------------------------------------------
+test('closed epic: open tickets closed out — 0 remaining, 100% done, in health and the report', () => {
+  // LP-76914-like: closed epic, 8 d delivered, 2 tickets (6 d) left open in Jira, one cancelled
+  const epic: ProjectEpic = { key: 'E-9', summary: 'Spike', status: 'Closed', done: true, dueDate: null, estimateDays: 16 };
+  const open1 = tk('T-91', { epicKey: 'E-9', originalDays: 4, remainingDays: 4, origSec: 4 * 21600, remSec: 4 * 21600 });
+  const raw = [
+    tk('T-90', { epicKey: 'E-9', originalDays: 8, remainingDays: 0, done: true, resolution: 'Done', origSec: 8 * 21600, remSec: 0 }),
+    open1,
+    tk('T-92', { epicKey: 'E-9', originalDays: 2, remainingDays: 2, origSec: 2 * 21600, remSec: 2 * 21600 }),
+    tk('T-93', { epicKey: 'E-9', originalDays: 6, remainingDays: 0, done: true, resolution: 'Invalid', origSec: 6 * 21600, remSec: 0 }),
+  ];
+  const ts = closeWithEpics([epic], raw);
+  assert.equal(raw[1].closedWithEpic, undefined); // input untouched
+  assert.deepEqual(ts.map((x) => !!x.closedWithEpic), [false, true, true, false]);
+  assert.deepEqual([...closedOutByEpic(ts)], [['E-9', { tickets: 2, days: 6, keys: ['T-91', 'T-92'], subtasks: 0, parents: [] }]]);
+  // health: cancelled + closed-out tickets are left out → 8 of 8 d, nothing remaining
+  const live = ts.filter((x) => !x.closedWithEpic && !(x.done && x.resolution === 'Invalid'));
+  assert.deepEqual([workTotals(live).done, workTotals(live).remaining, workTotals(live).current], [8, 0, 8]);
+  // the report row: 8 active, 8 delivered, 0 remaining → 100%
+  const r = buildReport({ project: 'x', date: '2026-11-17', epics: [epic], tickets: ts, sprints: [], engineers: 0, cal: [], prev: null });
+  assert.deepEqual([r.epics[0].est, r.epics[0].done, r.epics[0].rem], [8, 8, 0]);
+  // an open epic keeps its open tickets
+  assert.equal(closeWithEpics([{ ...epic, done: false }], [open1])[0].closedWithEpic, undefined);
+});
+
+test('closed story: its open sub-tasks are closed out even when the epic is open', () => {
+  // LP-76918-like: a story closed as Invalid, two sub-tasks never closed (invisible in Jira's epic view)
+  const epic: ProjectEpic = { key: 'E-5', summary: 'x', status: 'In Progress', done: false, dueDate: null };
+  const ts = closeWithEpics([epic], [
+    tk('S-1', { epicKey: 'E-5', originalDays: 6, remainingDays: 0, done: true, resolution: 'Invalid' }),
+    tk('S-2', { epicKey: 'E-5', originalDays: 4, remainingDays: 4, subtask: true, parentKey: 'S-1' }),
+    tk('S-3', { epicKey: 'E-5', originalDays: 2, remainingDays: 2, subtask: true, parentKey: 'S-1' }),
+    tk('S-4', { epicKey: 'E-5', originalDays: 3, remainingDays: 3 }),                               // open story: stays open
+    tk('S-5', { epicKey: 'E-5', originalDays: 1, remainingDays: 1, subtask: true, parentKey: 'S-4' }), // sub-task of an open story: stays
+  ]);
+  assert.deepEqual(ts.map((x) => x.closedBy ?? null), [null, 'story', 'story', null, null]);
+  assert.deepEqual(closedOutByEpic(ts).get('E-5'), { tickets: 2, days: 6, keys: ['S-2', 'S-3'], subtasks: 2, parents: ['S-1'] });
+});
+
+// ---- actual available capacity: max 8 d a person a sprint ---------------------------
+test('schedulable: available, capped at 8 d a sprint, scaled for the part left', () => {
+  const [a, b] = ['2026-11-13', '2026-11-26']; // Fri 13 – Thu 26: 10 weekdays
+  assert.equal(schedulable(10, a, b, a, b), 8);       // full sprint, no leave → 8, not 10
+  assert.equal(schedulable(6.5, a, b, a, b), 6.5);    // leave brings them under the cap → their available days
+  assert.equal(schedulable(6, '2026-11-19', b, a, b), 4.8); // from Thu 19: 6 of 10 weekdays left → cap 4.8
+  assert.equal(schedulable(3, '2026-11-19', b, a, b), 3);
+  assert.equal(schedulable(0, a, b, a, b), 0);
+});
+
+// ---- release readiness (Requirements Baseline v1) ----
+import { artifactOf, buildsOf, catOf, inferPlanningDay, releaseView, RELEASE_EPIC_KEY, type ReleaseTask } from '../backend/domain/release.ts';
+import { mapReleaseTask } from '../backend/jira/releaseMappers.ts';
+
+const rt = (o: Partial<ReleaseTask> & { key: string; summary: string }): ReleaseTask => ({
+  status: 'To Do', cat: 'todo', type: 'Task', assigneeId: null, assigneeName: null, created: '2026-10-01T09:00:00.000+0000',
+  dueDate: null, resolved: null, origSec: null, remSec: null, spentSec: null, fixVersions: [], ...o,
+});
+const relEpic = { key: 'LP-78935', summary: 'Release activities - 8.0.0.0', status: 'In Progress', cat: 'inprogress' as const, created: null, dueDate: null };
+
+test('release: artifact rules apply in order, case-insensitive, whole words where required', () => {
+  assert.equal(artifactOf('Patch Installation on AZURE'), 'Azure');
+  assert.equal(artifactOf('Patch Installation on AMI'), 'AMI'); // rule 2 beats rule 7
+  assert.equal(artifactOf('Deployment of build to SaaS Stage Environment'), 'SaaS');
+  assert.equal(artifactOf('Upload Plugins in Customer Portal'), 'Plugins');
+  assert.equal(artifactOf('[Patch] - Feature Upgrade Test'), 'Patch');
+  assert.equal(artifactOf('Sanity Testing on Snyk Reported Bugs'), 'Other release tasks');
+  assert.equal(artifactOf('Upload VHD'), 'Azure');
+  assert.equal(artifactOf('Camino review'), 'Other release tasks'); // "ami" inside a word is not AMI
+  assert.equal(artifactOf('Isolation tests'), 'Other release tasks'); // nor "iso"
+  assert.equal(artifactOf('Build the ISO'), 'ISO');
+  assert.equal(artifactOf('Export OVA'), 'OVA');
+});
+
+test('release: build tags, single and multiple', () => {
+  assert.deepEqual(buildsOf('[Build-3] Patch test'), [3]);
+  assert.deepEqual(buildsOf('[Build-3, 4, 5] Patch test'), [3, 4, 5]);
+  assert.deepEqual(buildsOf('[build-12]'), [12]);
+  assert.deepEqual(buildsOf('Patch test'), []);
+});
+
+test('release: epic key filter and status categories', () => {
+  assert.ok(RELEASE_EPIC_KEY.test('LP-78935'));
+  assert.ok(!RELEASE_EPIC_KEY.test('LP-12345678'));
+  assert.ok(!RELEASE_EPIC_KEY.test('XP-1'));
+  for (const k of ['COM-12', 'LSPM-3', 'COS-4815']) assert.ok(RELEASE_EPIC_KEY.test(k), k);
+  assert.ok(!RELEASE_EPIC_KEY.test('COMX-1'));
+  assert.ok(!RELEASE_EPIC_KEY.test('LP-1 OR 1=1'));
+  assert.equal(catOf('done'), 'done');
+  assert.equal(catOf('indeterminate'), 'inprogress');
+  assert.equal(catOf('new'), 'todo');
+  // a status named Scheduled is its own state, whichever category Jira files it under
+  assert.equal(catOf('new', 'Scheduled'), 'scheduled');
+  assert.equal(catOf('indeterminate', ' scheduled '), 'scheduled');
+  assert.equal(catOf('done', 'Scheduled'), 'done');
+  assert.equal(catOf('new', 'Rescheduled'), 'todo');
+});
+
+test('release: scheduled tasks are counted on their own and stay open', () => {
+  const ts = [
+    rt({ key: 'LP-1', summary: 'OVA build', cat: 'scheduled', assigneeId: 'a', assigneeName: 'Alex', origSec: 7200, remSec: 7200 }),
+    rt({ key: 'LP-2', summary: 'OVA upload', cat: 'todo', assigneeId: 'a', assigneeName: 'Alex', origSec: 3600, remSec: 3600 }),
+    rt({ key: 'LP-3', summary: 'AMI build', cat: 'done' }),
+  ];
+  const v = releaseView(relEpic, ts, '2026-11-17');
+  assert.deepEqual(v.counts, { total: 3, done: 1, inprogress: 0, scheduled: 1, todo: 1 });
+  assert.equal(v.hours.remaining, 3);                                   // scheduled work is still left to do
+  assert.equal(v.artifacts.find((a) => a.artifact === 'OVA')!.state, 'notstarted');
+  assert.equal(v.assignees[0].scheduled, 1);
+});
+
+test('release: planning day = most tasks created, earliest on a tie', () => {
+  const ts = [rt({ key: 'A', summary: '', created: '2026-10-02T10:00:00Z' }), rt({ key: 'B', summary: '', created: '2026-10-02T11:00:00Z' }),
+    rt({ key: 'C', summary: '', created: '2026-10-05T10:00:00Z' }), rt({ key: 'D', summary: '', created: '2026-10-05T10:00:00Z' })];
+  assert.equal(inferPlanningDay(ts), '2026-10-02');
+});
+
+test('release: metrics over the epic children', () => {
+  const v80 = { id: '100', name: '8.0.0.0', releaseDate: '2026-12-01', released: false };
+  const v711 = { id: '90', name: '7.11.0.2', releaseDate: '2026-09-01', released: true };
+  const tasks = [
+    rt({ key: 'LP-1', summary: '[Build-2] Patch Installation on AMI', cat: 'done', assigneeId: 'a', assigneeName: 'Alex', origSec: 7200, remSec: 3600, spentSec: 7200, fixVersions: [v80], dueDate: '2026-11-01' }),
+    rt({ key: 'LP-2', summary: '[Build-3, 4] [Patch] - Feature Upgrade Test', cat: 'inprogress', assigneeId: 'a', assigneeName: 'Alex', origSec: 36000, remSec: 18000, fixVersions: [v80], dueDate: '2026-11-10' }),
+    rt({ key: 'LP-3', summary: 'Upload Plugins in Customer Portal', cat: 'todo', assigneeId: 'b', assigneeName: 'Sam', origSec: 10800, remSec: 10800, fixVersions: [v711], dueDate: '2026-12-01' }),
+    rt({ key: 'LP-4', summary: 'Sanity Testing', cat: 'todo', created: '2026-10-08T10:00:00Z' , origSec: 3600, remSec: 3600 }),
+  ];
+  const v = releaseView(relEpic, tasks, '2026-11-17');
+  assert.deepEqual(v.counts, { total: 4, done: 1, inprogress: 1, scheduled: 0, todo: 2 });
+  assert.equal(v.pctDone, 25);
+  assert.equal(v.hours.estimate, 16);
+  assert.equal(v.hours.remaining, 9);      // Done task's leftover 1 h is excluded
+  assert.equal(v.hours.logged, 2);
+  assert.equal(v.days.estimate, 2.7);      // 16 h / 6
+  assert.equal(v.days.duration, 2);        // Alex: 12 h / 6 — the most-loaded person, not the sum
+  assert.equal(v.days.durationBy, 'Alex');
+  assert.equal(v.planning.day, '2026-10-01');
+  assert.equal(v.scopeAdded.tasks, 1);
+  assert.equal(v.scopeAdded.hours, 1);
+  assert.equal(v.builds.triggered, 4);
+  assert.deepEqual(v.builds.rows.map((r) => [r.build, r.tasks, r.done]), [[2, 1, 1], [3, 1, 0], [4, 1, 0]]);
+  assert.deepEqual(v.overdue.map((t) => t.key), ['LP-2']); // LP-1 is Done, LP-4 has no due date
+  assert.equal(v.release.date, '2026-12-01');
+  assert.equal(v.release.daysTo, 14);
+  const art = Object.fromEntries(v.artifacts.map((a) => [a.artifact, a]));
+  assert.equal(art.AMI.state, 'complete');
+  assert.equal(art.Patch.state, 'inprogress');
+  assert.equal(art.Patch.latestBuild, 4);
+  assert.equal(art.Plugins.state, 'notstarted');
+  assert.equal(art.Plugins.latestBuild, null);
+  assert.equal(art.ISO.state, 'none');
+  assert.deepEqual(v.gaps.otherFixVersion, ['LP-3']);
+  assert.deepEqual(v.gaps.noFixVersion, ['LP-4']);
+  assert.deepEqual(v.gaps.noBuildTag, ['LP-3', 'LP-4']);
+  assert.equal(v.assignees.at(-1)!.name, 'Unassigned');
+  assert.equal(v.assignees[0].loggedH, 2); // Alex logged 2 h of a 12 h estimate
+  // a hand-picked planning date wins
+  const m = releaseView(relEpic, tasks, '2026-11-17', { planningDate: '2026-10-08' });
+  assert.equal(m.planning.day, '2026-10-08');
+  assert.equal(m.scopeAdded.tasks, 0);
+});
+
+test('release: task mapper reads Jira JSON', () => {
+  const t = mapReleaseTask({ key: 'LP-9', fields: { summary: 'x', status: { name: 'In Review', statusCategory: { key: 'indeterminate' } }, timeoriginalestimate: 3600, timespent: null,
+    fixVersions: [{ id: '10', name: 'Not Applicable' }, { id: 11, name: '8.0.0.0', releaseDate: '2026-12-01' }], created: '2026-10-01T10:00:00.000+0545', duedate: '2026-11-01' } })!;
+  assert.equal(t.cat, 'inprogress');
+  assert.equal(t.origSec, 3600);
+  assert.equal(t.spentSec, null);
+  assert.deepEqual(t.fixVersions.map((v) => [v.id, v.releaseDate]), [['10', null], ['11', '2026-12-01']]);
+});
+
+// ---- widget grid geometry (src/components/gridLayout.ts) ----
+import { columnsFor, columnsOf, dropPlan, pack, rowsFor, rowUnit, unitsPx, visualOrder } from '../src/components/gridLayout.ts';
+
+{
+  // 5 columns of 100 px (gap 14): widgets 1–4 one column each, 5 is full width
+  const H: Record<string, number> = { w1: 200, w2: 120, w3: 300, w4: 150, w5: 100 };
+  const S: Record<string, number> = { w1: 1, w2: 1, w3: 1, w4: 1, w5: 6 };
+  const base = { span: (k: string) => S[k], height: (k: string) => H[k], cols: 5, colW: 100 };
+  const order = ['w1', 'w2', 'w3', 'w4', 'w5'];
+  const step = 114;
+
+  test('grid: masonry fills the shortest column; a span is capped to the columns', () => {
+    const { pos } = pack({ ...base, order });
+    assert.deepEqual(order.map((k) => pos.get(k)!.col), [0, 1, 2, 3, 0]);
+    assert.equal(pos.get('w5')!.span, 5);
+    assert.equal(pos.get('w5')!.top, 314); // under the tallest (w3: 300 + gap)
+  });
+
+  test('grid: dragging widget 2 onto column 4 moves only it sideways', () => {
+    const at = columnsOf(pack({ ...base, order }).pos);
+    const plan = dropPlan({ ...base, order, key: 'w2', at, left: 3 * step + 5, top: 0 });
+    assert.equal(plan.col, 3);
+    const { pos } = pack({ ...base, order: plan.order, col: (k) => (k === 'w2' ? plan.col : at[k]) });
+    assert.equal(pos.get('w1')!.col, 0); assert.equal(pos.get('w3')!.col, 2); assert.equal(pos.get('w4')!.col, 3);
+    assert.equal(pos.get('w2')!.col, 3);
+    assert.equal(pos.get('w2')!.top, 0);                 // it takes the top of column 4…
+    assert.equal(pos.get('w4')!.top, 120 + 14);          // …and widget 4 slides down under it
+  });
+
+  test('grid: the empty 5th column is a drop target', () => {
+    const at = columnsOf(pack({ ...base, order }).pos);
+    const plan = dropPlan({ ...base, order, key: 'w3', at, left: 4 * step, top: 0 });
+    const { pos } = pack({ ...base, order: plan.order, col: (k) => (k === 'w3' ? plan.col : at[k]) });
+    assert.deepEqual([pos.get('w3')!.col, pos.get('w3')!.top], [4, 0]);
+    assert.deepEqual(['w1', 'w2', 'w4'].map((k) => pos.get(k)!.col), [0, 1, 3]); // nobody else moved sideways
+  });
+
+  test('grid: dropping low in a column stacks the widget below the others there', () => {
+    const at = columnsOf(pack({ ...base, order }).pos);
+    const plan = dropPlan({ ...base, order, key: 'w4', at, left: 0, top: 260 });
+    const { pos } = pack({ ...base, order: plan.order, col: (k) => (k === 'w4' ? plan.col : at[k]) });
+    assert.deepEqual([pos.get('w4')!.col, pos.get('w4')!.top], [0, 214]); // under w1 (200 + gap)
+    assert.equal(pos.get('w1')!.top, 0);
+  });
+
+  test('grid: widening widget 1 keeps the others in their columns', () => {
+    const at = columnsOf(pack({ ...base, order }).pos);
+    const wide = { ...base, span: (k: string) => (k === 'w1' ? 2 : S[k]) };
+    const { pos } = pack({ ...wide, order, col: (k) => at[k] });
+    assert.deepEqual([pos.get('w1')!.col, pos.get('w1')!.span], [0, 2]);
+    assert.equal(pos.get('w2')!.col, 1);
+    assert.equal(pos.get('w2')!.top, 214);              // w2 slides down under the widened w1
+    assert.equal(pos.get('w3')!.top, 0);
+  });
+
+  test('grid: visual order is top-to-bottom, left-to-right', () => {
+    const { pos } = pack({ ...base, order });
+    assert.deepEqual(visualOrder(pos), ['w1', 'w2', 'w3', 'w4', 'w5']);
+  });
+}
+
+test('grid units: rows fill the visible height exactly; widgets snap to 1–4 rows', () => {
+  for (const h of [600, 760, 900, 1200]) {
+    const { rows, rowH } = rowUnit(h);
+    assert.ok(rows >= 2 && rows <= 4);
+    assert.ok(Math.abs(unitsPx(rows, rowH) - h) < 0.01, `rows fill ${h}px`);
+  }
+  assert.equal(rowUnit(900).rows, 4);
+  assert.equal(rowUnit(600).rows, 2);
+  const rowH = 200;
+  assert.equal(rowsFor(150, rowH), 1);
+  assert.equal(rowsFor(200, rowH), 1);
+  assert.equal(rowsFor(201, rowH), 2);
+  assert.equal(rowsFor(414, rowH), 2);   // 2 rows = 200 + 14 + 200
+  assert.equal(rowsFor(5000, rowH), 4);  // capped: the rest opens in "More"
+  assert.equal(columnsFor(1700, 300, 4), 4);
+  assert.equal(columnsFor(500, 300, 4), 1);
+});
+
+test('wfhConflicts: leave on an approved WFH day is flagged; pending WFH, denied leave and other people are not', async () => {
+  const { wfhConflicts } = await import('../backend/domain/dashboard.ts');
+  const R = (id: string, e: string, status: 'planned' | 'draft' | 'denied', typeName: string) =>
+    ({ id, employeeId: e, person: 'P' + e, team: 'T', status, typeName, startDate: '2026-11-23', endDate: '2026-11-25' });
+  const recs = [
+    R('w1', 'a', 'planned', 'Work From Home'), R('l1', 'a', 'draft', 'Annual Leave'),   // clash, leave pending
+    R('w2', 'b', 'draft', 'Work From Home'), R('l2', 'b', 'draft', 'Annual Leave'),     // WFH not approved: no clash
+    R('w3', 'c', 'planned', 'Work From Home'), R('l3', 'c', 'denied', 'Sick Leave'),    // leave denied: no clash
+    R('l4', 'a', 'planned', 'Sick Leave'),                                              // a: approved leave too
+  ];
+  const D = (requestId: string, employeeId: string, day: string) => ({ requestId, employeeId, day, fraction: 1 });
+  const days = [
+    D('w1', 'a', '2026-11-23'), D('w1', 'a', '2026-11-24'), D('l1', 'a', '2026-11-24'), D('l1', 'a', '2026-11-25'),
+    D('l4', 'a', '2026-11-23'),
+    D('w2', 'b', '2026-11-23'), D('l2', 'b', '2026-11-23'),
+    D('w3', 'c', '2026-11-23'), D('l3', 'c', '2026-11-23'),
+  ];
+  const c = wfhConflicts(recs, days, '2026-11-20', '2026-12-31');
+  assert.deepEqual(c.map((x) => [x.leaveId, x.leaveStatus, x.wfhId, x.days]), [
+    ['l4', 'planned', 'w1', ['2026-11-23']],
+    ['l1', 'draft', 'w1', ['2026-11-24']],
+  ]);
+  assert.equal(wfhConflicts(recs, days, '2026-11-25', '2026-12-31').length, 0); // window excludes the clash days
+  const { upcomingClashes } = await import('../backend/domain/dashboard.ts');
+  assert.deepEqual(upcomingClashes(c, '2026-11-24').map((x) => [x.leaveId, x.days]), [['l1', ['2026-11-24']]]); // the 23rd has passed
+});
+
+test('sprintScope: committed vs pulled from the next sprint vs backlog vs new vs pushed out', async () => {
+  const { sprintScope } = await import('../backend/domain/sprintScope.ts');
+  const cal = [
+    { name: 'Q4 2026 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26' },
+    { name: 'Q4 2026 Sprint 5', startDate: '2026-11-27', endDate: '2026-12-10' },
+  ];
+  const s4 = { id: '41', name: 'DP_2026_Q4_Sprint4', state: 'active' as const, startDate: '2026-11-13', endDate: '2026-11-26' };
+  const s5 = { id: '51', name: 'DP_2026_Q4_Sprint5', state: 'future' as const, startDate: null, endDate: null };
+  const T = (key: string, days: number, done: boolean, sprints: (typeof s4 | typeof s5)[], extra: object = {}) => ({
+    key, summary: key, status: done ? 'Done' : 'In Progress', done, epicKey: 'E', assigneeId: null, assigneeName: null,
+    originalDays: days, remainingDays: done ? 0 : days, origSec: days * 21600, remSec: done ? 0 : days * 21600,
+    sprint: sprints[sprints.length - 1] ?? null, sprints, rank: 0, ...extra });
+  const ch = (at: string, from: (typeof s4 | typeof s5)[], to: (typeof s4 | typeof s5)[]) => ({
+    at: at + 'T10:00:00.000+0545', from: from.map((s) => ({ id: s.id, name: s.name })), to: to.map((s) => ({ id: s.id, name: s.name })) });
+  const tickets = [
+    T('A', 3, true, [s4]),                         // planned before the start, done
+    T('B', 2, false, [s4]),                        // no sprint history: there from the start
+    T('C', 4, false, [s4]),                        // pulled forward from Sprint 5 mid-sprint
+    T('D', 1, true, [s4]),                         // created mid-sprint straight into it
+    T('E', 5, false, [s5]),                        // pushed out to Sprint 5
+    T('F', 2, false, [s4]),                        // from the backlog mid-sprint
+    T('G', 9, true, [s4], { resolution: 'Won\'t Do' }), // cancelled: ignored
+    T('H', 6, false, [s5]),                        // only ever in Sprint 5
+  ];
+  const history = {
+    A: [ch('2026-11-12', [], [s4])], B: [],
+    C: [ch('2026-11-10', [], [s5]), ch('2026-11-18', [s5], [s4])],
+    E: [ch('2026-11-12', [], [s4]), ch('2026-11-21', [s4], [s5])],
+    F: [ch('2026-11-20', [], [s4])], H: [ch('2026-11-10', [], [s5])], G: [],
+  };
+  const created = { A: '2026-11-01', B: '2026-11-01', C: '2026-11-01', D: '2026-11-19T09:00:00.000+0545', E: '2026-11-01', F: '2026-11-01', H: '2026-11-01' };
+  const r = sprintScope({ sprint: cal[0], next: cal[1], cal, tickets: tickets as any, history, created });
+  assert.deepEqual(r.committed.rows.map((x) => x.key), ['A', 'B']);
+  assert.deepEqual([r.committed.days, r.committed.doneDays, r.committed.remaining], [5, 3, 2]);
+  assert.deepEqual(r.added.rows.map((x) => [x.key, x.via]), [['C', 'next'], ['D', 'new'], ['F', 'backlog']]);
+  assert.deepEqual(r.added.bySource, { next: 4, backlog: 2, new: 1, other: 0 });
+  assert.deepEqual(r.removed.rows.map((x) => [x.key, x.via, x.at]), [['E', 'next', '2026-11-21']]);
+  assert.deepEqual(r.nextChange, { pulledIn: 4, pushedOut: 5 });
+  assert.equal(r.noHistory, 1); // D: Jira returned no history entry for it
+});
+
+test('sprintScope: the sprint start MOMENT splits initial from added scope (later the same day = added)', async () => {
+  const { sprintScope } = await import('../backend/domain/sprintScope.ts');
+  const cal = [{ name: 'Q4 2026 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26' }, { name: 'Q4 2026 Sprint 5', startDate: '2026-11-27', endDate: '2026-12-10' }];
+  const s4 = { id: '41', name: 'DP_2026_Q4_Sprint4', state: 'active' as const, startDate: '2026-11-13', endDate: '2026-11-26', startedAt: '2026-11-13T10:00:00.000+0545' };
+  const s5 = { id: '51', name: 'DP_2026_Q4_Sprint5', state: 'future' as const, startDate: null, endDate: null };
+  const T = (key: string) => ({ key, summary: key, status: 'To Do', done: false, epicKey: 'E', assigneeId: null, assigneeName: null,
+    originalDays: 1, remainingDays: 1, origSec: 21600, remSec: 21600, sprint: s4, sprints: [s4], rank: 0 });
+  const ch = (at: string, from: object[], to: object[]) => ({ at, from: from.map((x: any) => ({ id: x.id, name: x.name })), to: to.map((x: any) => ({ id: x.id, name: x.name })) });
+  const history = {
+    P: [ch('2026-11-13T09:30:00.000+0545', [], [s4])],   // planned 30 min before the start
+    L: [ch('2026-11-13T15:00:00.000+0545', [s5], [s4])], // pulled in 5 h after the start, same day
+    N: [],                                                // created after the start, straight into the sprint
+  };
+  const created = { P: '2026-11-10T09:00:00.000+0545', L: '2026-11-10T09:00:00.000+0545', N: '2026-11-13T12:00:00.000+0545' };
+  const r = sprintScope({ sprint: cal[0], next: cal[1], cal, tickets: ['P', 'L', 'N'].map(T) as any, history, created });
+  assert.deepEqual(r.committed.rows.map((x) => x.key), ['P']);
+  assert.deepEqual(r.added.rows.map((x) => [x.key, x.via]), [['L', 'next'], ['N', 'new']]);
+  assert.equal(r.startedAt, '2026-11-13T04:15:00.000Z');
+});
+
+test('sprintCheck: a sound plan near the sprint end reads as carry-over, not over capacity', async () => {
+  const { sprintCheck } = await import('../src/burn.ts');
+  const s = { name: 'Q4 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26', state: 'active' as const,
+    committed: 35, done: 15, remaining: 20, assignedPeople: 5, scheduleFull: 38, scheduleLeft: 9.6 };
+  const c = sprintCheck(s, '2026-11-25');
+  assert.equal(c.band, 'amber');
+  assert.deepEqual([c.daysLeft, c.carryOver, c.overPlanned], [2, 10.4, 0]);
+  assert.equal(c.text, 'Q4 Sprint 4: 35 d planned for 38 d of capacity (5 people) · 15 d done, 20 d still open with room for 9.6 d in the 2 working days left → about 10.4 d will carry over');
+  assert.equal(sprintCheck({ ...s, committed: 44 }, '2026-11-25').band, 'red');                      // planned over capacity
+  assert.equal(sprintCheck({ ...s, remaining: 8, done: 27 }, '2026-11-25').band, 'green');           // fits the days left
+});
+
+test('sprintName: calendar and Jira board names read the same', async () => {
+  const { sprintName } = await import('../src/format.ts');
+  for (const x of ['Q4 2026 Sprint 4', 'Data_Platform_2026_Q4_Sprint4', 'SOCWorkflow_Q4_26Sprint4', 'DI_Q4_26Sprint4']) assert.equal(sprintName(x), 'Q4 Sprint 4');
+  assert.equal(sprintName('Backlog sweep'), 'Backlog sweep');
+});
+
+// ---- Jira timestamps: the bulk changelog sends epoch ms, the rest ISO ----
+import { jiraTime } from '../backend/domain/sprintScope.ts';
+test('jiraTime: epoch ms (number or digits) → ISO, ISO kept, junk dropped', () => {
+  assert.equal(jiraTime(1763456789012), new Date(1763456789012).toISOString());
+  assert.equal(jiraTime('1763456789012'), new Date(1763456789012).toISOString());
+  assert.equal(jiraTime('2026-11-18T10:00:00.000+0100'), '2026-11-18T10:00:00.000+01:00');
+  assert.equal(jiraTime('2026-11-18T10:00:00.000Z'), '2026-11-18T10:00:00.000Z');
+  for (const v of [null, undefined, '', 'soon', NaN, {}]) assert.equal(jiraTime(v), null);
+});
+
+// ---- release schedule (Confluence) — the pure part; parsing is checked in a DOM ----
+import { byProduct, columnOf, monthTotals, monthWindow, statusTone, upcoming, type ScheduleRow } from '../src/releaseSchedule.ts';
+const sr = (o: Partial<ScheduleRow> & { product: string; release_date: string }, i = 1): ScheduleRow =>
+  ({ row: i, sprint: '', deployment: 'Cloud', version: '1.0', status: '', ...o });
+test('release schedule: header columns by text', () => {
+  assert.equal(columnOf('Product'), 'product');
+  assert.equal(columnOf('​Release date (planned)'), 'date');
+  assert.equal(columnOf('Cloud/On-prem'), 'deployment');
+  assert.equal(columnOf('on-prem'), 'deployment');
+  assert.equal(columnOf('Version'), 'version');
+  assert.equal(columnOf('STATUS'), 'status');
+  assert.equal(columnOf('Sprint'), 'sprint');
+  assert.equal(columnOf('Remarks'), null);
+});
+test('release schedule: window rolls over the year', () => {
+  assert.deepEqual(monthWindow(new Date(2026, 10, 30)), { this: '2026-11', next: '2026-12' });
+  assert.deepEqual(monthWindow(new Date(2026, 11, 31)), { this: '2026-12', next: '2027-01' });
+});
+test('release schedule: upcoming = this + next month, de-duplicated, blanks filled, by date then product', () => {
+  const win = { this: '2026-11', next: '2026-12' };
+  const rows = [
+    sr({ product: 'Fleet', release_date: '2026-12-04' }, 1),
+    sr({ product: 'AC', release_date: '2026-12-04', status: 'IN PROGRESS', sprint: 'S5' }, 2),
+    sr({ product: 'Logpoint', release_date: '2026-11-10', status: 'released' }, 3),
+    sr({ product: 'fleet', release_date: '2026-12-04' }, 4),   // the same release in another quarter table
+    sr({ product: 'LPSM', release_date: '2027-01-05' }, 5),    // outside the window
+    sr({ product: 'Plugins / Unix', release_date: '' }, 6),    // no date
+  ];
+  const up = upcoming(rows, win);
+  assert.deepEqual(up.map((r) => `${r.product}|${r.which}`), ['Logpoint|this', 'AC|next', 'Fleet|next']);
+  assert.equal(up[2].sprint, 'No sprint set');
+  assert.equal(up[2].status, 'Scheduled');
+  assert.equal(up[1].sprint, 'S5');
+  assert.deepEqual(monthTotals(up, win), [
+    { which: 'this', month: '2026-11', releases: 1, shipped: 1, to_ship: 0 },
+    { which: 'next', month: '2026-12', releases: 2, shipped: 0, to_ship: 2 },
+  ]);
+  assert.deepEqual(monthTotals([], win).map((t) => t.releases), [0, 0]);
+  assert.deepEqual(byProduct(up).map((g) => g.product), ['Logpoint', 'AC', 'Fleet']);
+});
+test('release schedule: status tones', () => {
+  assert.equal(statusTone('Released'), 'ok');
+  assert.equal(statusTone('completed'), 'ok');
+  assert.equal(statusTone('IN PROGRESS'), 'warn');
+  assert.equal(statusTone('Cancelled'), 'bad');
+  assert.equal(statusTone('halted'), 'bad');
+  assert.equal(statusTone('Scheduled'), 'neutral');
+});
+
+import { currentSprint, releasesBetween } from '../src/releaseSchedule.ts';
+test('release schedule: the current sprint and the releases inside it', () => {
+  const cal = [
+    { name: 'Q4 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26' },
+    { name: 'Q4 Sprint 5', startDate: '2026-11-27', endDate: '2026-12-10' },
+    { name: 'Q4 Sprint 6', startDate: '2026-12-11', endDate: '2026-12-24' },
+  ];
+  assert.equal(currentSprint(cal, '2026-11-30')?.name, 'Q4 Sprint 5');
+  assert.equal(currentSprint(cal, '2026-12-10')?.name, 'Q4 Sprint 5');
+  assert.equal(currentSprint(cal, '2026-11-01')?.name, 'Q4 Sprint 4'); // before any: the next to start
+  assert.equal(currentSprint(cal, '2027-01-05'), null);
+  const rows = [
+    sr({ product: 'Fleet', release_date: '2026-12-04' }, 1),
+    sr({ product: 'AC', release_date: '2026-11-27', status: 'released' }, 2),
+    sr({ product: 'fleet', release_date: '2026-12-04' }, 3),       // duplicate
+    sr({ product: 'LPSM', release_date: '2026-12-11' }, 4),        // next sprint
+    sr({ product: 'Logpoint', release_date: '2026-11-26' }, 5),    // previous sprint
+  ];
+  const l = releasesBetween(rows, '2026-11-27', '2026-12-10', '2026-11-30');
+  assert.deepEqual(l.map((r) => `${r.product}|${r.daysAway}|${r.status}`), ['AC|-3|released', 'Fleet|4|Scheduled']);
 });
