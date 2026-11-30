@@ -69,6 +69,7 @@ export const api = {
   deleteRun: (id: string, date: string) => call<{ ok: boolean }>('deleteRun', { id, date }),
   linkPerson: (accountId: string, employeeId: string) => call<{ ok: boolean }>('linkPerson', { accountId, employeeId }),
   reportUiError: (view: string, message: string, stack: string) => call<{ ok: boolean }>('reportUiError', { view, message, stack }),
+  getReleaseSchedule: () => call<{ jiraSite: string | null; page: { id: string; title: string; html: string; version: number | null; url: string } | null; fetchedAt: string }>('getReleaseSchedule'),
   getReleaseEpics: (product: string) => call<{ products: RelProduct[]; product: string; jiraSite: string | null; epics: RelEpic[] }>('getReleaseEpics', { product }),
   getRelease: (epic: string) => call<ReleaseData>('getRelease', { epic }),
   setReleasePlanningDate: (epic: string, date: string | null) => call<{ ok: boolean }>('setReleasePlanningDate', { epic, date }),

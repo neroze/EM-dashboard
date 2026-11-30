@@ -8,6 +8,9 @@
 // date wins over the inferred one (4); fix-version tickets outside the epic
 // are counted separately (5).
 
+/** Confluence: "Guardsix Release Schedule", the release board's landing view (read live) */
+export const RELEASE_SCHEDULE_PAGE = '4799267521';
+
 /** the product lines with a release board, each one Jira project; the first is the default */
 export const RELEASE_PRODUCTS = [
   { id: 'logpoint', name: 'Logpoint', project: 'LP' },

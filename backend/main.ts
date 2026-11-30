@@ -15,7 +15,7 @@ import * as T from './teams.ts';
 import * as P from './projects.ts';
 import * as R from './releases.ts';
 import * as TG from './talent.ts';
-import { outsideCounts, releaseProduct, releaseView, RELEASE_EPIC_KEY, RELEASE_PRODUCTS } from './domain/release.ts';
+import { outsideCounts, releaseProduct, releaseView, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, RELEASE_SCHEDULE_PAGE } from './domain/release.ts';
 import { parseSnapshot } from './domain/forecastReport.ts';
 import { createJira, JiraError } from './jira/client.ts';
 import { cleanSite } from './jira/mappers.ts';
@@ -369,6 +369,13 @@ export const api: Record<string, TinyApiHandler> = {
     const entry = `${new Date().toISOString()} [${String(view ?? '?').slice(0, 40)}] ${String(message ?? '').slice(0, 500)}\n${String(stack ?? '').slice(0, 4000)}\n\n`;
     await tjs.writeFile(path, new TextEncoder().encode((old + entry).slice(-50_000)));
     return { ok: true };
+  },
+  /** the Guardsix Release Schedule Confluence page, live (nothing cached); the page parses it */
+  getReleaseSchedule: async (_: unknown, app) => {
+    const j = await getJira(app);
+    if (!j) return { jiraSite: null, page: null, fetchedAt: new Date().toISOString() };
+    try { return { jiraSite: j.site, page: await createJira(j.site, j.email, j.token, 60_000).confluencePage(RELEASE_SCHEDULE_PAGE), fetchedAt: new Date().toISOString() }; }
+    catch (e) { throw new Error(e instanceof JiraError ? e.message : 'Could not reach Confluence.'); }
   },
   // ---- release readiness (live from Jira on every call; nothing cached) ---------
   getReleaseEpics: async ({ product }: { product?: string } = {}, app) => {

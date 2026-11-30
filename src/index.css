@@ -1935,3 +1935,30 @@ button.sd-alert:hover, button.sd-alert:focus-visible { background: color-mix(in 
 @media (prefers-reduced-motion: reduce) { .sync-btn.syncing .sync-icon { animation: none; } }
 /* People board: sprint tickets in no tracked project */
 .pp-chip.pp-other, .pp-proj.pp-other { border-style: dashed; }
+
+/* ---- release schedule (Release board landing, from Confluence) ---- */
+.rs { display: flex; flex-direction: column; gap: 10px; min-width: 0; transition: opacity .2s; }
+.rs.rs-refreshing { opacity: .55; }
+.rs-head { gap: 10px; align-items: center; }
+.rs-title { margin: 0; font-size: 17px; }
+.rs-summary { margin: 0; font-size: 14px; min-height: 1.4em; }
+.rs-months { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.rs-month { background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 3px; min-width: 0; box-shadow: var(--widget-shadow); }
+.rs-month-l { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.rs-month-v { font-size: 30px; font-weight: 650; line-height: 1.15; }
+.rs-month-s { font-size: 12.5px; }
+.rs-bar { gap: 8px; align-items: center; margin-top: 6px; }
+.rs-bar .sec { margin: 0; }
+.rs-products { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 12px; align-items: start; }
+.rs-card { background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 12px 14px; min-width: 0; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--widget-shadow); }
+.rs-card-head b { font-size: 14px; }
+.rs-scroll { overflow-x: auto; min-width: 0; }
+.rs-table { width: 100%; }
+.rs-table td, .rs-table th { white-space: nowrap; }
+.rs-pill { display: inline-block; font-size: 10.5px; font-weight: 650; letter-spacing: .03em; padding: 2px 8px; border-radius: 999px; border: 1px solid transparent;
+  color: var(--muted); background: color-mix(in srgb, var(--muted) 14%, transparent); }
+.rs-pill.ok { color: var(--band-green); background: color-mix(in srgb, var(--band-green) 14%, transparent); }
+.rs-pill.warn { color: var(--band-amber); background: color-mix(in srgb, var(--band-amber) 16%, transparent); }
+.rs-pill.bad { color: var(--band-red); background: color-mix(in srgb, var(--band-red) 14%, transparent); }
+.rs-skel { display: block; height: .9em; margin: 4px 0; border-radius: 4px; background: var(--panel-2); }
+.rs-sprint { border-left: 3px solid var(--accent); }

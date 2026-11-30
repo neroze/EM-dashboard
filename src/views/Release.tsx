@@ -10,11 +10,11 @@ import { copyList, type Item } from '../copy.ts';
 import { fmtAgo, fmtShort } from '../format.ts';
 import { CopyButton } from '../components/CopyButton.tsx';
 import { Select } from '../components/Select.tsx';
+import { ReleaseSchedule } from './ReleaseSchedule.tsx';
 import { MultiSelect } from '../components/MultiSelect.tsx';
 import { Sortable } from '../components/Sortable.tsx';
 import { autoLayout, LAYOUT_RESET_EVENT } from '../state/layout.ts';
 
-const EPIC_KEY = 'leave-radar.release.epic';       // the last epic, per product: { [productId]: key }
 const PRODUCT_KEY = 'leave-radar.release.product';
 const NO_FILTER = { artifact: [] as string[], assignee: [] as string[], status: [] as string[] };
 const NOBODY = '__none';
@@ -58,11 +58,6 @@ function EpicOption({ e }: { e: RelEpic }) {
 const EPIC_RANK: Record<RelCat, number> = { inprogress: 0, scheduled: 1, todo: 1, done: 2 };
 const sortEpics = (list: RelEpic[]) => [...list].sort((a, b) => EPIC_RANK[a.cat] - EPIC_RANK[b.cat]);
 
-function readEpics(): Record<string, string> {
-  try { const v = JSON.parse(localStorage.getItem(EPIC_KEY) ?? 'null'); return v && typeof v === 'object' ? v : typeof v === 'string' ? { logpoint: v } : {}; } catch { return {}; }
-}
-const readEpic = (product: string): string | null => readEpics()[product] ?? null;
-function keepEpic(product: string, k: string) { try { localStorage.setItem(EPIC_KEY, JSON.stringify({ ...readEpics(), [product]: k })); } catch { /* not remembered */ } }
 function readProduct(): string { try { return localStorage.getItem(PRODUCT_KEY) || 'logpoint'; } catch { return 'logpoint'; } }
 function keepProduct(id: string) { try { localStorage.setItem(PRODUCT_KEY, id); } catch { /* not remembered */ } }
 
@@ -141,9 +136,8 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
       r.epics = sortEpics(r.epics);
       setProducts(r.products); setSite(r.jiraSite); setEpics(r.epics);
       if (!r.jiraSite) { setErr('Connect Jira in Settings to see release readiness.'); return; }
-      const keep = readEpic(r.product);
-      // keep the current epic only while it is in this product's list (a refresh); else the remembered one, else the first
-      setEpic((cur) => (cur && r.epics.some((e) => e.key === cur) ? cur : keep && r.epics.some((e) => e.key === keep) ? keep : r.epics[0]?.key ?? null));
+      // keep the current epic only while it is in this product's list (a refresh); none picked = the release schedule
+      setEpic((cur) => (cur && r.epics.some((e) => e.key === cur) ? cur : null));
       const proj = r.products.find((p) => p.id === r.product)?.project ?? '';
       if (!r.epics.length) setErr(`No release epics in ${proj}: an Epic whose summary contains “Release” and “Activity” or “Activities”.`);
     } catch (e: any) { if (n === epicSeq.current) { setEpics([]); setErr(String(e?.message ?? e)); } }
@@ -158,7 +152,7 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
   }, []);
 
   useEffect(() => { void loadEpics(product); }, [loadEpics, product]);
-  useEffect(() => { if (epic) { keepEpic(product, epic); setData((d) => (d?.epic.key === epic ? d : null)); void load(epic); } }, [epic, load]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (epic) { setData((d) => (d?.epic.key === epic ? d : null)); void load(epic); } }, [epic, load]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const pickProduct = (id: string) => {
     if (id === product) return;
@@ -184,9 +178,11 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
       <Select<string> className="rel-product" value={product} onChange={pickProduct} title="Pick a product line"
         options={(products.length ? products : [{ id: product, name: product, project: '' }]).map((p) => ({ value: p.id, label: <span>{p.name} {p.project && <span className="muted small">{p.project}</span>}</span> }))} />
       <span className="small muted">Release</span>
-      {epics === null ? <span className="muted small">Loading…</span> : epics.length ? <Select<string> className="rel-pick" value={epic ?? ''} onChange={(k) => { setEpic(k); setTf(NO_FILTER); setBurnOff(new Set()); }} minWidth={320} title="Pick a release epic"
-        display={(() => { const e = epics.find((x) => x.key === epic); return e ? <span>{e.summary} <span className="muted small">{e.key}</span></span> : ''; })()}
-        options={epics.map((e) => ({ value: e.key, label: <EpicOption e={e} /> }))} /> : <span className="muted small">none</span>}
+      {epics === null ? <span className="muted small">Loading…</span> : <Select<string> className="rel-pick" value={epic ?? ''} onChange={(k) => { if (!k) { seq.current++; setData(null); setLoading(false); setErr(''); } setEpic(k || null); setTf(NO_FILTER); setBurnOff(new Set()); }} minWidth={320} title="Pick a release epic"
+        display={(() => { const e = epics.find((x) => x.key === epic); return e ? <span>{e.summary} <span className="muted small">{e.key}</span></span> : <span>Release schedule <span className="muted small">this &amp; next month</span></span>; })()}
+        options={[{ value: '', label: <span><b>Release schedule</b> <span className="muted small">all products · this &amp; next month (Confluence)</span></span> },
+          ...epics.map((e) => ({ value: e.key, label: <EpicOption e={e} />, group: 'Release epics' }))]} />}
+      {epic && <button type="button" className="link small" onClick={() => { seq.current++; setData(null); setLoading(false); setErr(''); setEpic(null); }} title="Back to the release schedule">← Schedule</button>}
       {data && <span className="muted small"><JiraKey k={data.epic.key} site={site} /> · {data.epic.status}</span>}
       <div className="spacer" />
       {data && <>
@@ -198,7 +194,8 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
     </div>
   );
 
-  if (!epics && !products.length) return <div className="empty">Loading release epics…</div>;
+  // no release picked: the schedule of every product's releases, this month and next
+  if (!epic) return <div className="cap-wrap rel-board">{picker}{err && <div className="banner">{err}</div>}<ReleaseSchedule version={version} /></div>;
   if (!data) return <div className="cap-wrap rel-board">{picker}<div className="empty">{err || 'Loading the release from Jira…'}</div></div>;
 
   const d = data, c = d.counts;

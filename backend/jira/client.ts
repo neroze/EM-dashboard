@@ -30,7 +30,7 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), timeoutMs);
       try {
-        res = await fetch(base + path, {
+        res = await fetch(path.startsWith('https://') ? path : base + path, {
           method,
           headers: { Authorization: auth, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
           body: body ? JSON.stringify(body) : undefined,
@@ -169,6 +169,23 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       }
       if (!canBrowse) return `the Jira account in Settings can sign in but cannot browse project ${project} — ask a Jira admin to restore its access (project role or group), or use an account that has it`;
       return `${key} is not visible: it was deleted or moved to another key, or an issue security level hides it from this account`;
+    },
+
+    /** a Confluence page on the same Atlassian site, rendered as HTML (body.view: date chips are
+     *  <time datetime>, status macros plain text). Read-only; the same email + API token as Jira. */
+    async confluencePage(id: string): Promise<{ id: string; title: string; html: string; version: number | null; url: string }> {
+      if (!/^\d{1,15}$/.test(id)) throw new JiraError('A Confluence page id is digits only.', 400);
+      let r: any;
+      try { r = await request('GET', `https://${site}/wiki/rest/api/content/${id}?expand=body.view,version`); }
+      catch (e) {
+        if (e instanceof JiraError && (e.status === 401 || e.status === 403 || e.status === 404))
+          throw new JiraError(`Confluence ${e.status}: the Jira account in Settings cannot read page ${id}${e.status === 401 ? ' (check the email and API token)' : ' (it needs view access to the page)'}.`, e.status);
+        throw e;
+      }
+      const html = r?.body?.view?.value;
+      if (typeof html !== 'string') throw new JiraError(`Confluence returned no body for page ${id}.`, 502);
+      const webui = typeof r?._links?.webui === 'string' ? r._links.webui : `/pages/${id}`;
+      return { id, title: String(r?.title ?? ''), html, version: typeof r?.version?.number === 'number' ? r.version.number : null, url: `https://${site}/wiki${webui}` };
     },
 
     /** the 30 newest release epics in one product line's project (a RELEASE_PRODUCTS key, never user text) */

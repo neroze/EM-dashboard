@@ -1213,3 +1213,74 @@ test('jiraTime: epoch ms (number or digits) → ISO, ISO kept, junk dropped', ()
   assert.equal(jiraTime('2026-11-18T10:00:00.000Z'), '2026-11-18T10:00:00.000Z');
   for (const v of [null, undefined, '', 'soon', NaN, {}]) assert.equal(jiraTime(v), null);
 });
+
+// ---- release schedule (Confluence) — the pure part; parsing is checked in a DOM ----
+import { byProduct, columnOf, monthTotals, monthWindow, statusTone, upcoming, type ScheduleRow } from '../src/releaseSchedule.ts';
+const sr = (o: Partial<ScheduleRow> & { product: string; release_date: string }, i = 1): ScheduleRow =>
+  ({ row: i, sprint: '', deployment: 'Cloud', version: '1.0', status: '', ...o });
+test('release schedule: header columns by text', () => {
+  assert.equal(columnOf('Product'), 'product');
+  assert.equal(columnOf('​Release date (planned)'), 'date');
+  assert.equal(columnOf('Cloud/On-prem'), 'deployment');
+  assert.equal(columnOf('on-prem'), 'deployment');
+  assert.equal(columnOf('Version'), 'version');
+  assert.equal(columnOf('STATUS'), 'status');
+  assert.equal(columnOf('Sprint'), 'sprint');
+  assert.equal(columnOf('Remarks'), null);
+});
+test('release schedule: window rolls over the year', () => {
+  assert.deepEqual(monthWindow(new Date(2026, 10, 30)), { this: '2026-11', next: '2026-12' });
+  assert.deepEqual(monthWindow(new Date(2026, 11, 31)), { this: '2026-12', next: '2027-01' });
+});
+test('release schedule: upcoming = this + next month, de-duplicated, blanks filled, by date then product', () => {
+  const win = { this: '2026-11', next: '2026-12' };
+  const rows = [
+    sr({ product: 'Fleet', release_date: '2026-12-04' }, 1),
+    sr({ product: 'AC', release_date: '2026-12-04', status: 'IN PROGRESS', sprint: 'S5' }, 2),
+    sr({ product: 'Logpoint', release_date: '2026-11-10', status: 'released' }, 3),
+    sr({ product: 'fleet', release_date: '2026-12-04' }, 4),   // the same release in another quarter table
+    sr({ product: 'LPSM', release_date: '2027-01-05' }, 5),    // outside the window
+    sr({ product: 'Plugins / Unix', release_date: '' }, 6),    // no date
+  ];
+  const up = upcoming(rows, win);
+  assert.deepEqual(up.map((r) => `${r.product}|${r.which}`), ['Logpoint|this', 'AC|next', 'Fleet|next']);
+  assert.equal(up[2].sprint, 'No sprint set');
+  assert.equal(up[2].status, 'Scheduled');
+  assert.equal(up[1].sprint, 'S5');
+  assert.deepEqual(monthTotals(up, win), [
+    { which: 'this', month: '2026-11', releases: 1, shipped: 1, to_ship: 0 },
+    { which: 'next', month: '2026-12', releases: 2, shipped: 0, to_ship: 2 },
+  ]);
+  assert.deepEqual(monthTotals([], win).map((t) => t.releases), [0, 0]);
+  assert.deepEqual(byProduct(up).map((g) => g.product), ['Logpoint', 'AC', 'Fleet']);
+});
+test('release schedule: status tones', () => {
+  assert.equal(statusTone('Released'), 'ok');
+  assert.equal(statusTone('completed'), 'ok');
+  assert.equal(statusTone('IN PROGRESS'), 'warn');
+  assert.equal(statusTone('Cancelled'), 'bad');
+  assert.equal(statusTone('halted'), 'bad');
+  assert.equal(statusTone('Scheduled'), 'neutral');
+});
+
+import { currentSprint, releasesBetween } from '../src/releaseSchedule.ts';
+test('release schedule: the current sprint and the releases inside it', () => {
+  const cal = [
+    { name: 'Q4 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26' },
+    { name: 'Q4 Sprint 5', startDate: '2026-11-27', endDate: '2026-12-10' },
+    { name: 'Q4 Sprint 6', startDate: '2026-12-11', endDate: '2026-12-24' },
+  ];
+  assert.equal(currentSprint(cal, '2026-11-30')?.name, 'Q4 Sprint 5');
+  assert.equal(currentSprint(cal, '2026-12-10')?.name, 'Q4 Sprint 5');
+  assert.equal(currentSprint(cal, '2026-11-01')?.name, 'Q4 Sprint 4'); // before any: the next to start
+  assert.equal(currentSprint(cal, '2027-01-05'), null);
+  const rows = [
+    sr({ product: 'Fleet', release_date: '2026-12-04' }, 1),
+    sr({ product: 'AC', release_date: '2026-11-27', status: 'released' }, 2),
+    sr({ product: 'fleet', release_date: '2026-12-04' }, 3),       // duplicate
+    sr({ product: 'LPSM', release_date: '2026-12-11' }, 4),        // next sprint
+    sr({ product: 'Logpoint', release_date: '2026-11-26' }, 5),    // previous sprint
+  ];
+  const l = releasesBetween(rows, '2026-11-27', '2026-12-10', '2026-11-30');
+  assert.deepEqual(l.map((r) => `${r.product}|${r.daysAway}|${r.status}`), ['AC|-3|released', 'Fleet|4|Scheduled']);
+});
