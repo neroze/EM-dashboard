@@ -7,7 +7,9 @@ import { approveLeave } from '../approve.ts';
 import type { Dashboard, DashItem, LeaveRecord, Status, WfhConflict } from '../types.ts';
 import { fmtDays, fmtRange } from '../format.ts';
 import { addDays } from '../../backend/domain/dates.ts';
+import { upcomingClashes } from '../../backend/domain/dashboard.ts';
 import { defaultFilters, setState, type View } from './filters.ts';
+import { syncSummary } from './sync.ts';
 import type { ViewGroup } from '../components/ViewNav.tsx';
 
 export interface TrayActions {
@@ -194,7 +196,7 @@ function statusText(d: Dashboard, teamOrder: string[]): string {
     '',
     ...block('Working from home today', d.wfh.today.items),
     '',
-    ...clashText(d.wfhConflicts ?? []),
+    ...clashText(upcomingClashes(d.wfhConflicts, d.today)),
     ...block(`On leave ${nw}`, d.leave.nextWeek.items, 'that week'),
     '',
     ...block(`Working from home ${nw}`, d.wfh.nextWeek.items, 'that week'),
@@ -244,7 +246,7 @@ function menu(d: Dashboard | null, status: Status, drafts: LeaveRecord[], groups
     head = [
       NOOP(`${day(d.today)} — ${summary}`),
       { separator: true },
-      ...clashSection(d.wfhConflicts ?? []),
+      ...clashSection(upcomingClashes(d.wfhConflicts, d.today)),
       ...todaySection('On Leave Today', 'Nobody on leave today', out, t, d.today, 'open:dashboard'),
       { separator: true },
       ...todaySection('Working From Home Today', 'Nobody working from home today', wfh, t, d.today, 'open:dashboard'),
@@ -261,7 +263,7 @@ function menu(d: Dashboard | null, status: Status, drafts: LeaveRecord[], groups
     ...(groups.length ? [{ id: 'noop', label: 'Go To', submenu: goTo(groups) }] : []),
     { separator: true },
     { id: 'sync', label: status.syncing ? 'Syncing…' : 'Sync Now', enabled: status.configured && !status.syncing },
-    NOOP(status.syncing ? 'Fetching from BambooHR…' : synced),
+    ...(status.syncing ? [NOOP(syncSummary(status).busy ?? 'Syncing…')] : [NOOP(synced), NOOP(syncSummary(status).lines[1])]),
     { id: 'settings', label: 'Settings…', enabled: status.configured },
   ];
 }
@@ -315,7 +317,7 @@ export function useTray(status: Status | null, dataVersion: number, actions: Tra
       text.current = d ? statusText(d, status.teams.map((t) => t.name)) : '';
       const out = d ? people(d.leave.today.items).length : 0;
       const wfh = d ? people(d.wfh.today.items).length : 0;
-      const clashes = d?.wfhConflicts?.length ?? 0;
+      const clashes = d ? upcomingClashes(d.wfhConflicts, d.today).length : 0;
       void tiny.tray.set({
         icon: trayIcon(),
         title: d ? `${out} out${clashes ? ' ⚠' : ''}` : '',

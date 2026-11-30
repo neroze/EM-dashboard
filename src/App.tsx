@@ -17,7 +17,9 @@ import { SetupView } from './views/Setup.tsx';
 import { PeopleView } from './views/People.tsx';
 import { OverviewView } from './views/Overview.tsx';
 import { ProjectHealthView } from './views/ProjectHealth.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { ReleaseBoard } from './views/Release.tsx';
+import { syncSummary } from './state/sync.ts';
 import { TalentBoard } from './views/Talent.tsx';
 import { TeamHeader } from './components/TeamHeader.tsx';
 import { ViewNav, type ViewGroup } from './components/ViewNav.tsx';
@@ -284,6 +286,7 @@ export default function App() {
   }
 
   const f = ui.filters;
+  const sync = syncSummary(status);
   return (
     <TeamColorProvider teams={status.teams}>
     <div className="app">
@@ -295,11 +298,11 @@ export default function App() {
         </div>
         <ViewNav groups={VIEW_GROUPS} view={ui.view} onPick={(v) => setState({ view: v })}
           badge={(id) => id === 'projects' && offTrack > 0 ? <span className="band red tab-count" title="Projects off track">{offTrack}</span> : null} />
-        <span className={'sync-state small' + (status.lastError ? ' warn-text' : ' muted')} title={status.lastAttemptAt ? `last attempt ${fmtAgo(status.lastAttemptAt)}` : ''}>
-          {status.syncing ? 'Syncing…' : `Synced ${fmtAgo(status.lastSyncAt)}`}
+        <span className={'sync-state small' + (status.lastError || status.jira.errors.length ? ' warn-text' : ' muted')} title={sync.lines.join('\n')}>
+          {sync.label}
         </span>
-        <button type="button" className="top-act" onClick={syncNow} disabled={status.syncing} aria-label="Sync now"
-          title={`Sync now (⌘R) · ${status.syncing ? 'syncing…' : `synced ${fmtAgo(status.lastSyncAt)}`}`}><span aria-hidden="true">⟳</span><span className="lbl"> Sync</span></button>
+        <button type="button" className={'top-act sync-btn' + (status.syncing ? ' syncing' : '')} onClick={syncNow} disabled={status.syncing} aria-label={status.syncing ? 'Syncing BambooHR and Jira' : 'Sync BambooHR and Jira'} aria-busy={status.syncing}
+          title={`Sync BambooHR leave and Jira projects (⌘R)\n${sync.lines.join('\n')}`}><span className="sync-icon" aria-hidden="true">⟳</span><span className="lbl"> {status.syncing ? 'Syncing' : 'Sync'}</span></button>
         <button type="button" className="top-act" onClick={() => doExport('csv')} title="Export CSV (⌘E) · Excel: ⌘⇧E" aria-label="Export"><span aria-hidden="true">⤓</span><span className="lbl"> Export</span></button>
         <button type="button" className="top-act" onClick={() => setTheme(nextTheme(theme))}
           title={`Appearance: ${themeInfo.label} — click for ${THEMES.find((t) => t.id === nextTheme(theme))!.label}`} aria-label={`Appearance: ${themeInfo.label}`}>
@@ -312,6 +315,13 @@ export default function App() {
       {status.lastError && (
         <div className="banner">
           Sync failed: {status.lastError}. Showing cached data from {status.lastSyncAt ? `the last good sync, ${fmtAgo(status.lastSyncAt)}` : 'no successful sync yet'}.
+          <button type="button" className="link" onClick={syncNow}>Retry</button>
+        </div>
+      )}
+      {status.jira.errors.length > 0 && !status.syncing && (
+        <div className="banner">
+          Jira: {status.jira.errors.length === 1 ? status.jira.errors[0] : `${status.jira.errors.length} projects could not be pulled — ${status.jira.errors.join(' · ')}`}.
+          Showing their last pulled data.
           <button type="button" className="link" onClick={syncNow}>Retry</button>
         </div>
       )}
@@ -329,20 +339,21 @@ export default function App() {
             rangeNote={ui.view === 'capacity' ? (f.preset === 'months' ? 'Capacity shown per month' : `${fmtRange(f.from, f.to)} · per sprint`)
               : f.preset === 'months' ? undefined : fmtRange(f.from, f.to)} />}
           <main className="main">
+            <ErrorBoundary view={ui.view}>
             {ui.view === 'dashboard' && <DashboardView data={dash} typeOrder={lookups?.types.map((t) => t.name) ?? []}
-              onRefresh={syncNow} syncing={status.syncing} lastSyncAt={status.lastSyncAt}
               filters={f} version={dataVersion} />}
             {ui.view === 'longleave' && (
-              <LongLeaveView filters={f} version={dataVersion} typeOrder={lookups?.types.map((t) => t.name) ?? []} onRefresh={syncNow} syncing={status.syncing} lastSyncAt={status.lastSyncAt} />
+              <LongLeaveView filters={f} version={dataVersion} typeOrder={lookups?.types.map((t) => t.name) ?? []} />
             )}
             {ui.view === 'calendar' && <CalendarView data={cal} today={lookups?.today ?? ''} />}
             {ui.view === 'list' && <ListView rows={rows} sprints={lookups?.sprints} today={lookups?.today} />}
             {ui.view === 'capacity' && <CapacityView periods={cap} filters={f} version={dataVersion} />}
             {ui.view === 'projects' && <ProjectHealthView version={dataVersion} onRed={setOffTrack} />}
             {ui.view === 'people' && <PeopleView version={dataVersion} />}
-            {ui.view === 'release' && <ReleaseBoard />}
+            {ui.view === 'release' && <ReleaseBoard version={dataVersion} />}
             {ui.view === 'talent' && <TalentBoard version={dataVersion} />}
             {ui.view === 'overview' && <OverviewView version={dataVersion} onOpenProject={() => setState({ view: 'projects' })} />}
+            </ErrorBoundary>
           </main>
         </div>
         {lookups && ui.view !== 'projects' && ui.view !== 'people' && ui.view !== 'overview' && ui.view !== 'release' && ui.view !== 'talent' && (

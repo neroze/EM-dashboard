@@ -4,13 +4,15 @@
 // the leave type.
 import { Fragment, useEffect, useLayoutEffect, useState, type MouseEvent, type ReactNode } from 'react';
 import { holdPosition, restorePosition } from '../scrollAnchor.ts';
-import { api, type BandName, type Finish, type ForecastReport, type LeaveDate, type ProjectHealth, type ProjectInput, type ProjectsData, type ProjectTrack, type ReportEpicRow } from '../api.ts';
+import { api, type BandName, type Finish, type ForecastReport, type LeaveDate, type ProjectHealth, type ProjectInput, type ProjectsData, type ScopeRow, type ScopeSource, type SprintScopeData, type ReportEpicRow } from '../api.ts';
 import { fmtAgo, fmtRange, fmtShort, leaveRanges, sprintName } from '../format.ts';
 import { Select } from '../components/Select.tsx';
 import { CopyButton } from '../components/CopyButton.tsx';
 import { BurnBar } from './BurnBar.tsx';
-import { forgetProjectUi, PROJECT_OPEN_KEY } from '../state/projectUi.ts';
-import { baselineText, driftWarn, progressText, sprintPace } from '../burn.ts';
+import { forgetProjectUi, newProject, PROJECT_OPEN_KEY, saveProjectInput } from '../state/projectUi.ts';
+import { baselineText, driftWarn, liveSprint, progressText, sprintPace } from '../burn.ts';
+import { SprintNow } from '../components/SprintNow.tsx';
+import { ProjectEditor } from '../components/ProjectEditor.tsx';
 
 const n = (x: number | null | undefined) => (x === null || x === undefined ? '—' : Number.isInteger(x) ? String(x) : x.toFixed(1));
 const pct = (x: number | null) => (x === null ? '—' : `${Math.round(x * 100)}%`);
@@ -71,7 +73,6 @@ export function ProjectHealthView({ version, onRed }: { version: number; onRed?:
   });
   const [edit, setEdit] = useState<ProjectInput | null>(null);
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
 
   const load = () => api.getProjects().then((d) => {
     setData(d);
@@ -96,10 +97,9 @@ export function ProjectHealthView({ version, onRed }: { version: number; onRed?:
   const jiraUrl = (key: string) => (data.jiraSite ? `https://${data.jiraSite}/browse/${encodeURIComponent(key)}` : '');
 
   const refresh = async (id?: string) => {
-    setBusy(true); setErr('');
+    setErr('');
     try { const r = await api.refreshProjects(id); if (r.errors.length) setErr(r.errors.join(' · ')); await load(); }
     catch (e: any) { setErr(String(e?.message ?? e)); }
-    finally { setBusy(false); }
   };
   const remove = async (x: ProjectHealth) => {
     if (!(await tiny.dialog.confirm(`Remove “${x.name}” from this board?`, { detail: 'Jira is not touched.', ok: 'Remove', cancel: 'Cancel' }))) return;
@@ -123,10 +123,8 @@ export function ProjectHealthView({ version, onRed }: { version: number; onRed?:
           <button type="button" className="link small" onClick={() => openOnly(null)}>Collapse</button>
         )}
         <div className="spacer" />
-        {data.jiraSite
-          ? <button type="button" disabled={busy || !data.projects.length} onClick={() => refresh()}>{busy ? 'Refreshing…' : '⟳ Refresh from Jira'}</button>
-          : <span className="muted small">Connect Jira in Settings first</span>}
-        <button type="button" className="primary" onClick={() => setEdit({ key: '', name: '', startDate: new Date().toISOString().slice(0, 10), deadline: '' })}>Add project</button>
+        {!data.jiraSite && <span className="muted small">Connect Jira in Settings first</span>}
+        <button type="button" className="primary" onClick={() => setEdit(newProject())}>Add project</button>
       </div>
       {err && <div className="banner">{err}</div>}
 
@@ -141,8 +139,7 @@ export function ProjectHealthView({ version, onRed }: { version: number; onRed?:
       ))}
 
       {edit && <ProjectEditor value={edit} onCancel={() => setEdit(null)} onSave={async (v) => {
-        const { linkedEpics: _l, tracked: _t, issueType: _i, ...input } = v;
-        const r = await api.saveProject(input);
+        const r = await saveProjectInput(v);
         setEdit(null); openOnly(r.id);
         if (r.warning) setErr(r.warning);
         await load();
@@ -377,6 +374,16 @@ function ProjectBody({ p, people, jiraUrl, onChanged }: {
       {p.report && <ReportSection key={`${p.fetchedAt}|${p.runs.map((x) => x.date).join(',')}|${p.linkedEpics.filter((x) => x.excluded).map((x) => x.key).join(',')}`} p={p} onChanged={onChanged} jiraUrl={jiraUrl} />}
 
       {h.status === 'red' && <OpenWork h={h} deadline={p.deadline} jiraUrl={jiraUrl} />}
+
+      {liveSprint(p) && (
+        <Section title="Current sprint" note={`${sprintName(liveSprint(p)!.name)} · status, initial vs added scope, and by assignee`}>
+          <SprintNow p={p} s={liveSprint(p)!} jiraUrl={jiraUrl} />
+        </Section>
+      )}
+
+      <Section title="Sprint scope" note="initial scope (in the sprint when it started) vs added scope (joined after it started: from the next sprint, the backlog, new tickets) · from Jira’s sprint history" initiallyOpen={false}>
+        <SprintScopePanel p={p} jiraUrl={jiraUrl} />
+      </Section>
 
       <Sprints h={h} deadline={p.deadline} />
 
@@ -1061,65 +1068,84 @@ function OpenWork({ h, deadline, jiraUrl }: { h: NonNullable<ProjectHealth['heal
   );
 }
 
-function ProjectEditor({ value, onCancel, onSave }: { value: ProjectInput; onCancel: () => void; onSave: (v: ProjectInput) => Promise<void> }) {
-  const [v, setV] = useState<ProjectInput>(value);
-  // a different idea: the listed epics (and what was left out) belong to the old one
-  const rekeyed = !!value.id && (v.key.trim() !== value.key || (v.track ?? 'auto') !== (value.track ?? 'auto'));
-  const [err, setErr] = useState('');
-  const [saving, setSaving] = useState(false);
+/** a sprint's scope: what it set out to do and how that went, what joined
+ *  mid-sprint (and from where), what left — and what that does to the next
+ *  sprint. Loaded from Jira's sprint history when the section opens. */
+/** "started Fri 13 Nov, 10:00" */
+const startedText = (iso: string) => `started ${new Date(iso).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`;
+
+function SprintScopePanel({ p, jiraUrl }: { p: ProjectHealth; jiraUrl: (k: string) => string }) {
+  const r2 = (x: number) => Math.round(x * 100) / 100;
+  const [sprint, setSprint] = useState<string | null>(null);
+  // the last answer and which request it was for: loading = it's for an older one
+  const want = `${p.id}|${p.fetchedAt}|${sprint ?? ''}`;
+  const [res, setRes] = useState<{ key: string; data?: SprintScopeData; err?: string } | null>(null);
+  useEffect(() => {
+    let stale = false;
+    api.getSprintScope(p.id, sprint)
+      .then((d) => { if (!stale) setRes({ key: want, data: d }); })
+      .catch((e) => { if (!stale) setRes({ key: want, err: String(e?.message ?? e) }); });
+    return () => { stale = true; };
+  }, [p.id, sprint, want]);
+  const loading = res?.key !== want;
+  const err = loading ? '' : res?.err ?? '';
+  const data = res?.data ?? null; // the previous answer stays on screen while the next loads
+  if (err) return <div className="banner">{err}</div>;
+  if (!data) return <div className="muted small">Reading the sprint history from Jira…</div>;
+  const S = sprintName(data.sprint.name), N = data.next ? sprintName(data.next.name) : 'the next sprint';
+  const c = data.committed, a = data.added, r = data.removed;
+  const pct = (x: number, of: number) => (of > 0 ? `${Math.round((100 * x) / of)}%` : '—');
+  const ended = data.today > data.sprint.endDate;
+  const SRC: Record<ScopeSource, string> = { next: `from ${N}`, backlog: 'from the backlog', new: 'new ticket', other: 'from another sprint' };
+  const net = r2(data.nextChange.pushedOut - data.nextChange.pulledIn);
+  const rowsTable = (rows: ScopeRow[], kind: 'committed' | 'added' | 'removed') => (
+    <table className="list sub scope-table">
+      <thead><tr><th>Ticket</th><th>Status</th><th>Assignee</th>{kind !== 'committed' && <th>{kind === 'added' ? 'Joined' : 'Left'}</th>}<th className="num">Estimate (d)</th><th className="num">{kind === 'removed' ? 'Left to do (d)' : 'Remaining (d)'}</th></tr></thead>
+      <tbody>
+        {rows.map((x) => (
+          <tr key={x.key} className={x.done ? 'muted' : ''}>
+            <td><button type="button" className="link" onClick={() => open(jiraUrl(x.key))}>{x.key}</button> {x.summary}</td>
+            <td>{x.done ? '✓ ' : ''}{x.status}</td>
+            <td>{x.assigneeName ?? <span className="muted">unassigned</span>}</td>
+            {kind !== 'committed' && <td className="nowrap">{x.at ? fmtShort(x.at) : '—'} · {kind === 'added' ? SRC[x.via!] : x.via === 'next' ? `to ${N}` : x.via === 'other' ? `to ${x.viaName ? sprintName(x.viaName) : 'another sprint'}` : 'to the backlog'}</td>}
+            <td className="num">{n(x.days)}</td>
+            <td className="num">{x.done ? '0' : n(x.remaining)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
   return (
-    <div className="sheet-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
-      <div className="sheet">
-        <header className="sheet-head">
-          <h2>{v.id ? 'Edit project' : 'Add project'}</h2>
-          <div className="spacer" />
-          <button type="button" onClick={onCancel}>Cancel</button>
-          <button type="button" className="primary" disabled={saving} onClick={async () => {
-            setErr(''); setSaving(true);
-            try { await onSave(rekeyed ? { ...v, excludedEpics: undefined, linkedEpics: undefined } : v); } catch (e: any) { setErr(String(e?.message ?? e)); } finally { setSaving(false); }
-          }}>{saving ? 'Fetching from Jira…' : 'Save'}</button>
-        </header>
-        <section>
-          <label>Jira idea <input placeholder="IDEA-42" value={v.key} onChange={(e) => setV({ ...v, key: e.target.value.toUpperCase() })} /></label>
-          <p className="muted small">The idea the project’s epics are linked to (its key, or paste its Jira link). Its linked epics and their tickets are pulled from Jira. A single epic key works too.</p>
-          <label className="block">Track <Select value={v.track ?? 'auto'} onChange={(t: ProjectTrack) => setV({ ...v, track: t })} options={[
-            { value: 'auto', label: 'Auto — by the issue’s type in Jira' },
-            { value: 'idea', label: 'Idea — its linked epics and their tasks' },
-            { value: 'epic', label: 'Epic — its own tasks (or the issue itself)' },
-          ]} /></label>
-          <p className="muted small">
-            Auto: an Idea follows its linked epics; an Epic uses its own tasks (an epic with no tasks of its own falls back to its linked epics);
-            a Task or Story counts on its own. Progress always comes from the tasks’ estimates and time.
-            {!rekeyed && value.tracked && <> Last pull: <b>{value.issueType || 'issue'}</b>, read as {value.tracked === 'idea' ? 'an idea (linked epics)' : 'an epic (its own tasks)'}.</>}
-          </p>
-          {rekeyed && <p className="muted small">Changed: what was pulled for {value.key} is dropped and {v.key.trim() || 'the new key'} is pulled from Jira again on save.</p>}
-          <label className="block">Name <input value={v.name} placeholder="Optional — defaults to the idea’s title" onChange={(e) => setV({ ...v, name: e.target.value })} /></label>
-          <div className="row wrap">
-            <label>Start <input type="date" value={v.startDate} onChange={(e) => setV({ ...v, startDate: e.target.value })} /></label>
-            <label>Deadline <input type="date" value={v.deadline} min={v.startDate} onChange={(e) => setV({ ...v, deadline: e.target.value })} /></label>
-          </div>
-        </section>
-        {!rekeyed && !!v.linkedEpics?.length && (
-          <section>
-            <h3>Epics in this project <span className="muted small">· {v.linkedEpics.length - (v.excludedEpics?.length ?? 0)} of {v.linkedEpics.length}</span></h3>
-            <p className="muted small">Capacity is for one team: leave out epics owned by other teams, or phases you don’t want in this forecast.
-              Left-out epics drop out of every figure.</p>
-            <div className="epic-pick">
-              {v.linkedEpics.map((e) => {
-                const on = !(v.excludedEpics ?? []).includes(e.key);
-                return (
-                  <label key={e.key} className="epic-pick-row">
-                    <input type="checkbox" checked={on} onChange={() => setV({ ...v,
-                      excludedEpics: on ? [...(v.excludedEpics ?? []), e.key] : (v.excludedEpics ?? []).filter((k) => k !== e.key) })} />
-                    <span><b>{e.key}</b> {e.summary} <span className="muted small">· {e.status}</span></span>
-                  </label>
-                );
-              })}
-            </div>
-          </section>
-        )}
-        {err && <div className="banner">{err}</div>}
+    <div className="scope">
+      <div className="row wrap scope-bar">
+        <label className="small">Sprint <Select value={data.sprint.name} onChange={(v: string) => setSprint(v)}
+          options={data.sprints.map((x) => ({ value: x, label: sprintName(x) }))} /></label>
+        <span className="muted small">{fmtRange(data.sprint.startDate, data.sprint.endDate)}{ended ? ' · ended' : data.today >= data.sprint.startDate ? ' · in progress' : ' · not started'}{data.startedAt ? ` · ${startedText(data.startedAt)}` : ''}</span>
+        {loading && <span className="muted small">updating…</span>}
       </div>
+
+      <ul className="scope-summary">
+        <li><b>Initial scope: {n(c.days)} d</b> ({c.tickets} tickets) — <b>{n(c.doneDays)} d done ({pct(c.doneDays, c.days)})</b>
+          {c.remaining > 0 ? <>, {n(c.remaining)} d still to do</> : c.tickets ? <> — all of it delivered ✓</> : null}</li>
+        <li><b>Added scope: {n(a.days)} d</b> ({a.tickets} tickets{a.tickets ? ': ' + (['next', 'backlog', 'new', 'other'] as ScopeSource[]).filter((k) => a.bySource[k] > 0).map((k) => `${n(a.bySource[k])} d ${SRC[k]}`).join(', ') : ''})
+          {a.tickets > 0 && <> — {n(a.doneDays)} d done, {n(a.remaining)} d still to do</>}</li>
+        {r.tickets > 0 && <li><b>Moved out: {n(r.days)} d</b> ({r.tickets} tickets) — {n(r.remaining)} d of open work left the sprint</li>}
+        <li><b>Total delivered in {S}: {n(r2(c.doneDays + a.doneDays))} d</b> of {n(r2(c.days + a.days))} d in it now
+          {r2(c.remaining + a.remaining) > 0 && <> · {n(r2(c.remaining + a.remaining))} d {ended ? 'carried over' : 'still open'}</>}</li>
+        {data.next && (data.nextChange.pulledIn > 0 || data.nextChange.pushedOut > 0) && (
+          <li className={net > 0 ? 'warn-text' : ''}><b>{N}:</b>{' '}
+            {data.nextChange.pulledIn > 0 && <>{n(data.nextChange.pulledIn)} d of its work was pulled forward into {S} (its scope is that much smaller)</>}
+            {data.nextChange.pulledIn > 0 && data.nextChange.pushedOut > 0 && '; '}
+            {data.nextChange.pushedOut > 0 && <>{n(data.nextChange.pushedOut)} d of open work was pushed out to it</>}
+            {' '}— net {net > 0 ? `+${n(net)}` : `−${n(Math.abs(net))}`} d for {N}</li>
+        )}
+      </ul>
+      {data.noHistory > 0 && <p className="muted small">{data.noHistory} ticket{data.noHistory === 1 ? '' : 's'} came back without history from Jira; counted as planned from the start.</p>}
+
+      {c.tickets > 0 && <details open={c.remaining > 0}><summary className="small"><b>Initial scope</b> · {c.tickets} tickets · {n(c.days)} d</summary>{rowsTable(c.rows, 'committed')}</details>}
+      {a.tickets > 0 && <details open><summary className="small"><b>Added scope</b> · {a.tickets} tickets · {n(a.days)} d</summary>{rowsTable(a.rows, 'added')}</details>}
+      {r.tickets > 0 && <details><summary className="small"><b>Moved out</b> · {r.tickets} tickets · {n(r.days)} d</summary>{rowsTable(r.rows, 'removed')}</details>}
+      <p className="muted small">Initial scope = in the sprint at the moment it was started{data.startedAt ? ` (${startedText(data.startedAt)})` : ' (Jira gave no start time: the end of its first day is used)'}; added scope = joined after that, the same day included. Estimates are each ticket’s original estimate (6-hour days). Cancelled tickets are left out.</p>
     </div>
   );
 }

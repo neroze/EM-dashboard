@@ -1,4 +1,5 @@
-// Release readiness: one "Release Activity" epic in Jira project LP, and every
+// Release readiness: one "Release Activity" epic in a product line's Jira
+// project (RELEASE_PRODUCTS), and every
 // issue whose parent is that epic. Pure — the Jira client feeds it mapped
 // tasks, the board renders what it returns. Definitions follow the
 // "Release Readiness Dashboard: Requirements Baseline" (v1, 2026-11-17),
@@ -7,7 +8,17 @@
 // date wins over the inferred one (4); fix-version tickets outside the epic
 // are counted separately (5).
 
-export const RELEASE_EPIC_KEY = /^LP-\d{1,7}$/;
+/** the product lines with a release board, each one Jira project; the first is the default */
+export const RELEASE_PRODUCTS = [
+  { id: 'logpoint', name: 'Logpoint', project: 'LP' },
+  { id: 'fleet', name: 'Fleet', project: 'COM' },
+  { id: 'lpsm', name: 'LPSM', project: 'LSPM' },
+  { id: 'ac', name: 'AC', project: 'COS' },
+] as const;
+export type ReleaseProduct = (typeof RELEASE_PRODUCTS)[number];
+export const releaseProduct = (id: unknown): ReleaseProduct => RELEASE_PRODUCTS.find((p) => p.id === id) ?? RELEASE_PRODUCTS[0];
+/** an epic key in one of the products' projects (also guards every JQL the key is spliced into) */
+export const RELEASE_EPIC_KEY = new RegExp(`^(${RELEASE_PRODUCTS.map((p) => p.project).join('|')})-\\d{1,7}$`);
 export const RELEASE_TASK_LIMIT = 100;
 export const RELEASE_EPIC_LIMIT = 30;
 export const HOURS_PER_DAY = 6;

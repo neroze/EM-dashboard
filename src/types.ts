@@ -12,8 +12,13 @@ export interface Status {
   configured: boolean;
   demo: boolean;
   companyDomain: string;
+  /** BambooHR or Jira is syncing (one Sync runs both) */
   syncing: boolean;
+  bambooSyncing: boolean;
+  /** last good BambooHR sync */
   lastSyncAt: string | null;
+  /** Jira projects' side of the sync */
+  jira: { configured: boolean; syncing: boolean; projects: number; lastSyncAt: string | null; errors: string[] };
   lastAttemptAt: string | null;
   lastDurationMs: number | null;
   lastRecords: number | null;

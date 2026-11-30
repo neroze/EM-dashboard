@@ -24,7 +24,9 @@ export type Band = 'green' | 'amber' | 'red';
 export type DayFn = (personId: string, day: string) => { working: boolean; out: number };
 
 /** a Jira sprint. Future sprints have no dates until someone starts them in Jira. */
-export interface Sprint { id?: string | null; name: string; state: 'active' | 'future' | 'closed'; startDate: string | null; endDate: string | null }
+export interface Sprint { id?: string | null; name: string; state: 'active' | 'future' | 'closed'; startDate: string | null; endDate: string | null;
+  /** when the sprint was actually started (ISO, with time); absent for future sprints and older snapshots */
+  startedAt?: string | null }
 export interface Ticket {
   key: string; summary: string; status: string; done: boolean; epicKey: string;
   assigneeId: string | null; assigneeName: string | null;
@@ -396,6 +398,17 @@ export function matchPerson(
 // ---- per sprint: the team's sprint calendar ------------------------------------
 
 /** boards: the Jira sprint id of this sprint on each board (from sprints.json) */
+/** a sprint's tickets grouped by Jira status: what "done" and "open" are made of */
+function byStatus(ts: Ticket[]): SprintRow['byStatus'] {
+  const m = new Map<string, SprintRow['byStatus'][number]>();
+  for (const t of ts) {
+    const x = m.get(t.status) ?? { status: t.status, done: t.done, tickets: 0, estimate: 0, donePart: 0, remaining: 0 };
+    x.tickets++; x.estimate = r2(x.estimate + doneOf(t) + remainingOf(t)); x.donePart = r2(x.donePart + doneOf(t)); x.remaining = r2(x.remaining + remainingOf(t));
+    m.set(t.status, x);
+  }
+  return [...m.values()].sort((a, b) => b.remaining - a.remaining || Number(a.done) - Number(b.done) || a.status.localeCompare(b.status));
+}
+
 export interface CalendarSprint { name: string; startDate: string; endDate: string; boards?: Record<string, string | number> }
 
 /** year / quarter / sprint number read from a sprint name. Handles
@@ -464,6 +477,10 @@ export interface SprintRow {
   forecast: number;    // forecast work by the sprint's assigned people inside it
   forecastOthers: number; // forecast work by people with no ticket in the sprint (not in its capacity)
   assignedPeople: number; // people with a ticket in the sprint — the capacity counts only them
+  /** what those people can really schedule (≤ SPRINT_SCHEDULABLE_DAYS each, after leave): whole sprint / from today (0 once past) */
+  scheduleFull: number; scheduleLeft: number;
+  /** its tickets by Jira status: count, estimate, the done part and what's left (most work left first) */
+  byStatus: { status: string; done: boolean; tickets: number; estimate: number; donePart: number; remaining: number }[];
   utilisation: number; band: Band; // committed ÷ available (active: remaining ÷ available ahead)
   forecastUtilisation: number;
   afterDeadline: boolean;
@@ -510,7 +527,7 @@ export function sprintBreakdown(
     const state = c.endDate < today ? 'past' : c.startDate > today ? 'future' : 'active';
     const ts = inSprint.get(c.name) ?? [];
     const wt = workTotals(ts);
-    let working = 0, leave = 0, available = 0, elapsed = 0, forecast = 0, forecastOthers = 0, assignedPeople = 0;
+    let working = 0, leave = 0, available = 0, elapsed = 0, forecast = 0, forecastOthers = 0, assignedPeople = 0, scheduleFull = 0, scheduleLeft = 0;
     const people = ids.flatMap((id): SprintPerson[] => {
       const mine = ts.filter((t) => personOf(t.assigneeId) === id);
       const assigned = mine.length > 0;
@@ -524,6 +541,12 @@ export function sprintBreakdown(
         assignedPeople++;
         working += wd.working; leave += wd.unavailable; available += wd.available;
         elapsed += passed;
+        // what they can really schedule (≤ SPRINT_SCHEDULABLE_DAYS a sprint): the whole sprint, and from today
+        scheduleFull += schedulable(wd.available, from, c.endDate, from, c.endDate);
+        if (state !== 'past') {
+          const f = state === 'active' && today > from ? today : from;
+          scheduleLeft += schedulable(windowDays(id, f, c.endDate, day).available, f, c.endDate, from, c.endDate);
+        }
         forecast += mineForecast;
       } else forecastOthers += mineForecast;
       const committed = r2(mine.reduce((s, t) => s + doneOf(t) + remainingOf(t), 0));
@@ -548,6 +571,8 @@ export function sprintBreakdown(
       working, leave: r2(leave), available: r2(available), elapsed: r2(elapsed), elapsedPct, burnedPct, pace,
       committed: wt.current, done: wt.done, remaining: wt.remaining, tickets: wt.tickets, open: wt.open,
       forecast: r2(forecast), forecastOthers: r2(forecastOthers), assignedPeople,
+      scheduleFull: r2(scheduleFull), scheduleLeft: r2(scheduleLeft),
+      byStatus: byStatus(ts),
       utilisation: u, band: band(u),
       forecastUtilisation: utilisation(forecast, state === 'active' ? ahead : available),
       afterDeadline: c.startDate > p.deadline,

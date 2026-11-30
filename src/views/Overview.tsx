@@ -5,12 +5,14 @@
 // Everything else stays on the full Projects board, one click away.
 // Same data and arithmetic as the Projects board; leave in days only.
 import { Fragment, useEffect, useState } from 'react';
-import { PROJECT_OPEN_KEY } from '../state/projectUi.ts';
-import { api, type BandName, type ProjectHealth, type ProjectsData } from '../api.ts';
-import { sprintPace } from '../burn.ts';
+import { newProject, PROJECT_OPEN_KEY, saveProjectInput } from '../state/projectUi.ts';
+import { api, type BandName, type ProjectHealth, type ProjectInput, type ProjectsData } from '../api.ts';
+import { capacityText, liveSprint, mergeBurn, sprintCheck, sprintPace, type BurnSprint } from '../burn.ts';
 import { copyList, type Item } from '../copy.ts';
-import { fmtShort, sprintName } from '../format.ts';
+import { fmtRange, fmtShort, sprintName } from '../format.ts';
 import { CopyButton } from '../components/CopyButton.tsx';
+import { JiraLink, SprintNow } from '../components/SprintNow.tsx';
+import { ProjectEditor } from '../components/ProjectEditor.tsx';
 
 const n = (x: number) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
 const pct = (x: number | null) => (x === null ? '—' : `${Math.round(x * 100)}%`);
@@ -35,11 +37,15 @@ function attention(p: ProjectHealth, max = 4): { b: BandName; text: string }[] {
   if (h.finish === 'never') out.push({ b: 'red', text: 'Some work has nobody available to do it' });
   else if (h.lateDays) out.push({ b: 'red', text: `Forecast ${fmtShort(h.finish!)}, ${h.lateDays} working days after the ${fmtShort(p.deadline)} deadline` });
   const r = p.report;
-  if (r && r.actualBySprint?.length === r.sprints.length) {
-    const over = r.sprints.map((s, i) => ({ s, cap: r.actualBySprint[i] })).find(({ s, cap }) => s.needed > cap + 0.05);
-    if (over) out.push({ b: 'red', text: `${sprintName(over.s.name)} needs ${n(over.s.needed)} d; the team can schedule ${n(over.cap)} d` });
-  }
   const cur = h.sprints.sprints.find((s) => s.state === 'active' && s.tickets > 0);
+  // the sprint in progress: its plan vs its capacity, then what's open vs the days left (carry-over)
+  if (cur) { const c = sprintCheck(cur, p.today, sprintName); if (c.band !== 'green') out.push({ b: c.band, text: c.text }); }
+  // sprints not started yet: the forecast's share of the work vs a whole sprint of capacity
+  if (r && r.actualBySprint?.length === r.sprints.length) {
+    const over = r.sprints.map((s, i) => ({ s, cap: r.actualBySprint[i] }))
+      .find(({ s, cap }) => s.name !== cur?.name && h.sprints.sprints.find((x) => x.name === s.name)?.state === 'future' && s.needed > cap + 0.05);
+    if (over) out.push({ b: 'red', text: `${sprintName(over.s.name)} (not started) needs ${n(over.s.needed)} d of the remaining work; the team can schedule ${n(over.cap)} d in it` });
+  }
   if (sprintPace(cur) === 'behind') out.push({ b: 'amber', text: `${sprintName(cur!.name)} is behind: ${n(cur!.done)} of ${n(cur!.committed)} d done with ${pct(cur!.elapsedPct)} of its time passed` });
   const b = h.baseline;
   if (b.days !== null && b.growthPct !== null && b.growthPct > 0.1) out.push({ b: 'amber', text: `Estimate ${n(b.tickets)} d is ${Math.round(b.growthPct * 100)}% over the ${n(b.days)} d baseline` });
@@ -91,12 +97,6 @@ function ThisSprint({ h }: { h: Health }) {
   );
 }
 
-/** a Jira key that opens the issue (plain text when Jira isn't connected); never toggles the row it sits in */
-function JiraLink({ k, url, children }: { k: string; url: (k: string) => string; children?: React.ReactNode }) {
-  const u = url(k);
-  if (!u) return <>{children ?? k}</>;
-  return <a href={u} className="jira-link" title={`Open ${k} in Jira`} onClick={(e) => { e.preventDefault(); e.stopPropagation(); void tiny.app.shell.open(u).catch(() => {}); }}>{children ?? k}</a>;
-}
 
 function Detail({ p, onOpen, jiraUrl }: { p: ProjectHealth; onOpen: () => void; jiraUrl: (k: string) => string }) {
   const h = p.health!;
@@ -137,6 +137,21 @@ function Detail({ p, onOpen, jiraUrl }: { p: ProjectHealth; onOpen: () => void; 
           <table className="ov-mini">
             <tbody>
               {r.sprints.map((s, i) => {
+                const live = h.sprints.sprints.find((x) => x.name === s.name && x.state === 'active' && x.tickets > 0);
+                if (live) {
+                  // in progress: the plan vs the sprint's capacity, then open work vs the room left
+                  const c = sprintCheck(live, p.today, sprintName);
+                  return (
+                    <tr key={s.name} title={c.text}>
+                      <td title={s.name}>{sprintName(s.name)} <span className="muted small">· {c.daysLeft} {c.daysLeft === 1 ? 'day' : 'days'} left</span></td>
+                      <td className="num">
+                        <div>{n(c.planned)}<span className="muted"> / {n(c.capacity)} d planned</span></div>
+                        <div className="muted small">{n(c.open)} open · room {n(c.room)} d</div>
+                      </td>
+                      <td className="num"><Chip b={c.band} text={c.overPlanned > 0.05 ? `+${n(c.overPlanned)} d over` : c.carryOver > 0.05 ? `~${n(c.carryOver)} d carry` : 'fits'} /></td>
+                    </tr>
+                  );
+                }
                 const cap = actual ? actual[i] : s.capacity;
                 const u = s.needed <= 0 ? 0 : cap > 0 ? s.needed / cap : null;
                 return (
@@ -150,8 +165,9 @@ function Detail({ p, onOpen, jiraUrl }: { p: ProjectHealth; onOpen: () => void; 
             </tbody>
           </table>
         )}
-        <p className="muted small">{actual ? `Capacity = each person’s available days after leave, at most ${r!.schedulableCap} d a sprint.` : 'Capacity = available days after leave.'}</p>
+        <p className="muted small">{actual ? `Capacity = each person’s available days after leave, at most ${r!.schedulableCap} d a sprint. The sprint in progress shows its plan against the whole sprint’s capacity, then the open work against the room left in it; later sprints show the forecast’s share of the remaining work.` : 'Capacity = available days after leave.'}</p>
       </section>
+      {(() => { const live = liveSprint(p); return live ? <SprintNow p={p} s={live} jiraUrl={jiraUrl} /> : null; })()}
       <div className="ov-detail-foot"><button type="button" className="link small" onClick={onOpen}>Open on the Projects board →</button></div>
     </div>
   );
@@ -162,18 +178,39 @@ export function OverviewView({ version, onOpenProject }: { version: number; onOp
   const [err, setErr] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const [open, setOpen] = useState<string | null>(null);
+  const [edit, setEdit] = useState<ProjectInput | null>(null);
+  const [note, setNote] = useState('');
+  const [reload, setReload] = useState(0);
 
   useEffect(() => {
     let live = true;
     api.getProjects().then((d) => { if (live) { setData(d); setErr(''); } }).catch((e) => live && setErr(String(e?.message ?? e)));
     return () => { live = false; };
-  }, [version]);
+  }, [version, reload]);
+
+  // the same dialog as the Projects board; saving pulls the project from Jira, then it opens here
+  const editor = edit && <ProjectEditor value={edit} onCancel={() => setEdit(null)} onSave={async (v) => {
+    const r = await saveProjectInput(v);
+    setEdit(null); setNote(r.warning ?? ''); setFilter('all'); setOpen(r.id);
+    setReload((x) => x + 1);
+  }} />;
+  const addButton = <button type="button" className="primary" onClick={() => { setNote(''); setEdit(newProject()); }}>Add project</button>;
 
   if (!data) return <div className="empty">{err || 'Loading…'}</div>;
   const all = data.projects.filter((p) => p.health);
   const jiraUrl = (k: string) => (data.jiraSite ? `https://${data.jiraSite}/browse/${encodeURIComponent(k)}` : '');
   const missing = data.projects.length - all.length;
-  if (!all.length) return <div className="empty">No project has Jira data yet. Add projects on the Projects board, then refresh them from Jira.</div>;
+  if (!all.length) return (
+    <div className="cap-wrap ov-board">
+      <div className="empty">
+        <p>{data.projects.length ? 'No project has Jira data yet — refresh them on the Projects board.' : 'No projects yet.'}</p>
+        <p className="muted small">A project is a Jira idea (its linked epics) or an epic, with a start date and a deadline.</p>
+        {data.jiraSite ? addButton : <span className="muted small">Connect Jira in Settings first</span>}
+      </div>
+      {note && <div className="banner">{note}</div>}
+      {editor}
+    </div>
+  );
 
   const sorted = [...all].sort((a, b) => RANK[a.health!.status] - RANK[b.health!.status] || a.deadline.localeCompare(b.deadline));
   const shown = filter === 'all' ? sorted : sorted.filter((p) => p.health!.status === filter);
@@ -193,6 +230,7 @@ export function OverviewView({ version, onOpenProject }: { version: number; onOp
         kids: attention(p).map((x) => ({ text: x.text })),
       };
     }),
+    ...burnBullets(shown),
   ];
 
   return (
@@ -228,7 +266,9 @@ export function OverviewView({ version, onOpenProject }: { version: number; onOp
         <div className="spacer" />
         {missing > 0 && <span className="muted small">{missing} without Jira data</span>}
         <CopyButton title="Copy the overview as a bullet list" />
+        {data.jiraSite && addButton}
       </div>
+      {note && <div className="banner" data-nocopy>{note}</div>}
 
       <table className="ov-table">
         <thead>
@@ -257,8 +297,96 @@ export function OverviewView({ version, onOpenProject }: { version: number; onOp
           })}
         </tbody>
       </table>
+      <SprintBurn projects={shown} filtered={filter !== 'all'} />
+      {editor}
       <p className="muted small">Progress = estimate done of the tickets’ estimate now; the tick on the bar is the baseline. Click a project for what needs attention, its epics and the sprints ahead.</p>
     </div>
+  );
+}
+
+/** capacity burn, sprint by sprint, across the projects shown: team time
+ *  available vs estimate done (burned) and in Jira (load). Same numbers as the
+ *  Projects board's side bar (mergeBurn: each person counted once a sprint);
+ *  a sprint row opens to its per-project split. */
+const PACE = { behind: 'behind', 'on-pace': 'on pace', ahead: 'ahead' } as const;
+function burnBullets(projects: ProjectHealth[]): Item[] {
+  const { sprints, total } = mergeBurn(projects.map((p) => ({ id: p.id, name: p.name, sprints: p.health!.sprints.sprints })));
+  if (!sprints.length) return [];
+  return [{
+    text: `Capacity burn by sprint: ${capacityText(total.done, total.available)} over ${total.sprints} ${total.sprints === 1 ? 'sprint' : 'sprints'} · ${n(total.committed)} d in Jira (load ${pct(total.load)}) · ${n(total.remaining)} d left`,
+    kids: sprints.map((s) => ({ text: `${sprintName(s.name)}${s.state === 'active' ? ' (active)' : s.state === 'past' ? ' (done)' : ''}, ${fmtRange(s.startDate, s.endDate)}: ${n(s.available)} d capacity · ${n(s.done)} d burned (${pct(s.burnedPct)}) · ${n(s.committed)} d in Jira (load ${pct(s.load)}) · ${n(s.remaining)} d left · ${s.people} people${s.pace ? ` · ${PACE[s.pace]}` : ''}` })),
+  }];
+}
+
+function SprintBurn({ projects, filtered }: { projects: ProjectHealth[]; filtered: boolean }) {
+  const { sprints, total } = mergeBurn(projects.map((p) => ({ id: p.id, name: p.name, sprints: p.health!.sprints.sprints })));
+  const [open, setOpen] = useState<Record<string, boolean>>({}); // sprint → per-project split shown
+  if (!sprints.length) return null;
+  const isOpen = (s: BurnSprint) => open[s.name] ?? false;
+  const loadCell = (x: number | null) => <span className={'band ' + uBand(x)}><span aria-hidden="true">{ICON[uBand(x)]}</span> {x === null ? 'no capacity' : pct(x)}</span>;
+  const burnCell = (burned: number | null, elapsed: number | null, showTick: boolean) => (
+    <div className="ov-prog" title={`${pct(burned)} of capacity burned${showTick ? ` · ${pct(elapsed)} of the time passed (tick)` : ''}`}>
+      <div className="ov-prog-text"><b>{pct(burned)}</b></div>
+      <div className="burn-track ov-track" role="img" aria-label={`${pct(burned)} burned`}>
+        <div className="mini-fill" style={{ width: `${Math.min(100, (burned ?? 0) * 100)}%` }} />
+        {showTick && elapsed !== null && <div className="burn-tick" style={{ left: `${Math.min(100, elapsed * 100)}%` }} />}
+      </div>
+    </div>
+  );
+  return (
+    <section className="ov-burn">
+      <h3 className="sec">Capacity burn by sprint <span className="muted small">{filtered ? `the ${projects.length} projects shown` : `all ${projects.length} projects`} · capacity = team time available (after leave) of the people with tickets in the sprint, each counted once</span></h3>
+      <table className="ov-table ov-burn-table">
+        <thead>
+          <tr><th>Sprint</th><th className="num">People</th><th className="num" title="Available person-days after leave">Capacity</th><th className="num" title="Estimate done in the sprint">Burned</th><th>Burn</th>
+            <th className="num" title="The sprint's tickets' estimate in Jira">In Jira</th><th title="In Jira ÷ capacity">Load</th><th className="num">Left</th><th>Pace</th></tr>
+        </thead>
+        <tbody>
+          {sprints.map((s) => (
+            <Fragment key={s.name}>
+              <tr className={'ov-row ov-burn-row ' + s.state + (isOpen(s) ? ' open' : '')} onClick={() => setOpen((o) => ({ ...o, [s.name]: !isOpen(s) }))} aria-expanded={isOpen(s)}>
+                <td><span className="caret" aria-hidden="true">{isOpen(s) ? '▾' : '▸'}</span> <b>{sprintName(s.name)}</b>
+                  {s.state !== 'future' && <span className="tag">{s.state === 'active' ? 'active' : 'done'}</span>}
+                  <div className="muted small">{fmtRange(s.startDate, s.endDate)} · {s.parts.length} {s.parts.length === 1 ? 'project' : 'projects'}</div></td>
+                <td className="num">{s.people}</td>
+                <td className="num">{n(s.available)}<span className="muted"> d</span>{s.leave > 0 && <div className="muted small">{n(s.leave)} d leave</div>}</td>
+                <td className="num">{n(s.done)}<span className="muted"> d</span></td>
+                <td>{burnCell(s.burnedPct, s.elapsedPct, s.state === 'active')}</td>
+                <td className="num">{n(s.committed)}<span className="muted"> d</span></td>
+                <td>{loadCell(s.load)}</td>
+                <td className="num"><b>{n(s.remaining)}</b><span className="muted"> d</span></td>
+                <td>{s.pace ? <span className={s.pace === 'behind' ? 'warn-text' : 'muted'}>{PACE[s.pace]}</span> : <span className="muted">—</span>}</td>
+              </tr>
+              {isOpen(s) && s.parts.map((x) => (
+                <tr key={x.id} className="ov-burn-part">
+                  <td><span className="muted">└</span> {x.name}<div className="muted small">{x.people} {x.people === 1 ? 'person' : 'people'} · {x.open}/{x.tickets} open</div></td>
+                  <td className="num">{x.people}</td>
+                  <td className="num">{n(x.available)}<span className="muted"> d</span></td>
+                  <td className="num">{n(x.done)}<span className="muted"> d</span></td>
+                  <td>{burnCell(ratio(x.done, x.available), null, false)}</td>
+                  <td className="num">{n(x.committed)}<span className="muted"> d</span></td>
+                  <td>{loadCell(ratio(x.committed, x.available))}</td>
+                  <td className="num">{n(x.remaining)}<span className="muted"> d</span></td>
+                  <td />
+                </tr>
+              ))}
+            </Fragment>
+          ))}
+          <tr className="ov-burn-total">
+            <td><b>Total</b><div className="muted small">{total.sprints} {total.sprints === 1 ? 'sprint' : 'sprints'}</div></td>
+            <td />
+            <td className="num"><b>{n(total.available)}</b><span className="muted"> d</span></td>
+            <td className="num"><b>{n(total.done)}</b><span className="muted"> d</span></td>
+            <td>{burnCell(total.burnedPct, total.elapsedPct, true)}</td>
+            <td className="num"><b>{n(total.committed)}</b><span className="muted"> d</span></td>
+            <td>{loadCell(total.load)}</td>
+            <td className="num"><b>{n(total.remaining)}</b><span className="muted"> d</span></td>
+            <td />
+          </tr>
+        </tbody>
+      </table>
+      <p className="muted small">Burned = estimate done in the sprint ÷ its capacity; the tick is how much of the team time has passed. Load = the sprint’s work in Jira ÷ its capacity (over 100% = more planned than the team can do). A project’s row counts its own people, so the projects’ rows can add up to more than the sprint total. Click a sprint for its split by project.</p>
+    </section>
   );
 }
 

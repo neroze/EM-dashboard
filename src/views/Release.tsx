@@ -1,10 +1,11 @@
-// Release readiness: how ready one release is, live from Jira. One "Release
-// Activity" epic in LP per release, picked at the top; every figure is
+// Release readiness: how ready one release is, live from Jira. A product line
+// (LP, COM, LSPM, COS) and then one "Release Activity" epic in its project are
+// picked at the top; every figure is
 // computed over that epic's children (backend/domain/release.ts holds the
 // definitions from the Requirements Baseline v1). Fetched on every open,
 // epic change and Refresh now — nothing is cached.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type RelCat, type RelCounts, type RelEpic, type RelGap, type ReleaseData } from '../api.ts';
+import { api, type RelProduct, type RelCat, type RelCounts, type RelEpic, type RelGap, type ReleaseData } from '../api.ts';
 import { copyList, type Item } from '../copy.ts';
 import { fmtAgo, fmtShort } from '../format.ts';
 import { CopyButton } from '../components/CopyButton.tsx';
@@ -13,7 +14,8 @@ import { MultiSelect } from '../components/MultiSelect.tsx';
 import { Sortable } from '../components/Sortable.tsx';
 import { autoLayout, LAYOUT_RESET_EVENT } from '../state/layout.ts';
 
-const EPIC_KEY = 'leave-radar.release.epic';
+const EPIC_KEY = 'leave-radar.release.epic';       // the last epic, per product: { [productId]: key }
+const PRODUCT_KEY = 'leave-radar.release.product';
 const NO_FILTER = { artifact: [] as string[], assignee: [] as string[], status: [] as string[] };
 const NOBODY = '__none';
 const LAYOUT_ID = 'release.widgets';
@@ -38,8 +40,31 @@ const GAPS: { id: RelGap; label: string; conv: number; effect: string }[] = [
   { id: 'otherFixVersion', label: 'Fix version is not the release', conv: 10, effect: 'Release date may be off' },
 ];
 
-function readEpic(): string | null { try { return JSON.parse(localStorage.getItem(EPIC_KEY) ?? 'null'); } catch { return null; } }
-function keepEpic(k: string) { try { localStorage.setItem(EPIC_KEY, JSON.stringify(k)); } catch { /* not remembered */ } }
+const todayIso = () => new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD, local day
+/** a release epic in the picker: summary and key, then its Jira status and due date (red once past and not done) */
+function EpicOption({ e }: { e: RelEpic }) {
+  const late = !!e.dueDate && e.cat !== 'done' && e.dueDate < todayIso();
+  const due = e.dueDate ? fmtShort(e.dueDate) + (e.dueDate.slice(0, 4) !== todayIso().slice(0, 4) ? ` ${e.dueDate.slice(0, 4)}` : '') : null;
+  return (
+    <span className="rel-epic-opt">
+      <span className="rel-epic-name">{e.summary} <span className="muted small">{e.key}</span></span>
+      <span className={'rel-cat ' + e.cat}>{e.status || CAT[e.cat]}</span>
+      <span className={'small ' + (late ? 'warn-text' : 'muted')} title={late ? 'Due date has passed' : undefined}>{due ? `Due ${due}` : 'No due date'}</span>
+    </span>
+  );
+}
+
+/** picker order: in progress, then open (scheduled, to do), then closed; newest first within each (Jira's order) */
+const EPIC_RANK: Record<RelCat, number> = { inprogress: 0, scheduled: 1, todo: 1, done: 2 };
+const sortEpics = (list: RelEpic[]) => [...list].sort((a, b) => EPIC_RANK[a.cat] - EPIC_RANK[b.cat]);
+
+function readEpics(): Record<string, string> {
+  try { const v = JSON.parse(localStorage.getItem(EPIC_KEY) ?? 'null'); return v && typeof v === 'object' ? v : typeof v === 'string' ? { logpoint: v } : {}; } catch { return {}; }
+}
+const readEpic = (product: string): string | null => readEpics()[product] ?? null;
+function keepEpic(product: string, k: string) { try { localStorage.setItem(EPIC_KEY, JSON.stringify({ ...readEpics(), [product]: k })); } catch { /* not remembered */ } }
+function readProduct(): string { try { return localStorage.getItem(PRODUCT_KEY) || 'logpoint'; } catch { return 'logpoint'; } }
+function keepProduct(id: string) { try { localStorage.setItem(PRODUCT_KEY, id); } catch { /* not remembered */ } }
 
 function JiraKey({ k, site }: { k: string; site: string | null }) {
   if (!site) return <>{k}</>;
@@ -89,7 +114,10 @@ function Section({ title, note, children, className, collapsible, defaultOpen = 
   );
 }
 
-export function ReleaseBoard() {
+/** `version` bumps after each Sync: the release is re-read from Jira then */
+export function ReleaseBoard({ version = 0 }: { version?: number }) {
+  const [product, setProduct] = useState<string>(readProduct);
+  const [products, setProducts] = useState<RelProduct[]>([]);
   const [epics, setEpics] = useState<RelEpic[] | null>(null);
   const [site, setSite] = useState<string | null>(null);
   const [epic, setEpic] = useState<string | null>(null);
@@ -104,15 +132,21 @@ export function ReleaseBoard() {
   const toggleGroup = (c: RelCat) => setClosedGroups((s) => { const x = new Set(s); if (x.has(c)) x.delete(c); else x.add(c); return x; });
   const seq = useRef(0); // only the latest fetch may land (epic switched mid-fetch)
 
-  const loadEpics = useCallback(async () => {
+  const epicSeq = useRef(0); // only the latest product's epic list may land
+  const loadEpics = useCallback(async (prod: string) => {
+    const n = ++epicSeq.current;
     try {
-      const r = await api.getReleaseEpics();
-      setSite(r.jiraSite); setEpics(r.epics);
+      const r = await api.getReleaseEpics(prod);
+      if (n !== epicSeq.current) return;
+      r.epics = sortEpics(r.epics);
+      setProducts(r.products); setSite(r.jiraSite); setEpics(r.epics);
       if (!r.jiraSite) { setErr('Connect Jira in Settings to see release readiness.'); return; }
-      const keep = readEpic();
-      setEpic((cur) => cur ?? (keep && r.epics.some((e) => e.key === keep) ? keep : r.epics[0]?.key ?? null));
-      if (!r.epics.length) setErr('No release epics in LP: an Epic whose summary contains “Release” and “Activity” or “Activities”.');
-    } catch (e: any) { setEpics([]); setErr(String(e?.message ?? e)); }
+      const keep = readEpic(r.product);
+      // keep the current epic only while it is in this product's list (a refresh); else the remembered one, else the first
+      setEpic((cur) => (cur && r.epics.some((e) => e.key === cur) ? cur : keep && r.epics.some((e) => e.key === keep) ? keep : r.epics[0]?.key ?? null));
+      const proj = r.products.find((p) => p.id === r.product)?.project ?? '';
+      if (!r.epics.length) setErr(`No release epics in ${proj}: an Epic whose summary contains “Release” and “Activity” or “Activities”.`);
+    } catch (e: any) { if (n === epicSeq.current) { setEpics([]); setErr(String(e?.message ?? e)); } }
   }, []);
 
   const load = useCallback(async (key: string) => {
@@ -123,10 +157,22 @@ export function ReleaseBoard() {
     finally { if (n === seq.current) setLoading(false); }
   }, []);
 
-  useEffect(() => { void loadEpics(); }, [loadEpics]);
-  useEffect(() => { if (epic) { keepEpic(epic); setData((d) => (d?.epic.key === epic ? d : null)); void load(epic); } }, [epic, load]);
+  useEffect(() => { void loadEpics(product); }, [loadEpics, product]);
+  useEffect(() => { if (epic) { keepEpic(product, epic); setData((d) => (d?.epic.key === epic ? d : null)); void load(epic); } }, [epic, load]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const refresh = () => { void loadEpics(); if (epic) void load(epic); };
+  const pickProduct = (id: string) => {
+    if (id === product) return;
+    keepProduct(id); setProduct(id);
+    seq.current++; // drop an in-flight release of the old product
+    setEpic(null); setEpics(null); setData(null); setErr(''); setLoading(false); setTf(NO_FILTER); setBurnOff(new Set());
+  };
+  // Sync (header / ⌘R / tray) re-reads the release list and the open release
+  const synced = useRef(version);
+  useEffect(() => {
+    if (synced.current === version) return;
+    synced.current = version;
+    void loadEpics(product); if (epic) void load(epic);
+  }, [version]); // eslint-disable-line react-hooks/exhaustive-deps
   const setPlanning = async (date: string | null) => {
     if (!epic) return;
     try { await api.setReleasePlanningDate(epic, date); await load(epic); } catch (e: any) { setErr(String(e?.message ?? e)); }
@@ -134,9 +180,13 @@ export function ReleaseBoard() {
 
   const picker = (
     <div className="row wrap rel-bar" data-nocopy>
+      <span className="small muted">Product</span>
+      <Select<string> className="rel-product" value={product} onChange={pickProduct} title="Pick a product line"
+        options={(products.length ? products : [{ id: product, name: product, project: '' }]).map((p) => ({ value: p.id, label: <span>{p.name} {p.project && <span className="muted small">{p.project}</span>}</span> }))} />
       <span className="small muted">Release</span>
-      {epics?.length ? <Select<string> className="rel-pick" value={epic ?? ''} onChange={(k) => { setEpic(k); setTf(NO_FILTER); setBurnOff(new Set()); }} minWidth={320} title="Pick a release epic"
-        options={epics.map((e) => ({ value: e.key, label: <span>{e.summary} <span className="muted small">{e.key}</span></span> }))} /> : <span className="muted small">none</span>}
+      {epics === null ? <span className="muted small">Loading…</span> : epics.length ? <Select<string> className="rel-pick" value={epic ?? ''} onChange={(k) => { setEpic(k); setTf(NO_FILTER); setBurnOff(new Set()); }} minWidth={320} title="Pick a release epic"
+        display={(() => { const e = epics.find((x) => x.key === epic); return e ? <span>{e.summary} <span className="muted small">{e.key}</span></span> : ''; })()}
+        options={epics.map((e) => ({ value: e.key, label: <EpicOption e={e} /> }))} /> : <span className="muted small">none</span>}
       {data && <span className="muted small"><JiraKey k={data.epic.key} site={site} /> · {data.epic.status}</span>}
       <div className="spacer" />
       {data && <>
@@ -144,11 +194,11 @@ export function ReleaseBoard() {
         <button type="button" className="link small" onClick={resetReleaseLayout} title="Put the widgets back in their default order and widths">Reset layout</button>
       </>}
       {data && <span className="muted small" title={data.fetchedAt}>Fetched {fmtAgo(data.fetchedAt)}</span>}
-      <button type="button" onClick={refresh} disabled={loading}>{loading ? 'Refreshing…' : '⟳ Refresh now'}</button>
+      {loading && <span className="muted small">Loading from Jira…</span>}
     </div>
   );
 
-  if (!epics) return <div className="empty">Loading release epics…</div>;
+  if (!epics && !products.length) return <div className="empty">Loading release epics…</div>;
   if (!data) return <div className="cap-wrap rel-board">{picker}<div className="empty">{err || 'Loading the release from Jira…'}</div></div>;
 
   const d = data, c = d.counts;

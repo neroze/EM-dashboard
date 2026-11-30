@@ -1,11 +1,13 @@
 // Read side: everything the views show, built from the SQLite cache only.
 import * as repo from './db/repo.ts';
 import { capacityByTeam, teamLoad, type CapDay, type OverlapDay, type TeamCapacity } from './domain/capacity.ts';
+import { sprintScope, type SprintChange } from './domain/sprintScope.ts';
 import { buildDashboard, dashRanges, isWfhType, pickSprints, wfhConflicts, WFH_CONFLICT_WEEKS, yearSummary } from './domain/dashboard.ts';
-import { baselineOf, closedOutByEpic, schedulable, SPRINT_SCHEDULABLE_DAYS, closeWithEpics, evaluateProject, quarterTotals, leaveDates, matchPerson, sprintBreakdown, windowDays, withCalendarDates, type DayFn, type PersonResult } from './domain/projectHealth.ts';
+import { baselineOf, closedOutByEpic, schedulable, SPRINT_SCHEDULABLE_DAYS, closeWithEpics, evaluateProject, quarterTotals, leaveDates, mapSprint, matchPerson, sprintBreakdown, windowDays, withCalendarDates, type DayFn, type PersonResult } from './domain/projectHealth.ts';
 import { allocation } from './domain/allocation.ts';
 import { buildReport, isCancelled, sprintLabel, type EngineerCapacity, type ReportSprint, type Snapshot } from './domain/forecastReport.ts';
 import type { Project } from './projects.ts';
+import { SPRINT_WORK_ID, SPRINT_WORK_NAME, type SprintWork } from './sprintWork.ts';
 import { countsAsLongLeave, findRuns, longLeaveYear } from './domain/longleave.ts';
 import { addDays, addMonths, diffDays, eachDay, isDate, isWeekend, maxDate, minDate, today } from './domain/dates.ts';
 import { appStatus, bambooStatusesFor, DEFAULT_STATUSES, isActive } from './domain/status.ts';
@@ -273,21 +275,22 @@ export function dashboard(fIn: Partial<Filters>) {
   const r = dashRanges(t);
   const sprints = uniqueSprints();
   const picked = pickSprints(t, sprints);
-  let lo = minDate(r.month.from, t), hi = maxDate(r.month.to, r.nextWeek.to);
+  let lo = minDate(minDate(r.month.from, r.week.from), t), hi = maxDate(r.month.to, r.nextWeek.to);
   for (const s of picked) { lo = minDate(lo, s.startDate); hi = maxDate(hi, s.endDate); }
   const recs = repo.requests({ from: lo, to: hi, statuses: ['planned', 'draft', 'denied'], teams: f.teams, people: f.people, locations: f.locations })
     .map((x) => ({
       id: x.id, employeeId: x.employeeId, person: x.person, team: x.team, status: appStatus(x.bambooStatus),
       typeName: x.typeName, startDate: x.startDate, endDate: x.endDate, url: linkFor(x.employeeId, x.id),
     }));
-  // leave applied for on already-approved WFH days, today → 6 weeks out
-  const cTo = addDays(t, WFH_CONFLICT_WEEKS * 7 - 1);
-  const cRecs = repo.requests({ from: t, to: cTo, statuses: ['planned', 'draft'], teams: f.teams, people: f.people, locations: f.locations })
+  // leave applied for on already-approved WFH days: from this week's / month's
+  // start (the widgets mark past days too) to 6 weeks out
+  const cFrom = minDate(r.week.from, r.month.from), cTo = addDays(t, WFH_CONFLICT_WEEKS * 7 - 1);
+  const cRecs = repo.requests({ from: cFrom, to: cTo, statuses: ['planned', 'draft'], teams: f.teams, people: f.people, locations: f.locations })
     .map((x) => ({ id: x.id, employeeId: x.employeeId, person: x.person, team: x.team, status: appStatus(x.bambooStatus),
       typeName: x.typeName, startDate: x.startDate, endDate: x.endDate, url: linkFor(x.employeeId, x.id) }));
   return {
     ...buildDashboard(t, recs, repo.days(lo, hi, ['approved', 'requested', 'denied']), sprints),
-    wfhConflicts: wfhConflicts(cRecs, repo.days(t, cTo, ['approved', 'requested']), t, cTo),
+    wfhConflicts: wfhConflicts(cRecs, repo.days(cFrom, cTo, ['approved', 'requested']), cFrom, cTo),
   };
 }
 
@@ -460,6 +463,31 @@ export function forecastReport(p: Project, links: Record<string, string>, compar
   return h.report;
 }
 
+/** sprint scope for one project: committed at the start, added mid-sprint
+ *  (from the next sprint / backlog / new), removed. `sprintName` = a calendar
+ *  sprint; default the current one (else the next to start). `fetch` reads the
+ *  Sprint-field history from Jira for the given keys. */
+export async function sprintScopeFor(p: Project, sprintName: string | null,
+  fetch: (keys: string[]) => Promise<{ history: Record<string, SprintChange[]>; created: Record<string, string> }>) {
+  if (!p.jira) throw new Error('Refresh the project from Jira first.');
+  const cal = uniqueSprints().sort((a, b) => a.startDate.localeCompare(b.startDate));
+  const t = today();
+  const i = sprintName ? cal.findIndex((c) => c.name === sprintName)
+    : Math.max(cal.findIndex((c) => c.endDate >= t), 0);
+  const sprint = cal[i];
+  if (!sprint) throw new Error('No sprints in the calendar — add them to sprints.json.');
+  const next = cal[i + 1] ?? null;
+  const { tickets } = scoped(p);
+  // anything not finished before the sprint began could have moved in or out of it
+  const keys = tickets.filter((x) => !x.done || !x.resolvedDate || x.resolvedDate >= sprint.startDate).map((x) => x.key);
+  const { history, created } = await fetch(keys);
+  return {
+    ...sprintScope({ sprint, next, cal, tickets, history, created }),
+    sprints: cal.filter((c) => c.endDate >= p.startDate && c.startDate <= maxDate(p.deadline, t)).map((c) => c.name),
+    today: t,
+  };
+}
+
 /** the project's epics and tickets, minus the epics it leaves out */
 function scoped(p: Project) {
   const out = new Set(p.excludedEpics ?? []);
@@ -577,13 +605,17 @@ export function projectHealth(p: Project, links: Record<string, string>, compare
 /** People board: every person's capacity across all projects' epics, per
  *  calendar sprint — working, available (after their own leave), days in Jira.
  *  Days of leave only, never the type. */
-export function peopleAllocation(projects: Project[], links: Record<string, string>) {
+export function peopleAllocation(projects: Project[], links: Record<string, string>, sw: SprintWork | null = null) {
   const t = today();
   const withJira = projects.filter((p) => p.jira);
   const cal = uniqueSprints();
   const people = repo.peopleWithEmail();
-  const assignees = new Map(withJira.flatMap((p) => p.jira!.assignees).map((a) => [a.accountId, a]));
-  const match = new Map([...assignees.values()].map((a) => [a.accountId, { ...a, ...matchPerson(a, people, links) }]));
+  const assignees = new Map([...withJira.flatMap((p) => p.jira!.assignees), ...(sw?.assignees ?? [])].map((a) => [a.accountId, a]));
+  // matched by link / email / name; else by the account the sprint-work pull found from their work email
+  const match = new Map([...assignees.values()].map((a) => {
+    const m = matchPerson(a, people, links);
+    return [a.accountId, { ...a, ...(m.id || !sw?.people[a.accountId] ? m : { id: sw.people[a.accountId], how: 'email' as const }) }];
+  }));
   const personOf = (accountId: string | null) => (accountId ? match.get(accountId)?.id ?? 'jira:' + accountId : null);
   const until = withJira.map((p) => p.deadline).reduce(maxDate, t);
   const lo = [t, cal[0]?.startDate ?? t, ...withJira.map((p) => p.startDate)].reduce(minDate);
@@ -595,13 +627,30 @@ export function peopleAllocation(projects: Project[], links: Record<string, stri
       tickets: withCalendarDates(sc.tickets, cal).filter((x) => !isCancelled(x)),
     };
   });
+  // the team's other sprint tickets (any Jira project), under a "Not in a project" pseudo project
+  const tracked = new Set(sources.flatMap((x) => x.tickets.map((k) => k.key)));
+  const extra = sw ? withCalendarDates(sw.tickets.filter((k) => !tracked.has(k.key)), cal).filter((x) => !isCancelled(x)) : [];
+  if (extra.length) {
+    const used = new Set(extra.map((k) => k.epicKey));
+    sources.push({ projectId: SPRINT_WORK_ID, projectName: SPRINT_WORK_NAME, epics: sw!.epics.filter((e) => used.has(e.key)), tickets: extra });
+  }
   const a = allocation(sources, cal, personOf, day, t, until);
   const nameOf = new Map(people.map((x) => [x.id, x.displayName]));
   const accountOf = new Map([...match.values()].map((m) => [m.id ?? 'jira:' + m.accountId, m]));
   const fin = (u: number | null) => (u === null ? null : Number.isFinite(u) ? Math.round(u * 1000) / 1000 : null);
   return {
     today: t,
-    projects: withJira.map((p) => ({ id: p.id, name: p.name || p.jira!.summary || p.key, deadline: p.deadline })),
+    projects: [...withJira.map((p) => ({ id: p.id, name: p.name || p.jira!.summary || p.key, deadline: p.deadline })),
+      ...(extra.length ? [{ id: SPRINT_WORK_ID, name: SPRINT_WORK_NAME, deadline: '' }] : [])],
+    /** the team's sprint tickets outside every tracked project, for each person's sprint list */
+    sprintWork: sw ? {
+      fetchedAt: sw.fetchedAt, error: sw.error, unmatched: sw.unmatched,
+      tickets: extra.map((k) => ({
+        key: k.key, summary: k.summary, status: k.status, done: k.done, type: k.type ?? null, epicKey: k.epicKey,
+        personId: personOf(k.assigneeId), sprint: mapSprint(k.sprint, cal),
+        days: k.originalDays ?? 0, remaining: k.done ? 0 : k.remainingDays ?? k.originalDays ?? 0,
+      })),
+    } : null,
     missing: projects.filter((p) => !p.jira).map((p) => p.name || p.key),
     ...a,
     people: a.people.map((x) => {

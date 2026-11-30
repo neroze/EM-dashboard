@@ -10,7 +10,7 @@ import { api } from '../api.ts';
 import { openInBamboo } from '../bamboo-link.ts';
 import { Sortable } from '../components/Sortable.tsx';
 import { autoLayout, resetLayouts } from '../state/layout.ts';
-import { fmtAgo, fmtDay, fmtShort } from '../format.ts';
+import { fmtDay, fmtShort } from '../format.ts';
 import type { LeaveRun, LongLeaveYear, MonthRuns, UiFilters } from '../types.ts';
 import { ListModeSwitch, PeopleFlow, TeamFlow } from '../components/PeopleFlow.tsx';
 import { useListMode } from '../state/listMode.ts';
@@ -61,8 +61,8 @@ function merge(list: LongLeaveYear[], r: Range): Board {
   };
 }
 
-export function LongLeaveView({ filters, version, typeOrder = [], onRefresh, syncing, lastSyncAt }: {
-  filters: UiFilters; typeOrder?: string[]; version: number; onRefresh: () => void; syncing: boolean; lastSyncAt: string | null;
+export function LongLeaveView({ filters, version, typeOrder = [] }: {
+  filters: UiFilters; typeOrder?: string[]; version: number;
 }) {
   const [range, setRangeState] = useState<Range>(loadRange);
   const setRange = (r: Range) => { const v = norm(r); setRangeState(v); saveRange(v); };
@@ -112,14 +112,6 @@ export function LongLeaveView({ filters, version, typeOrder = [], onRefresh, syn
             Auto layout
           </button>
           <button type="button" className="link small" onClick={resetLayouts} title="Put every section and widget back in its default order">Reset layout</button>
-        <span className="muted small">{syncing ? 'Fetching the latest from BambooHR…' : `Data from ${fmtAgo(lastSyncAt)}`}</span>
-        <button type="button" className={'refresh' + (syncing ? ' spinning' : '')} onClick={onRefresh} disabled={syncing} title="Refresh — sync the latest data from BambooHR (⌘R)">
-          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-            <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-            <path d="M12.6 1.6v3.1H9.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          <span>{syncing ? 'Refreshing' : 'Refresh'}</span>
-        </button>
       </div>
 
       {!data ? <div className="empty">Loading…</div> : (

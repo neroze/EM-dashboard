@@ -4,7 +4,8 @@
 import { EPIC_FIELDS, mapEpic, mapTicket, TICKET_FIELDS, type Assignee } from './mappers.ts';
 import type { ProjectEpic, Ticket } from '../domain/projectHealth.ts';
 import { mapOutside, mapReleaseEpic, mapReleaseTask, OUTSIDE_FIELDS, RELEASE_EPIC_FIELDS, RELEASE_TASK_FIELDS } from './releaseMappers.ts';
-import { RELEASE_EPIC_KEY, RELEASE_EPIC_LIMIT, RELEASE_TASK_LIMIT, type OutsideTicket, type ReleaseEpic, type ReleaseTask } from '../domain/release.ts';
+import { jiraTime, type SprintChange } from '../domain/sprintScope.ts';
+import { RELEASE_EPIC_KEY, RELEASE_PRODUCTS, RELEASE_EPIC_LIMIT, RELEASE_TASK_LIMIT, type OutsideTicket, type ReleaseEpic, type ReleaseTask } from '../domain/release.ts';
 
 export class JiraError extends Error {
   status: number;
@@ -95,15 +96,91 @@ export function createJira(site: string, email: string, token: string, timeoutMs
     /** the token's account — used to check credentials */
     myself: () => request('GET', 'myself'),
 
-    /** the 30 newest release epics in LP */
-    async releaseEpics(): Promise<ReleaseEpic[]> {
-      const { issues } = await page('project = LP AND issuetype = Epic AND summary ~ "Release" AND summary ~ "Activit*" ORDER BY created DESC', RELEASE_EPIC_FIELDS, RELEASE_EPIC_LIMIT);
+    /** each ticket's Sprint-field history and created date: what sprint scope
+     *  is built from. Bulk changelog (one call per 1000 issues, Sprint field
+     *  only); if the site lacks it, one call per issue. */
+    async sprintHistory(keys: string[]): Promise<{ history: Record<string, SprintChange[]>; created: Record<string, string> }> {
+      const sf = await sprintFieldId();
+      const history: Record<string, SprintChange[]> = {}, created: Record<string, string> = {};
+      if (!keys.length || !sf) return { history, created };
+      const idToKey = new Map<string, string>();
+      for (let i = 0; i < keys.length; i += 100) {
+        for (const r of await search(`key in (${keys.slice(i, i + 100).join(', ')})`, ['created'])) {
+          idToKey.set(String(r.id), r.key);
+          const c = jiraTime(r.fields?.created);
+          if (c) created[r.key] = c;
+          history[r.key] = [];
+        }
+      }
+      const split = (ids: unknown, names: unknown) => {
+        const ns = String(names ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+        const is = String(ids ?? '').split(',').map((s) => s.trim());
+        return ns.map((name, i) => ({ id: is[i] || null, name }));
+      };
+      const take = (key: string, histories: any[]) => {
+        for (const h of histories ?? []) {
+          for (const it of h.items ?? []) {
+            if (it.fieldId !== sf && String(it.field).toLowerCase() !== 'sprint') continue;
+            const at = jiraTime(h.created); // epoch ms from the bulk endpoint, ISO from the per-issue one
+            if (!at) continue;
+            (history[key] ??= []).push({ at, from: split(it.from, it.fromString), to: split(it.to, it.toString) });
+          }
+        }
+      };
+      try {
+        for (let i = 0; i < keys.length; i += 1000) {
+          let nextPageToken: string | undefined;
+          do {
+            const r = await request('POST', 'changelog/bulkfetch', { issueIdsOrKeys: keys.slice(i, i + 1000), fieldIds: [sf], maxResults: 1000, ...(nextPageToken ? { nextPageToken } : {}) });
+            for (const l of r?.issueChangeLogs ?? []) { const k = idToKey.get(String(l.issueId)); if (k) take(k, l.changeHistories); }
+            nextPageToken = r?.nextPageToken;
+          } while (nextPageToken);
+        }
+      } catch (e) {
+        if (!(e instanceof JiraError) || ![400, 404, 405].includes(e.status)) throw e;
+        for (const k of keys) {
+          for (let at = 0; ; at += 100) {
+            const r = await request('GET', `issue/${encodeURIComponent(k)}/changelog?startAt=${at}&maxResults=100`);
+            take(k, r?.values ?? []);
+            if (r?.isLast !== false || !(r?.values ?? []).length) break;
+          }
+        }
+      }
+      return { history, created };
+    },
+
+    /** why `key` came back 404: Jira answers 404 (not 403) for anything the
+     *  account may not see, so ask in turn — does Jira accept the token, can
+     *  this account browse the key's project — and say which one failed. */
+    async explain404(key: string): Promise<string> {
+      const project = key.split('-')[0];
+      try { await request('GET', 'myself'); }
+      catch (e) {
+        if (e instanceof JiraError && (e.status === 401 || e.status === 403)) return 'Jira rejected the email + API token in Settings (wrong email for this token, or the token was revoked)';
+        return e instanceof JiraError ? e.message : 'Could not reach Jira.';
+      }
+      let canBrowse: boolean | null = null;
+      try {
+        const r = await request('GET', `mypermissions?projectKey=${encodeURIComponent(project)}&permissions=BROWSE_PROJECTS`);
+        canBrowse = !!r?.permissions?.BROWSE_PROJECTS?.havePermission;
+      } catch (e) {
+        if (e instanceof JiraError && e.status === 404) canBrowse = false; // the project itself is invisible to this account
+        else return e instanceof JiraError ? e.message : 'Could not reach Jira.';
+      }
+      if (!canBrowse) return `the Jira account in Settings can sign in but cannot browse project ${project} — ask a Jira admin to restore its access (project role or group), or use an account that has it`;
+      return `${key} is not visible: it was deleted or moved to another key, or an issue security level hides it from this account`;
+    },
+
+    /** the 30 newest release epics in one product line's project (a RELEASE_PRODUCTS key, never user text) */
+    async releaseEpics(project: string): Promise<ReleaseEpic[]> {
+      if (!RELEASE_PRODUCTS.some((p) => p.project === project)) throw new JiraError(`${project} is not a release product's project.`, 400);
+      const { issues } = await page(`project = ${project} AND issuetype = Epic AND summary ~ "Release" AND summary ~ "Activit*" ORDER BY created DESC`, RELEASE_EPIC_FIELDS, RELEASE_EPIC_LIMIT);
       return issues.map(mapReleaseEpic).filter((e): e is ReleaseEpic => !!e);
     },
 
     /** the epic itself and its children (at most 100; `incomplete` when there are more) */
     async releaseTasks(epicKey: string): Promise<{ epic: ReleaseEpic; tasks: ReleaseTask[]; incomplete: boolean }> {
-      if (!RELEASE_EPIC_KEY.test(epicKey)) throw new JiraError('A release epic key looks like LP-12345.', 400);
+      if (!RELEASE_EPIC_KEY.test(epicKey)) throw new JiraError('A release epic key looks like LP-12345 (or COM-, LSPM-, COS-).', 400);
       const epic = mapReleaseEpic(await request('GET', `issue/${epicKey}?fields=${RELEASE_EPIC_FIELDS.join(',')}`));
       if (!epic) throw new JiraError(`Jira returned nothing for ${epicKey}.`, 404);
       const { issues, more } = await page(`parent = ${epicKey} ORDER BY key ASC`, RELEASE_TASK_FIELDS, RELEASE_TASK_LIMIT);
@@ -115,6 +192,61 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       if (!/^\d{1,12}$/.test(versionId) || !RELEASE_EPIC_KEY.test(epicKey)) return { tickets: [], incomplete: false };
       const { issues, more } = await page(`fixVersion = ${versionId} AND key != ${epicKey} AND (parent is EMPTY OR parent != ${epicKey}) ORDER BY key ASC`, OUTSIDE_FIELDS, max);
       return { tickets: issues.map(mapOutside).filter((t): t is OutsideTicket => !!t), incomplete: more };
+    },
+
+    /** a person's Jira account from their work email (null: no single match) */
+    async accountByEmail(email: string): Promise<string | null> {
+      const r = await request('GET', `user/search?query=${encodeURIComponent(email)}&maxResults=5`);
+      const users = (Array.isArray(r) ? r : []).filter((u: any) => u?.accountId && u.accountType === 'atlassian' && u.active !== false);
+      const exact = users.find((u: any) => typeof u.emailAddress === 'string' && u.emailAddress.toLowerCase() === email.toLowerCase());
+      return exact ? String(exact.accountId) : users.length === 1 ? String(users[0].accountId) : null;
+    },
+
+    /** every ticket assigned to these accounts in an open or upcoming sprint,
+     *  in any project: the sprint view regardless of what the Projects board
+     *  tracks. Grouped under their epic; a sub-task under its story's epic; no
+     *  epic → under the Jira project's key ("no epic"). */
+    async sprintWork(accountIds: string[]): Promise<{ tickets: Ticket[]; epics: ProjectEpic[]; assignees: Assignee[] }> {
+      const sf = await sprintFieldId();
+      if (!sf || !accountIds.length) return { tickets: [], epics: [], assignees: [] };
+      const raw: any[] = [];
+      for (let i = 0; i < accountIds.length; i += 40) {
+        const ids = accountIds.slice(i, i + 40).map((a) => `"${a.replace(/"/g, '')}"`).join(', ');
+        raw.push(...await search(`assignee in (${ids}) AND (sprint in openSprints() OR sprint in futureSprints()) ORDER BY rank`, [...TICKET_FIELDS, sf], 3000));
+      }
+      const assignees = new Map<string, Assignee>();
+      const tickets: Ticket[] = [];
+      for (const r of raw) {
+        const t = mapTicket(r, tickets.length, sf);
+        if (!t) continue;
+        const { assignee, ...ticket } = t;
+        if (assignee) assignees.set(assignee.accountId, assignee);
+        tickets.push(ticket);
+      }
+      // the parents: epics, or (for sub-tasks) stories whose own parent is the epic
+      const info = new Map<string, any>();
+      const fetch = async (keys: string[]) => {
+        const need = [...new Set(keys)].filter((k) => k && !info.has(k));
+        for (let i = 0; i < need.length; i += 100) {
+          for (const r of await search(`key in (${need.slice(i, i + 100).join(', ')})`, [...EPIC_FIELDS, 'issuetype', 'parent'], 1000)) info.set(r.key, r);
+        }
+      };
+      await fetch(tickets.map((t) => t.epicKey));
+      const isEpic = (r: any) => r?.fields?.issuetype?.hierarchyLevel === 1 || /epic/i.test(String(r?.fields?.issuetype?.name ?? ''));
+      for (const t of tickets) {
+        const par = info.get(t.epicKey);
+        if (par && !isEpic(par)) { t.parentKey = t.epicKey; t.epicKey = String(par.fields?.parent?.key ?? ''); t.subtask = true; }
+      }
+      await fetch(tickets.map((t) => t.epicKey));
+      const epics = new Map<string, ProjectEpic>();
+      for (const t of tickets) {
+        const e = t.epicKey ? info.get(t.epicKey) : null;
+        if (e && isEpic(e)) { if (!epics.has(t.epicKey)) epics.set(t.epicKey, mapEpic(e)!); continue; }
+        const proj = t.key.split('-')[0];
+        t.epicKey = proj; // no epic: grouped under the Jira project (its key opens the project)
+        if (!epics.has(proj)) epics.set(proj, { key: proj, summary: `No epic (${proj})`, status: '', done: false, dueDate: null, estimateDays: null, quarters: [] });
+      }
+      return { tickets, epics: [...epics.values()], assignees: [...assignees.values()] };
     },
 
     /** what a project tracks, by `track`:

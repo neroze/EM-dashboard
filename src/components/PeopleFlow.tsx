@@ -5,6 +5,7 @@
 // status dot. Blocks sit side by side when the widget is wide and stack when it is
 // narrow; long lists show the first few blocks with "Show all". TeamFlow is the
 // same team list without the date column, for every other people list.
+import type React from 'react';
 import { useState, type ReactNode } from 'react';
 import { useTeamGroups } from '../teamColors.ts';
 import { TeamTag } from './TeamColor.tsx';
@@ -22,6 +23,10 @@ export interface FlowPerson {
   meterColor?: string;
   value?: ReactNode;   // rows mode: the figure at the row's end (e.g. "4 d · 2 req")
   title?: string;      // hover detail
+  /** a warning on this person (e.g. leave on an approved WFH day): ⚠ marker + highlight, the text on hover and in copies */
+  alert?: string;
+  /** clicking the ⚠ opens the specifics (e.g. a popover) */
+  onAlert?: (e: React.MouseEvent) => void;
 }
 export interface FlowBlock {
   key: string;
@@ -107,10 +112,10 @@ export function TeamFlow({ people, counts, meta, empty, detailed, rows }: {
 /** one ranked row: rank/dot · name, with its bar + detail below · value · buttons */
 function FlowRow({ p, team }: { p: FlowPerson; team: string }) {
   return (
-    <div className={'sd-row ' + p.status} title={p.title ?? `${p.name} · ${team}`} data-copy-line>
+    <div className={'sd-row ' + p.status + (p.alert ? ' has-alert' : '')} title={withAlert(p.title ?? `${p.name} · ${team}`, p.alert)} data-copy-line>
       <span className="sd-row-lead">{p.lead ?? <i className="sd-dot" />}</span>
       <span className="sd-row-main">
-        <span className="sd-row-name">{p.name}</span>
+        <span className="sd-row-name">{p.name}<AlertMark text={p.alert} onClick={p.onAlert} /></span>
         {(p.meter !== undefined || p.detail) && (
           <span className="sd-row-sub">
             {p.meter !== undefined && (
@@ -142,11 +147,22 @@ export function ListModeSwitch({ mode, onChange, rowsLabel = 'List' }: { mode: '
   );
 }
 
+const withAlert = (title: string, alert?: string) => (alert ? `${title}\n⚠ ${alert}` : title);
+/** the ⚠ after a name; the words are visually hidden but read out and copied */
+function AlertMark({ text, onClick }: { text?: string; onClick?: (e: React.MouseEvent) => void }) {
+  if (!text) return null;
+  if (!onClick) return <span className="sd-alert" aria-label={text}>⚠<span className="sr-only"> {text}</span></span>;
+  return (
+    <button type="button" className="sd-alert" title={`${text} — click for details`} aria-label={`${text} — details`}
+      onClick={(e) => { e.stopPropagation(); onClick(e); }}>⚠<span className="sr-only"> {text}</span></button>
+  );
+}
+
 function FlowName({ p, team, detailed }: { p: FlowPerson; team: string; detailed?: boolean }) {
-  const title = p.title ?? `${p.name} · ${team}`;
+  const title = withAlert(p.title ?? `${p.name} · ${team}`, p.alert);
   const name = (
-    <span className={'sd-name ' + p.status} title={detailed && p.detail ? undefined : title} data-copy-line>
-      {p.lead ?? <i />}<span className="sd-n">{p.name}</span>{p.suffix && <small className="sd-suffix">{p.suffix}</small>}
+    <span className={'sd-name ' + p.status + (p.alert ? ' has-alert' : '')} title={detailed && p.detail ? undefined : title} data-copy-line>
+      {p.lead ?? <i />}<span className="sd-n">{p.name}</span><AlertMark text={p.alert} onClick={p.onAlert} />{p.suffix && <small className="sd-suffix">{p.suffix}</small>}
       {p.actions && <span className="sd-act">{p.actions}</span>}
     </span>
   );

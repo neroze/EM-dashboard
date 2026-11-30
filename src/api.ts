@@ -63,10 +63,13 @@ export const api = {
   deleteProject: (id: string) => call<{ ok: boolean }>('deleteProject', { id }),
   refreshProjects: (id?: string) => call<{ refreshed: number; errors: string[] }>('refreshProjects', { id }),
   getForecastReport: (id: string, compareWith: string | null) => call<ForecastReport>('getForecastReport', { id, compareWith }),
+  /** committed at the sprint start vs added mid-sprint (from where) vs removed — reads Jira's sprint history */
+  getSprintScope: (id: string, sprint: string | null) => call<SprintScopeData>('getSprintScope', { id, sprint }),
   importRun: (id: string, text: string) => call<{ date: string; tickets: number }>('importRun', { id, text }),
   deleteRun: (id: string, date: string) => call<{ ok: boolean }>('deleteRun', { id, date }),
   linkPerson: (accountId: string, employeeId: string) => call<{ ok: boolean }>('linkPerson', { accountId, employeeId }),
-  getReleaseEpics: () => call<{ jiraSite: string | null; epics: RelEpic[] }>('getReleaseEpics'),
+  reportUiError: (view: string, message: string, stack: string) => call<{ ok: boolean }>('reportUiError', { view, message, stack }),
+  getReleaseEpics: (product: string) => call<{ products: RelProduct[]; product: string; jiraSite: string | null; epics: RelEpic[] }>('getReleaseEpics', { product }),
   getRelease: (epic: string) => call<ReleaseData>('getRelease', { epic }),
   setReleasePlanningDate: (epic: string, date: string | null) => call<{ ok: boolean }>('setReleasePlanningDate', { epic, date }),
   getJiraStatus: () => call<JiraStatus>('getJiraStatus'),
@@ -150,6 +153,9 @@ export interface PSprint {
   elapsed: number; elapsedPct: number; burnedPct: number; pace: 'ahead' | 'on-pace' | 'behind' | null;
   committed: number; done: number; remaining: number; tickets: number; open: number;
   forecast: number; forecastOthers: number; assignedPeople: number;
+  /** what the people with work in it can schedule (≤ 8 d each, after leave): the whole sprint, and from today */
+  scheduleFull: number; scheduleLeft: number;
+  byStatus: { status: string; done: boolean; tickets: number; estimate: number; donePart: number; remaining: number }[];
   utilisation: number | null; band: BandName; forecastUtilisation: number | null; afterDeadline: boolean; beforeStart: boolean;
   people: { id: string; working: number; leave: number; available: number; elapsed: number; committed: number; remaining: number; done: number; burnedPct: number; forecast: number; assigned: boolean; leaveDates: LeaveDate[]; utilisation: number | null; band: BandName }[];
 }
@@ -206,6 +212,8 @@ export interface AllocCell {
   load: number | null; band: BandName; availableAhead: number | null; loadAhead: number | null;
   items: AllocItem[];
 }
+/** a sprint ticket outside the tracked projects; sprint = calendar sprint name */
+export interface SprintWorkTicket { key: string; summary: string; status: string; done: boolean; type: string | null; epicKey: string; personId: string | null; sprint: string | null; days: number; remaining: number }
 export interface AllocationData {
   jiraSite: string | null; today: string;
   projects: { id: string; name: string; deadline: string }[];
@@ -218,6 +226,8 @@ export interface AllocationData {
   }[];
   epics: { key: string; summary: string; status: string; done: boolean; projects: { id: string; name: string }[] }[];
   unassigned: { jira: number; remaining: number; tickets: number }[];
+  /** the team's open/upcoming sprint tickets outside every tracked project (null: never pulled) */
+  sprintWork?: { fetchedAt: string; error: string | null; unmatched: number; tickets: SprintWorkTicket[] } | null;
   unassignedBacklog: { remaining: number; tickets: number };
 }
 export interface ProjectsData { jiraSite: string | null; projects: ProjectHealth[]; people: { id: string; name: string }[] }
@@ -236,6 +246,8 @@ export interface ProjectInput {
 // ---- release readiness (mirrors backend/domain/release.ts) ----
 export type RelCat = 'todo' | 'scheduled' | 'inprogress' | 'done';
 export interface RelCounts { total: number; done: number; inprogress: number; scheduled: number; todo: number }
+/** a product line with a release board: its Jira project holds the release epics */
+export interface RelProduct { id: string; name: string; project: string }
 export interface RelEpic { key: string; summary: string; status: string; cat: RelCat; created: string | null; dueDate: string | null }
 export interface RelFixVersion { id: string; name: string; releaseDate: string | null; released: boolean }
 export interface RelTask {
@@ -276,3 +288,7 @@ export interface ResourceUsage {
   people: number;
   lastSync: { at: string; durationMs: number; records: number } | null;
 }
+
+export type { SprintScope, ScopeRow, ScopeGroup, ScopeSource } from '../backend/domain/sprintScope.ts';
+import type { SprintScope as _SprintScope } from '../backend/domain/sprintScope.ts';
+export type SprintScopeData = _SprintScope & { sprints: string[]; today: string };

@@ -8,10 +8,12 @@ const dateTimeFmt = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 
 
 const utc = (d: string) => new Date(d + 'T00:00:00Z');
 
-export const fmtDay = (d: string) => dayFmt.format(utc(d));
-export const fmtShort = (d: string) => shortFmt.format(utc(d));
-export const fmtWeekday = (d: string) => wdFmt.format(utc(d));
-export const fmtMonth = (d: string) => monFmt.format(utc(d));
+/** Intl throws on an invalid date, and one throw blanks a whole board: show '—' instead */
+const safe = (f: Intl.DateTimeFormat) => (d: string) => { const t = utc(String(d ?? '').slice(0, 10)); return Number.isFinite(t.getTime()) ? f.format(t) : '—'; };
+export const fmtDay = safe(dayFmt);
+export const fmtShort = safe(shortFmt);
+export const fmtWeekday = safe(wdFmt);
+export const fmtMonth = safe(monFmt);
 export const dayNum = (d: string) => String(+d.slice(8, 10));
 
 export function fmtRange(a: string, b: string) {
@@ -49,7 +51,8 @@ export const isWeekendDay = (d: string) => { const w = utc(d).getUTCDay(); retur
  *  year shows in the hover title, which keeps the full name). Names that
  *  don't follow the "Qn yyyy Sprint n" pattern show unchanged. */
 export function sprintName(name: string): string {
-  const q = /\b(Q[1-4])\b.*?\bsprint\s*(\d+)/i.exec(name);
+  // "Q4 2026 Sprint 4", "Data_Platform_2026_Q4_Sprint4", "SOCWorkflow_Q4_26Sprint4": underscores count as separators
+  const q = /(?:^|[^a-z0-9])(q[1-4])(?![0-9]).*?sprint\s*(\d+)/i.exec(name);
   if (q) return `${q[1].toUpperCase()} Sprint ${q[2]}`;
   return name;
 }

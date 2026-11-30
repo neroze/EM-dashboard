@@ -3,7 +3,11 @@
 // days after their own leave, and the days Jira puts on them. Leave is shown
 // as days and dates only — never the type.
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import { api, type AllocCell, type AllocItem, type AllocationData, type BandName } from '../api.ts';
+import { api, type AllocCell, type AllocItem, type AllocationData, type BandName, type ProjectHealth } from '../api.ts';
+import { SprintNow } from '../components/SprintNow.tsx';
+import { PersonProjects, PersonProjectsLine } from '../components/PersonProjects.tsx';
+import type { SprintScopeData } from '../api.ts';
+import { liveSprint } from '../burn.ts';
 import { fmtRange, fmtShort, leaveRanges, sprintName } from '../format.ts';
 import { Select } from '../components/Select.tsx';
 import { CopyButton } from '../components/CopyButton.tsx';
@@ -72,6 +76,13 @@ function Cell({ c, active, colour, label }: { c: AllocCell; active: boolean; col
   );
 }
 
+/** fetch the sprint history (initial vs added scope) of every project with a sprint in progress */
+async function loadScopes(projects: ProjectHealth[]): Promise<Record<string, SprintScopeData>> {
+  const live = projects.filter((p) => p.health?.sprints.sprints.some((x) => x.state === 'active' && x.tickets > 0));
+  const got = await Promise.allSettled(live.map((p) => api.getSprintScope(p.id, null).then((d) => [p.id, d] as const)));
+  return Object.fromEntries(got.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : [])));
+}
+
 export function PeopleView({ version }: { version: number }) {
   const [data, setData] = useState<AllocationData | null>(null);
   const [err, setErr] = useState('');
@@ -80,9 +91,18 @@ export function PeopleView({ version }: { version: number }) {
   const [open, setOpen] = useState<Record<string, boolean>>({}); // person → epic rows shown (folded by default)
   const [overOnly, setOverOnly] = useState(false);
 
+  // the project cards too: the current-sprint summary per project (same block as the Overview)
+  const [projects, setProjects] = useState<ProjectHealth[] | null>(null);
+  const [scopes, setScopes] = useState<Record<string, SprintScopeData>>({});
   useEffect(() => {
     let live = true;
     api.getAllocation().then((d) => { if (live) { setData(d); setErr(''); } }).catch((e) => live && setErr(String(e?.message ?? e)));
+    api.getProjects().then((d) => {
+      if (!live) return;
+      setProjects(d.projects);
+      // initial vs added scope per project (Jira's sprint history), for each engineer's project list
+      void loadScopes(d.projects).then((x) => { if (live) setScopes(x); });
+    }).catch(() => { /* the summary is optional */ });
     return () => { live = false; };
   }, [version]);
 
@@ -102,6 +122,11 @@ export function PeopleView({ version }: { version: number }) {
   const shown = all.map((s, i) => ({ ...s, i })).slice(fromIdx);
 
   const label = (k: string) => { const e = epicOf.get(k); return e ? `${k} · ${e.summary}` : k; };
+  const projectList = projects ? projects.filter((x) => project === ALL || x.id === project) : null;
+  // each person's sprint tickets in no tracked project, in the sprint in progress
+  const liveName = activeIdx >= 0 ? all[activeIdx].name : null;
+  const otherOf = (id: string) => (project !== ALL && project !== '__sprint') || !liveName ? []
+    : (data.sprintWork?.tickets ?? []).filter((t) => t.personId === id && t.sprint === liveName);
   const jiraUrl = (k: string) => (data.jiraSite ? `https://${data.jiraSite}/browse/${encodeURIComponent(k)}` : '');
   const openUrl = (u: string) => { if (u) void tiny.app.shell.open(u).catch(() => {}); };
 
@@ -144,9 +169,12 @@ export function PeopleView({ version }: { version: number }) {
   return (
     <div className="cap-wrap people-board" data-copy data-copy-list={copyList(bullets)}>
       <div className="row wrap">
-        <span className="small"><b>{rows.length}</b> {rows.length === 1 ? 'person' : 'people'} across {keep ? 1 : data.projects.length} {keep || data.projects.length === 1 ? 'project' : 'projects'}
+        <span className="small"><b>{rows.length}</b> {rows.length === 1 ? 'person' : 'people'}
           {multi > 0 && <span className="muted"> · {multi} on more than one epic</span>}
-          {overNow > 0 && <span className="warn-text"> · {overNow} over capacity this sprint</span>}</span>
+          {overNow > 0 && <span className="warn-text"> · {overNow} over capacity this sprint</span>}
+          {data.sprintWork && <span className="muted" title={`Every ticket assigned to the team in an open or upcoming Jira sprint, in any project, pulled with each Sync${data.sprintWork.unmatched ? `\n${data.sprintWork.unmatched} team members have no Jira account found by work email` : ''}`}>
+            {' '}· sprint tickets from all of Jira{data.sprintWork.tickets.length ? ` (${data.sprintWork.tickets.length} outside tracked projects)` : ''}</span>}
+          {data.sprintWork === null && <span className="muted"> · team sprint tickets load with the next Sync</span>}</span>
         <div className="spacer" />
         <span className="small" data-nocopy>Project</span>
         <Select value={project} minWidth={180} onChange={setProject}
@@ -160,6 +188,27 @@ export function PeopleView({ version }: { version: number }) {
         <CopyButton title="Copy as a bullet list: each person → sprint (working, available, leave, days in Jira, load) → epic" />
       </div>
       {data.missing.length > 0 && <div className="banner">Not counted yet — no Jira data: {data.missing.join(', ')}. Refresh them under Projects.</div>}
+
+      {(() => {
+        const live = (projects ?? []).filter((x) => (project === ALL || x.id === project) && liveSprint(x));
+        if (!live.length) return null;
+        return (
+          <section className="people-now" data-nocopy>
+            <h3 className="sec">Current sprint <span className="muted small">· {sprintName(liveSprint(live[0])!.name)} · status, initial vs added scope, and by assignee{live.length > 1 ? ' — one per project' : ''}</span></h3>
+            {live.map((x) => {
+              const s = liveSprint(x)!;
+              return (
+                <details key={x.id} className="people-now-proj" open={live.length === 1}>
+                  <summary>
+                    <b>{x.name}</b> <span className="muted small">{x.key} · {n(s.committed)} d in {sprintName(s.name)} · {n(s.done)} d done · {n(s.remaining)} d open</span>
+                  </summary>
+                  <SprintNow p={x} s={s} jiraUrl={jiraUrl} />
+                </details>
+              );
+            })}
+          </section>
+        );
+      })()}
 
       <p className="muted small alloc-legend" data-nocopy>
         Each cell: <b>available</b> of working days (after their own leave and holidays) · the bar is their available days, each colour one of their epics’ days in Jira (colours are per person — click a person for the epic split) ·
@@ -194,6 +243,7 @@ export function PeopleView({ version }: { version: number }) {
                     <td>
                       {isOpen ? '▾' : '▸'} <b>{p.name}</b>
                       <div className="muted small">{mine.length} {mine.length === 1 ? 'epic' : 'epics'}{projects.size > 1 ? ` · ${projects.size} projects` : ''}</div>
+                      {projectList && <PersonProjectsLine personId={p.id} projects={projectList} scopes={scopes} other={otherOf(p.id)} />}
                       {!p.leaveKnown && <div className="warn-text small" title="Not matched to a BambooHR person: weekdays counted, leave unknown">leave unknown</div>}
                     </td>
                     {shown.map((s) => (
@@ -213,6 +263,13 @@ export function PeopleView({ version }: { version: number }) {
                     {hasBacklog && <td>{backlog.length ? <><b>{n(backlog.reduce((a, i) => a + i.remaining, 0))} d</b>
                       <div className="muted small">{(() => { const k = backlog.reduce((a, i) => a + i.open, 0); return `${k} open ${k === 1 ? 'ticket' : 'tickets'}`; })()}</div></> : <span className="muted small">—</span>}</td>}
                   </tr>
+                  {isOpen && projectList && (
+                    <tr className="alloc-projects">
+                      <td colSpan={2 + shown.length + (hasBacklog ? 1 : 0)}>
+                        <PersonProjects personId={p.id} projects={projectList} scopes={scopes} jiraUrl={jiraUrl} other={otherOf(p.id)} sprint={liveName} epicName={(k) => epicOf.get(k)?.summary ?? k} />
+                      </td>
+                    </tr>
+                  )}
                   {isOpen && mine.map((k) => {
                     const e = epicOf.get(k);
                     const at = (c: AllocCell): AllocItem | undefined => c.items.find((i) => i.epicKey === k);

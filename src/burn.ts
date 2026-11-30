@@ -103,3 +103,48 @@ export function sprintPace(s: { done: number; committed: number; elapsedPct: num
   const work = s.done / s.committed;
   return work < s.elapsedPct - 0.1 ? 'behind' : work > s.elapsedPct + 0.1 ? 'ahead' : 'on pace';
 }
+
+/** weekdays from a to b inclusive (YYYY-MM-DD) */
+function weekdaysIn(a: string, b: string): number {
+  let n = 0;
+  for (let t = Date.parse(a + 'T00:00:00Z'), e = Date.parse(b + 'T00:00:00Z'); t <= e; t += 86400000) if (new Date(t).getUTCDay() % 6) n++;
+  return n;
+}
+
+export interface SprintCheckIn {
+  name: string; startDate: string; endDate: string; state: 'past' | 'active' | 'future';
+  committed: number; done: number; remaining: number; assignedPeople: number; scheduleFull: number; scheduleLeft: number;
+}
+export interface SprintCheck {
+  band: 'green' | 'amber' | 'red';
+  planned: number; capacity: number; done: number; open: number; room: number; daysLeft: number; carryOver: number; overPlanned: number;
+  text: string;
+}
+
+/**
+ * The sprint in progress, read the way it was planned — the whole sprint's
+ * work against the whole sprint's capacity — and then what's still open
+ * against the room left in it. Remaining work vs remaining days alone ("needs
+ * 20 d; can schedule 9.6 d") reads like a planning failure near the sprint's
+ * end even when the plan was sound; what it really says is "this much will
+ * carry over".
+ *   red   = planned over the sprint's capacity
+ *   amber = on plan, but open work won't fit the days left (carry-over)
+ */
+export function sprintCheck(s: SprintCheckIn, today: string, label: (n: string) => string = (n) => n): SprintCheck {
+  const planned = s.committed, capacity = s.scheduleFull, open = s.remaining, room = s.scheduleLeft;
+  const daysLeft = s.state === 'active' ? weekdaysIn(today > s.startDate ? today : s.startDate, s.endDate) : 0;
+  const carryOver = Math.max(0, Math.round((open - room) * 10) / 10);
+  const overPlanned = Math.max(0, Math.round((planned - capacity) * 10) / 10);
+  const band = overPlanned > 0.05 ? 'red' : carryOver > 0.05 ? 'amber' : 'green';
+  const people = `${s.assignedPeople} ${s.assignedPeople === 1 ? 'person' : 'people'}`;
+  const plan = `${label(s.name)}: ${d(planned)} d planned for ${d(capacity)} d of capacity (${people})${overPlanned > 0.05 ? `, ${d(overPlanned)} d over` : ''}`;
+  const now = `${d(s.done)} d done, ${d(open)} d still open with room for ${d(room)} d in the ${daysLeft} working ${daysLeft === 1 ? 'day' : 'days'} left`;
+  const tail = carryOver > 0.05 ? ` → about ${d(carryOver)} d will carry over` : open > 0 ? ' — fits' : ' — all done';
+  return { band, planned, capacity, done: s.done, open, room, daysLeft, carryOver, overPlanned, text: `${plan} · ${now}${tail}` };
+}
+
+/** a project's sprint in progress (with tickets in it), if any */
+export function liveSprint<S extends { state: string; tickets: number }>(p: { health: { sprints: { sprints: S[] } } | null }): S | null {
+  return p.health?.sprints.sprints.find((x) => x.state === 'active' && x.tickets > 0) ?? null;
+}

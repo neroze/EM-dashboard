@@ -19,7 +19,13 @@ export const EPIC_FIELDS = ['summary', 'status', 'duedate', 'timeoriginalestimat
 /** every sprint in Jira's sprint field */
 export function allSprints(raw: unknown): Sprint[] {
   return (Array.isArray(raw) ? raw : []).filter((s: any) => s && typeof s.name === 'string')
-    .map((s: any): Sprint => ({ id: s.id === undefined || s.id === null ? null : String(s.id), name: s.name, state: s.state === 'active' || s.state === 'future' ? s.state : 'closed', startDate: date(s.startDate), endDate: date(s.endDate) }));
+    .map((s: any): Sprint => {
+      const state = s.state === 'active' || s.state === 'future' ? s.state : 'closed';
+      // the moment it was started (a future sprint's start date is only a plan)
+      const at = state !== 'future' ? (typeof s.activatedDate === 'string' ? s.activatedDate : typeof s.startDate === 'string' ? s.startDate : null) : null;
+      return { id: s.id === undefined || s.id === null ? null : String(s.id), name: s.name, state, startDate: date(s.startDate), endDate: date(s.endDate),
+        ...(at && !Number.isNaN(Date.parse(at)) ? { startedAt: at } : {}) };
+    });
 }
 
 /** a ticket's sprint: the active one, else the next future one, else the last closed */

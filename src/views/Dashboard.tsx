@@ -4,15 +4,16 @@
 // one colour everywhere (fixed categorical order from the full type list, so
 // a filter never repaints the survivors). Fixed windows; only squad / person
 // / location filters apply.
-import { createContext, useContext, useMemo, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { openInBamboo } from '../bamboo-link.ts';
 import { approveLeave } from '../approve.ts';
-import { fmtAgo, fmtDay, fmtDays, fmtMonth, fmtRange, fmtShort, sprintName, STATUS_LABEL } from '../format.ts';
+import { fmtDay, fmtDays, fmtMonth, fmtRange, fmtShort, sprintName, STATUS_LABEL } from '../format.ts';
 import { Sortable } from '../components/Sortable.tsx';
 import { CopyButton } from '../components/CopyButton.tsx';
 import { copyTable } from '../copy.ts';
 import { autoLayout, resetLayouts } from '../state/layout.ts';
 import { YearSection } from './YearSummary.tsx';
+import { upcomingClashes } from '../../backend/domain/dashboard.ts';
 import type { UiFilters, AppStatus, DailyPoint, Dashboard, DashItem, DashPeriod, DashSection, Ranked, SameDay, SprintLeave, WfhConflict } from '../types.ts';
 import { PersonTeam } from '../components/TeamColor.tsx';
 import { ListModeSwitch, PeopleFlow, TeamFlow, type FlowBlock, type FlowPerson } from '../components/PeopleFlow.tsx';
@@ -23,18 +24,19 @@ const wdShort = new Intl.DateTimeFormat(undefined, { weekday: 'short', timeZone:
 const fmtWeekdayShort = (d: string) => wdShort.format(new Date(d + 'T00:00:00Z'));
 const SLOTS = 8; // categorical slots in index.css (--c1..--c8); past that, "other" grey
 const TypeColors = createContext<(type: string) => string>(() => 'var(--c-other)');
+/** open the WFH-clash popover at the click: the clashes it explains, and a heading */
+type OpenClash = (list: WfhConflict[], e: React.MouseEvent, heading?: string) => void;
+const ClashOpen = createContext<OpenClash>(() => {});
 const useColor = () => useContext(TypeColors);
 const n2 = (n: number) => +n.toFixed(2);
 
-export function DashboardView({ data, typeOrder, onRefresh, syncing, lastSyncAt, filters, version }: {
+export function DashboardView({ data, typeOrder, filters, version }: {
   data: Dashboard | null;
   filters: UiFilters;
   version: number;
   typeOrder: string[];
-  onRefresh: () => void;
-  syncing: boolean;
-  lastSyncAt: string | null;
 }) {
+  const [clashPop, setClashPop] = useState<{ list: WfhConflict[]; heading?: string; x: number; y: number } | null>(null);
   const color = useMemo(() => {
     const order = [...new Set([...typeOrder, ...(data?.types ?? [])])];
     const idx = new Map(order.map((t, i) => [t, i]));
@@ -42,7 +44,10 @@ export function DashboardView({ data, typeOrder, onRefresh, syncing, lastSyncAt,
   }, [typeOrder, data?.types]);
 
   if (!data) return <div className="empty">Loading…</div>;
+  const openClash: OpenClash = (list, e, heading) => setClashPop({ list, heading, x: e.clientX, y: e.clientY });
   return (
+    <ClashOpen.Provider value={openClash}>
+    {clashPop && <ClashPopover {...clashPop} today={data.today} onClose={() => setClashPop(null)} />}
     <TypeColors.Provider value={color}>
       <div className="dash-wrap">
         <div className="dash-bar">
@@ -52,17 +57,8 @@ export function DashboardView({ data, typeOrder, onRefresh, syncing, lastSyncAt,
             Auto layout
           </button>
           <button type="button" className="link small" onClick={resetLayouts} title="Put every section and widget back in its default order">Reset layout</button>
-          <span className="muted small">{syncing ? 'Fetching the latest from BambooHR…' : `Data from ${fmtAgo(lastSyncAt)}`}</span>
-          <button type="button" className={'refresh' + (syncing ? ' spinning' : '')} onClick={onRefresh} disabled={syncing}
-            title="Refresh — sync the latest data from BambooHR (⌘R)" aria-label="Refresh data">
-            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-              <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-              <path d="M12.6 1.6v3.1H9.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            <span>{syncing ? 'Refreshing' : 'Refresh'}</span>
-          </button>
         </div>
-        {!!data.wfhConflicts?.length && <WfhConflictAlert list={data.wfhConflicts} today={data.today} />}
+        {upcomingClashes(data.wfhConflicts, data.today).length > 0 && <WfhConflictAlert list={upcomingClashes(data.wfhConflicts, data.today)} today={data.today} />}
         <Sortable id="dash.sections" label="section" className="dash-sections" items={[
           { key: 'leave', node: <Section title="Leave" kind="leave" s={data.leave} d={data} /> },
           { key: 'sprint', node: <SprintSection sprints={data.sprints} /> },
@@ -72,12 +68,14 @@ export function DashboardView({ data, typeOrder, onRefresh, syncing, lastSyncAt,
         ]} />
       </div>
     </TypeColors.Provider>
+    </ClashOpen.Provider>
   );
 }
 
 function Section({ title, kind, s, d, note }: { title: string; kind: 'leave' | 'wfh'; s: DashSection; d: Dashboard; note?: string }) {
   const month = fmtMonth(d.month.from);
   const k = kind === 'leave' ? 'Leave' : 'WFH';
+  const clash = clashLookup(d, kind);
   return (
     <section className={'dash-sec ' + kind}>
       <div className="dash-sec-head">
@@ -86,9 +84,10 @@ function Section({ title, kind, s, d, note }: { title: string; kind: 'leave' | '
         {note && <span className="muted small">{note}</span>}
       </div>
       <Sortable grid units maxCols={4} minCol={280} id={'dash.' + kind} className="dash-grid" items={[
-        { key: 'today', node: <PeriodWidget title={`${k} today`} range={fmtDay(d.today)} p={s.today} statuses={['planned', 'draft', 'denied']} /> },
-        { key: 'nextWeek', node: <PeriodWidget title={`${k} next week`} range={fmtRange(d.nextWeek.from, d.nextWeek.to)} p={s.nextWeek} statuses={['planned', 'draft']} /> },
-        { key: 'month', node: <PeriodWidget title={`${k} this month`} range={month} p={s.month} statuses={['planned', 'draft']} /> },
+        { key: 'today', node: <PeriodWidget title={`${k} today`} range={fmtDay(d.today)} p={s.today} statuses={['planned', 'draft', 'denied']} clash={clash} /> },
+        { key: 'week', node: <WeekWidget title={`${k} this week`} p={s.week} today={d.today} clash={clash} /> },
+        { key: 'nextWeek', node: <PeriodWidget title={`${k} next week`} range={fmtRange(d.nextWeek.from, d.nextWeek.to)} p={s.nextWeek} statuses={['planned', 'draft']} clash={clash} /> },
+        { key: 'month', node: <PeriodWidget title={`${k} this month`} range={month} p={s.month} statuses={['planned', 'draft']} clash={clash} /> },
         { key: 'sameDay', node: <SameDayWidget title={`${k} on the same day`} range={month} days={s.sameDay} daily={s.daily} today={d.today} /> },
         { key: 'ranking', node: <RankWidget title={`${k} by person`} range={month} rows={s.ranking} /> },
       ]} />
@@ -172,14 +171,16 @@ function groupByType(items: DashItem[]) {
   return [...g].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
 }
 
-function PeriodWidget({ title, range, p, statuses }: { title: string; range: string; p: DashPeriod; statuses: AppStatus[] }) {
+function PeriodWidget({ title, range, p, statuses, clash }: { title: string; range: string; p: DashPeriod; statuses: AppStatus[]; clash: ClashFn }) {
   const color = useColor();
+  const openClash = useContext(ClashOpen);
   const [only, setOnly] = useState<AppStatus | null>(null);
   const [mode, setMode] = useListMode('period:' + title);
   const items = only ? p.items.filter((i) => i.status === only) : p.items;
   const groups = groupByType(items); // type split bar
   return (
     <Widget title={title} range={range} count={p.items.length} unit={p.items.length === 1 ? 'request' : 'requests'}
+      badge={<ClashBadge clashes={p.items.map((i) => clash(i, p.from, p.to))} title={title} />}
       tools={items.length ? <ListModeSwitch mode={mode} onChange={setMode} /> : undefined}
       extra={(
         <>
@@ -197,6 +198,7 @@ function PeriodWidget({ title, range, p, statuses }: { title: string; range: str
       )}>
       <TeamFlow counts rows={mode === 'rows'} people={items.map((i) => ({
         key: i.id, name: i.person, team: i.team, status: i.status, suffix: fmtDays(i.days).replace(' days', 'd').replace(' day', 'd'),
+        ...clashProps(clash(i, p.from, p.to), openClash),
         title: `${i.person} · ${i.team}\n${i.typeName} · ${fmtRange(i.startDate, i.endDate)} · ${fmtDays(i.days)}\n${STATUS_LABEL[i.status]}`,
         detail: <><span className="sd-type"><i className="type-sq" style={{ '--tc': color(i.typeName) } as React.CSSProperties} />{i.typeName}</span>
           <span className="sd-when">{fmtShort(i.startDate)}{i.endDate !== i.startDate ? `–${fmtShort(i.endDate)}` : ''}</span></>,
@@ -466,5 +468,137 @@ function WfhConflictAlert({ list, today }: { list: WfhConflict[]; today: string 
         </ul>
       )}
     </div>
+  );
+}
+
+/** an item's clash inside a widget's window: the short hover text, and the
+ *  clashes (days trimmed to the window) the popover explains */
+interface Clash { text: string; list: WfhConflict[] }
+type ClashFn = (i: DashItem, from: string, to: string) => Clash | undefined;
+
+/** leave items: "WFH already approved on …"; WFH items: "leave … on …".
+ *  Only the clash days inside the widget's own window count. */
+function clashLookup(d: Dashboard, kind: 'leave' | 'wfh'): ClashFn {
+  const by = new Map<string, WfhConflict[]>();
+  for (const c of d.wfhConflicts ?? []) {
+    const k = kind === 'leave' ? c.leaveId : c.wfhId;
+    by.set(k, [...(by.get(k) ?? []), c]);
+  }
+  return (i, from, to) => {
+    const list = (by.get(i.id) ?? []).map((c) => ({ ...c, days: c.days.filter((x) => x >= from && x <= to) })).filter((c) => c.days.length);
+    if (!list.length) return undefined;
+    const days = [...new Set(list.flatMap((c) => c.days))].sort();
+    const pending = list.some((c) => c.leaveStatus === 'draft');
+    return {
+      list,
+      text: kind === 'leave'
+        ? `WFH already approved on ${dayRuns(days)}`
+        : `${pending ? 'Leave pending' : 'Leave approved'} on ${dayRuns(days)} — cancel this WFH?`,
+    };
+  };
+}
+
+/** a FlowPerson's alert fields from a clash */
+const clashProps = (c: Clash | undefined, open: OpenClash) =>
+  (c ? { alert: c.text, onAlert: (e: React.MouseEvent) => open(c.list, e) } : {});
+
+/** the widget header's "⚠ N": opens every clash in the widget */
+function ClashBadge({ clashes, title }: { clashes: (Clash | undefined)[]; title: string }) {
+  const open = useContext(ClashOpen);
+  const hits = clashes.filter((c): c is Clash => !!c);
+  if (!hits.length) return null;
+  const list = [...new Map(hits.flatMap((c) => c.list).map((c) => [c.leaveId, c])).values()];
+  return (
+    <button type="button" className="w-clash" title={`${hits.length} ${hits.length === 1 ? 'request clashes' : 'requests clash'} with approved WFH / leave on the same day — click for details`}
+      onClick={(e) => open(list, e, `${title}: ${list.length} ${list.length === 1 ? 'clash' : 'clashes'}`)}>⚠ {hits.length}</button>
+  );
+}
+
+/** what the clash means and what to do, per leave status */
+function clashAdvice(c: WfhConflict): string {
+  return c.leaveStatus === 'draft'
+    ? 'The leave is still pending, but WFH is already approved for the same day. Before approving the leave, cancel the WFH in BambooHR (or check with them which one stands).'
+    : 'Leave and WFH are both approved for the same day, so the day is double-booked. Cancel the WFH in BambooHR so the day counts as leave only.';
+}
+
+/** the specifics behind a ⚠: per clash, the person, the clash days, both
+ *  requests (dates + status, never the leave type) and what to do */
+function ClashPopover({ list, heading, x, y, today, onClose }: { list: WfhConflict[]; heading?: string; x: number; y: number; today: string; onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  useEffect(() => { closeRef.current = onClose; });
+  useEffect(() => {
+    const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) closeRef.current(); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') closeRef.current(); };
+    const t = setTimeout(() => document.addEventListener('mousedown', close)); // not the click that opened it
+    document.addEventListener('keydown', esc);
+    return () => { clearTimeout(t); document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc); };
+  }, []);
+  const W = 360;
+  const left = Math.max(8, Math.min(x + 8, window.innerWidth - W - 8));
+  const top = Math.max(8, Math.min(y + 8, window.innerHeight - Math.min(120 + list.length * 190, window.innerHeight * 0.8) - 8));
+  const when = (days: string[]) => `${dayRuns(days)}${days.includes(today) ? ' (today)' : days[0] < today ? (days[days.length - 1] < today ? ' (passed)' : ' (started)') : ''}`;
+  return (
+    <div className="popover clash-pop" ref={ref} style={{ left, top, width: W }} role="dialog" aria-label="WFH and leave on the same day" data-copy>
+      <div className="clash-pop-head">
+        <span className="wfh-clash-icon" aria-hidden="true">⚠</span>
+        <span className="pop-title">{heading ?? (list.length === 1 ? 'Leave on an approved WFH day' : `${list.length} leave requests on approved WFH days`)}</span>
+        <CopyButton />
+        <button type="button" className="link small" data-nocopy onClick={onClose} aria-label="Close">✕</button>
+      </div>
+      <div className="clash-pop-list">
+        {list.map((c) => (
+          <div key={c.leaveId} className="clash-pop-item">
+            <div className="clash-pop-who"><PersonTeam person={c.person} team={c.team} inline /></div>
+            <div className="pop-grid">
+              <span>Clash on</span><span><b>{when(c.days)}</b> · {c.days.length} {c.days.length === 1 ? 'day' : 'days'}</span>
+              <span>Leave</span><span>{fmtRange(c.leaveFrom, c.leaveTo)} · <span className={'band ' + (c.leaveStatus === 'draft' ? 'amber' : 'red')}>{c.leaveStatus === 'draft' ? 'pending approval' : 'approved'}</span></span>
+              <span>WFH</span><span>{fmtRange(c.wfhFrom, c.wfhTo)} · <span className="band green">approved</span></span>
+            </div>
+            <p className="clash-pop-advice">{clashAdvice(c)}</p>
+            <div className="row" data-nocopy>
+              {c.wfhUrl && <button type="button" className="primary" onClick={() => void openInBamboo(c.wfhUrl!)}>Open WFH ↗</button>}
+              {c.url && <button type="button" onClick={() => void openInBamboo(c.url!)}>Open leave ↗</button>}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** this week (Mon–Sun), split at today: already passed vs today and coming */
+function WeekWidget({ title, p, today, clash }: { title: string; p: DashPeriod; today: string; clash: ClashFn }) {
+  const color = useColor();
+  const openClash = useContext(ClashOpen);
+  const [mode, setMode] = useListMode('week:' + title);
+  const live = p.items.filter((i) => i.status !== 'denied');
+  const person = (i: DashItem): FlowPerson => ({
+    key: i.id, name: i.person, team: i.team, status: i.status,
+    suffix: fmtDays(i.days).replace(' days', 'd').replace(' day', 'd'),
+    ...clashProps(clash(i, p.from, p.to), openClash),
+    title: `${i.person} · ${i.team}\n${i.typeName} · ${fmtRange(i.startDate, i.endDate)} · ${fmtDays(i.days)} this week\n${STATUS_LABEL[i.status]}`,
+    detail: <><span className="sd-type"><i className="type-sq" style={{ '--tc': color(i.typeName) } as React.CSSProperties} />{i.typeName}</span>
+      <span className="sd-when">{fmtShort(i.startDate)}{i.endDate !== i.startDate ? `–${fmtShort(i.endDate)}` : ''}{i.startDate < today && i.endDate >= today ? ' · ongoing' : ''}</span></>,
+    actions: <>
+      {i.status === 'draft' && <button type="button" className="approve icon" title="Approve in BambooHR" aria-label={`Approve ${i.person}’s leave`} onClick={() => approveLeave(i)}>✓</button>}
+      {i.url && <button type="button" className="link small" title="Open in BambooHR" onClick={() => openInBamboo(i.url!)}>↗</button>}
+    </>,
+  });
+  const passed = live.filter((i) => i.endDate < today).sort((a, b) => b.endDate.localeCompare(a.endDate) || a.person.localeCompare(b.person));
+  const coming = live.filter((i) => i.endDate >= today).sort((a, b) => a.startDate.localeCompare(b.startDate) || a.person.localeCompare(b.person));
+  const n = (l: DashItem[]) => new Set(l.map((i) => i.employeeId)).size;
+  const plural = (k: number) => `${k} ${k === 1 ? 'person' : 'people'}`;
+  const blocks: FlowBlock[] = [
+    { key: 'coming', label: 'Coming', sub: plural(n(coming)), current: true, people: coming.map(person) },
+    { key: 'passed', label: 'Already passed', sub: plural(n(passed)), past: true, people: passed.map(person) },
+  ].filter((b) => b.people.length);
+  return (
+    <Widget title={title} range={fmtRange(p.from, p.to)} count={live.length} unit={live.length === 1 ? 'request' : 'requests'}
+      badge={<ClashBadge clashes={live.map((i) => clash(i, p.from, p.to))} title={title} />}
+      tools={live.length ? <ListModeSwitch mode={mode} onChange={setMode} /> : undefined}
+      extra={<div className="w-pills"><span className="muted small">{n(coming)} coming · {n(passed)} already back · {p.people} {p.people === 1 ? 'person' : 'people'} this week</span></div>}>
+      <PeopleFlow blocks={blocks} rows={mode === 'rows'} detailed={mode === 'rows'} empty={<div className="w-empty">Nobody this week.</div>} />
+    </Widget>
   );
 }

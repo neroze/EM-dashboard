@@ -207,7 +207,9 @@ test('resource sampling: ps + launchctl parsing', async () => {
 test('dashboard: windows, WFH split, same-day clashes, ranking', async () => {
   const { buildDashboard, dashRanges, isWfhType } = await import('../backend/domain/dashboard.ts');
   // Thursday 2026-11-12 -> next week Mon 16 .. Sun 22, month Nov 1..30
-  assert.deepEqual(dashRanges('2026-11-12'), { nextWeek: { from: '2026-11-16', to: '2026-11-22' }, month: { from: '2026-11-01', to: '2026-11-30' } });
+  assert.deepEqual(dashRanges('2026-11-12'), { week: { from: '2026-11-09', to: '2026-11-15' }, nextWeek: { from: '2026-11-16', to: '2026-11-22' }, month: { from: '2026-11-01', to: '2026-11-30' } });
+  assert.deepEqual(dashRanges('2026-11-15').week, { from: '2026-11-09', to: '2026-11-15' }); // Sunday ends its week
+  assert.deepEqual(dashRanges('2026-11-16').week.from, '2026-11-16');                       // Monday starts one
   assert.deepEqual(dashRanges('2026-11-15').nextWeek.from, '2026-11-16'); // Sunday -> tomorrow
   assert.deepEqual(dashRanges('2026-11-16').nextWeek.from, '2026-11-23'); // Monday -> a week on
   assert.ok(isWfhType('Work From Home') && isWfhType('WFH') && isWfhType('Remote work') && !isWfhType('Vacation'));
@@ -499,7 +501,7 @@ test('project: Jira mapper — 6-hour days, sprint pick, parent epic', () => {
   assert.equal(t.originalDays, 2);
   assert.equal(t.remainingDays, 0.5);
   assert.equal(t.epicKey, 'E-1');
-  assert.deepEqual(t.sprint, { id: null, name: 'S4', state: 'active', startDate: '2026-11-13', endDate: '2026-11-26' });
+  assert.deepEqual(t.sprint, { id: null, name: 'S4', state: 'active', startDate: '2026-11-13', endDate: '2026-11-26', startedAt: '2026-11-13T09:00:00Z' }); // the exact start moment is kept
   assert.equal(t.assignee?.accountId, 'acc');
   assert.equal(cleanSite('acme'), 'acme.atlassian.net');
 });
@@ -932,6 +934,8 @@ test('release: epic key filter and status categories', () => {
   assert.ok(RELEASE_EPIC_KEY.test('LP-78935'));
   assert.ok(!RELEASE_EPIC_KEY.test('LP-12345678'));
   assert.ok(!RELEASE_EPIC_KEY.test('XP-1'));
+  for (const k of ['COM-12', 'LSPM-3', 'COS-4815']) assert.ok(RELEASE_EPIC_KEY.test(k), k);
+  assert.ok(!RELEASE_EPIC_KEY.test('COMX-1'));
   assert.ok(!RELEASE_EPIC_KEY.test('LP-1 OR 1=1'));
   assert.equal(catOf('done'), 'done');
   assert.equal(catOf('indeterminate'), 'inprogress');
@@ -1117,4 +1121,95 @@ test('wfhConflicts: leave on an approved WFH day is flagged; pending WFH, denied
     ['l1', 'draft', 'w1', ['2026-11-24']],
   ]);
   assert.equal(wfhConflicts(recs, days, '2026-11-25', '2026-12-31').length, 0); // window excludes the clash days
+  const { upcomingClashes } = await import('../backend/domain/dashboard.ts');
+  assert.deepEqual(upcomingClashes(c, '2026-11-24').map((x) => [x.leaveId, x.days]), [['l1', ['2026-11-24']]]); // the 23rd has passed
+});
+
+test('sprintScope: committed vs pulled from the next sprint vs backlog vs new vs pushed out', async () => {
+  const { sprintScope } = await import('../backend/domain/sprintScope.ts');
+  const cal = [
+    { name: 'Q4 2026 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26' },
+    { name: 'Q4 2026 Sprint 5', startDate: '2026-11-27', endDate: '2026-12-10' },
+  ];
+  const s4 = { id: '41', name: 'DP_2026_Q4_Sprint4', state: 'active' as const, startDate: '2026-11-13', endDate: '2026-11-26' };
+  const s5 = { id: '51', name: 'DP_2026_Q4_Sprint5', state: 'future' as const, startDate: null, endDate: null };
+  const T = (key: string, days: number, done: boolean, sprints: (typeof s4 | typeof s5)[], extra: object = {}) => ({
+    key, summary: key, status: done ? 'Done' : 'In Progress', done, epicKey: 'E', assigneeId: null, assigneeName: null,
+    originalDays: days, remainingDays: done ? 0 : days, origSec: days * 21600, remSec: done ? 0 : days * 21600,
+    sprint: sprints[sprints.length - 1] ?? null, sprints, rank: 0, ...extra });
+  const ch = (at: string, from: (typeof s4 | typeof s5)[], to: (typeof s4 | typeof s5)[]) => ({
+    at: at + 'T10:00:00.000+0545', from: from.map((s) => ({ id: s.id, name: s.name })), to: to.map((s) => ({ id: s.id, name: s.name })) });
+  const tickets = [
+    T('A', 3, true, [s4]),                         // planned before the start, done
+    T('B', 2, false, [s4]),                        // no sprint history: there from the start
+    T('C', 4, false, [s4]),                        // pulled forward from Sprint 5 mid-sprint
+    T('D', 1, true, [s4]),                         // created mid-sprint straight into it
+    T('E', 5, false, [s5]),                        // pushed out to Sprint 5
+    T('F', 2, false, [s4]),                        // from the backlog mid-sprint
+    T('G', 9, true, [s4], { resolution: 'Won\'t Do' }), // cancelled: ignored
+    T('H', 6, false, [s5]),                        // only ever in Sprint 5
+  ];
+  const history = {
+    A: [ch('2026-11-12', [], [s4])], B: [],
+    C: [ch('2026-11-10', [], [s5]), ch('2026-11-18', [s5], [s4])],
+    E: [ch('2026-11-12', [], [s4]), ch('2026-11-21', [s4], [s5])],
+    F: [ch('2026-11-20', [], [s4])], H: [ch('2026-11-10', [], [s5])], G: [],
+  };
+  const created = { A: '2026-11-01', B: '2026-11-01', C: '2026-11-01', D: '2026-11-19T09:00:00.000+0545', E: '2026-11-01', F: '2026-11-01', H: '2026-11-01' };
+  const r = sprintScope({ sprint: cal[0], next: cal[1], cal, tickets: tickets as any, history, created });
+  assert.deepEqual(r.committed.rows.map((x) => x.key), ['A', 'B']);
+  assert.deepEqual([r.committed.days, r.committed.doneDays, r.committed.remaining], [5, 3, 2]);
+  assert.deepEqual(r.added.rows.map((x) => [x.key, x.via]), [['C', 'next'], ['D', 'new'], ['F', 'backlog']]);
+  assert.deepEqual(r.added.bySource, { next: 4, backlog: 2, new: 1, other: 0 });
+  assert.deepEqual(r.removed.rows.map((x) => [x.key, x.via, x.at]), [['E', 'next', '2026-11-21']]);
+  assert.deepEqual(r.nextChange, { pulledIn: 4, pushedOut: 5 });
+  assert.equal(r.noHistory, 1); // D: Jira returned no history entry for it
+});
+
+test('sprintScope: the sprint start MOMENT splits initial from added scope (later the same day = added)', async () => {
+  const { sprintScope } = await import('../backend/domain/sprintScope.ts');
+  const cal = [{ name: 'Q4 2026 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26' }, { name: 'Q4 2026 Sprint 5', startDate: '2026-11-27', endDate: '2026-12-10' }];
+  const s4 = { id: '41', name: 'DP_2026_Q4_Sprint4', state: 'active' as const, startDate: '2026-11-13', endDate: '2026-11-26', startedAt: '2026-11-13T10:00:00.000+0545' };
+  const s5 = { id: '51', name: 'DP_2026_Q4_Sprint5', state: 'future' as const, startDate: null, endDate: null };
+  const T = (key: string) => ({ key, summary: key, status: 'To Do', done: false, epicKey: 'E', assigneeId: null, assigneeName: null,
+    originalDays: 1, remainingDays: 1, origSec: 21600, remSec: 21600, sprint: s4, sprints: [s4], rank: 0 });
+  const ch = (at: string, from: object[], to: object[]) => ({ at, from: from.map((x: any) => ({ id: x.id, name: x.name })), to: to.map((x: any) => ({ id: x.id, name: x.name })) });
+  const history = {
+    P: [ch('2026-11-13T09:30:00.000+0545', [], [s4])],   // planned 30 min before the start
+    L: [ch('2026-11-13T15:00:00.000+0545', [s5], [s4])], // pulled in 5 h after the start, same day
+    N: [],                                                // created after the start, straight into the sprint
+  };
+  const created = { P: '2026-11-10T09:00:00.000+0545', L: '2026-11-10T09:00:00.000+0545', N: '2026-11-13T12:00:00.000+0545' };
+  const r = sprintScope({ sprint: cal[0], next: cal[1], cal, tickets: ['P', 'L', 'N'].map(T) as any, history, created });
+  assert.deepEqual(r.committed.rows.map((x) => x.key), ['P']);
+  assert.deepEqual(r.added.rows.map((x) => [x.key, x.via]), [['L', 'next'], ['N', 'new']]);
+  assert.equal(r.startedAt, '2026-11-13T04:15:00.000Z');
+});
+
+test('sprintCheck: a sound plan near the sprint end reads as carry-over, not over capacity', async () => {
+  const { sprintCheck } = await import('../src/burn.ts');
+  const s = { name: 'Q4 Sprint 4', startDate: '2026-11-13', endDate: '2026-11-26', state: 'active' as const,
+    committed: 35, done: 15, remaining: 20, assignedPeople: 5, scheduleFull: 38, scheduleLeft: 9.6 };
+  const c = sprintCheck(s, '2026-11-25');
+  assert.equal(c.band, 'amber');
+  assert.deepEqual([c.daysLeft, c.carryOver, c.overPlanned], [2, 10.4, 0]);
+  assert.equal(c.text, 'Q4 Sprint 4: 35 d planned for 38 d of capacity (5 people) · 15 d done, 20 d still open with room for 9.6 d in the 2 working days left → about 10.4 d will carry over');
+  assert.equal(sprintCheck({ ...s, committed: 44 }, '2026-11-25').band, 'red');                      // planned over capacity
+  assert.equal(sprintCheck({ ...s, remaining: 8, done: 27 }, '2026-11-25').band, 'green');           // fits the days left
+});
+
+test('sprintName: calendar and Jira board names read the same', async () => {
+  const { sprintName } = await import('../src/format.ts');
+  for (const x of ['Q4 2026 Sprint 4', 'Data_Platform_2026_Q4_Sprint4', 'SOCWorkflow_Q4_26Sprint4', 'DI_Q4_26Sprint4']) assert.equal(sprintName(x), 'Q4 Sprint 4');
+  assert.equal(sprintName('Backlog sweep'), 'Backlog sweep');
+});
+
+// ---- Jira timestamps: the bulk changelog sends epoch ms, the rest ISO ----
+import { jiraTime } from '../backend/domain/sprintScope.ts';
+test('jiraTime: epoch ms (number or digits) → ISO, ISO kept, junk dropped', () => {
+  assert.equal(jiraTime(1763456789012), new Date(1763456789012).toISOString());
+  assert.equal(jiraTime('1763456789012'), new Date(1763456789012).toISOString());
+  assert.equal(jiraTime('2026-11-18T10:00:00.000+0100'), '2026-11-18T10:00:00.000+01:00');
+  assert.equal(jiraTime('2026-11-18T10:00:00.000Z'), '2026-11-18T10:00:00.000Z');
+  for (const v of [null, undefined, '', 'soon', NaN, {}]) assert.equal(jiraTime(v), null);
 });

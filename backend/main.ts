@@ -15,10 +15,12 @@ import * as T from './teams.ts';
 import * as P from './projects.ts';
 import * as R from './releases.ts';
 import * as TG from './talent.ts';
-import { outsideCounts, releaseView, RELEASE_EPIC_KEY } from './domain/release.ts';
+import { outsideCounts, releaseProduct, releaseView, RELEASE_EPIC_KEY, RELEASE_PRODUCTS } from './domain/release.ts';
 import { parseSnapshot } from './domain/forecastReport.ts';
 import { createJira, JiraError } from './jira/client.ts';
 import { cleanSite } from './jira/mappers.ts';
+import * as SW from './sprintWork.ts';
+import { matchPerson } from './domain/projectHealth.ts';
 import { clientFor, setTeamSetting, teamSetting, resetSyncState, settle, startLoop, stopLoop, syncNow, syncState } from './sync/scheduler.ts';
 
 const DB_FILE = 'leave-radar.sqlite'; // every team's data, one cache
@@ -48,8 +50,11 @@ async function status(app: TinyApp) {
     configured: await isConfigured(app),
     demo: T.selectedIds().some((t) => teamSetting(t, 'demo', false)),
     companyDomain: teamSetting<string>(T.primaryTeam().id, 'companyDomain', ''),
-    syncing: s.syncing,
+    // one Sync covers both sources: busy while either runs
+    syncing: s.syncing || jiraRun !== null,
+    bambooSyncing: s.syncing,
     lastSyncAt: good?.at ?? null,
+    jira: await jiraStatus(app),
     lastAttemptAt: last?.at ?? null,
     lastDurationMs: good?.duration_ms ?? null,
     lastRecords: good?.records ?? null,
@@ -215,9 +220,10 @@ export const api: Record<string, TinyApiHandler> = {
 
   getStatus: async (_: unknown, app) => { await whenReady(); return status(app); },
 
+  /** THE refresh: BambooHR leave and every Jira project, side by side */
   syncNow: async (_: unknown, app) => {
     await whenReady();
-    await syncNow(app, { full: true });
+    await Promise.all([syncNow(app, { full: true }), (async () => { if (await getJira(app)) await pullAllProjects(app); })()]);
     return status(app);
   },
 
@@ -287,7 +293,8 @@ export const api: Record<string, TinyApiHandler> = {
   getAllocation: async (_: unknown, app) => {
     await whenReady();
     const jira = await getJira(app);
-    return { jiraSite: jira?.site ?? null, ...Q.peopleAllocation(P.projects(), P.links()) };
+    if (jira) void refreshStale(app);
+    return { jiraSite: jira?.site ?? null, ...Q.peopleAllocation(P.projects(), P.links(), SW.sprintWork()) };
   },
   /** saves, then pulls the idea's epics + tickets */
   saveProject: async (input: unknown, app) => {
@@ -308,11 +315,21 @@ export const api: Record<string, TinyApiHandler> = {
   /** id = one project; none = all */
   refreshProjects: async ({ id }: { id?: string } = {}, app) => {
     await whenReady();
-    const ids = id ? [String(id)] : P.projects().map((p) => p.id);
-    const errors: string[] = [];
-    for (const x of ids) { const w = await pullProject(app, x); if (w) errors.push(w); }
+    if (!id) { const errors = await pullAllProjects(app); return { refreshed: P.projects().length - errors.length, errors }; }
+    const w = await pullProject(app, String(id));
     app.push('data-changed');
-    return { refreshed: ids.length - errors.length, errors };
+    return { refreshed: w ? 0 : 1, errors: w ? [w] : [] };
+  },
+  /** sprint scope: committed at the start vs added mid-sprint (and from where) vs removed */
+  getSprintScope: async ({ id, sprint }: { id: string; sprint?: string | null }, app) => {
+    await whenReady();
+    const p = P.projectById(String(id ?? ''));
+    if (!p) throw new Error('No such project.');
+    const j = await getJira(app);
+    if (!j) throw new Error('Connect Jira in Settings first.');
+    const jc = createJira(j.site, j.email, j.token);
+    try { return await Q.sprintScopeFor(p, sprint ? String(sprint) : null, (keys) => jc.sprintHistory(keys)); }
+    catch (e) { throw new Error(e instanceof JiraError ? e.message : String((e as Error)?.message ?? e)); }
   },
   /** the forecast report against a chosen earlier run */
   getForecastReport: async ({ id, compareWith }: { id: string; compareWith?: string | null }) => {
@@ -344,17 +361,28 @@ export const api: Record<string, TinyApiHandler> = {
     app.push('data-changed');
     return { ok: true };
   },
+  /** a board crashed while rendering: keep the last few in <data>/ui-errors.log (newest last) for diagnosis */
+  reportUiError: async ({ view, message, stack }: { view?: string; message?: string; stack?: string }) => {
+    const path = dataPath('ui-errors.log');
+    let old = '';
+    try { old = new TextDecoder().decode(await tjs.readFile(path)); } catch { /* first one */ }
+    const entry = `${new Date().toISOString()} [${String(view ?? '?').slice(0, 40)}] ${String(message ?? '').slice(0, 500)}\n${String(stack ?? '').slice(0, 4000)}\n\n`;
+    await tjs.writeFile(path, new TextEncoder().encode((old + entry).slice(-50_000)));
+    return { ok: true };
+  },
   // ---- release readiness (live from Jira on every call; nothing cached) ---------
-  getReleaseEpics: async (_: unknown, app) => {
+  getReleaseEpics: async ({ product }: { product?: string } = {}, app) => {
+    const p = releaseProduct(product);
+    const base = { products: RELEASE_PRODUCTS, product: p.id };
     const j = await getJira(app);
-    if (!j) return { jiraSite: null, epics: [] };
-    try { return { jiraSite: j.site, epics: await createJira(j.site, j.email, j.token).releaseEpics() }; }
+    if (!j) return { ...base, jiraSite: null, epics: [] };
+    try { return { ...base, jiraSite: j.site, epics: await createJira(j.site, j.email, j.token).releaseEpics(p.project) }; }
     catch (e) { throw new Error(e instanceof JiraError ? e.message : 'Could not reach Jira.'); }
   },
   getRelease: async ({ epic }: { epic: string }, app) => {
     await whenReady();
     const key = String(epic ?? '').trim().toUpperCase();
-    if (!RELEASE_EPIC_KEY.test(key)) throw new Error('A release epic key looks like LP-12345.');
+    if (!RELEASE_EPIC_KEY.test(key)) throw new Error('A release epic key looks like LP-12345 (or COM-, LSPM-, COS-).');
     const j = await getJira(app);
     if (!j) throw new Error('Connect Jira in Settings to see release readiness.');
     const jira = createJira(j.site, j.email, j.token);
@@ -589,17 +617,86 @@ export const api: Record<string, TinyApiHandler> = {
   signOut: async (_: unknown, app, meta) => api.removeTeam({}, app, meta),
 };
 
-/** background: re-pull projects whose Jira data is over an hour old (one run at a time) */
-let refreshing = false;
+// ---- Jira project pulls: one run at a time, shared by Sync and the background ----
+let jiraRun: Promise<string[]> | null = null;
+let jiraRunAll = false; // the running pull covers every project (not only stale ones)
 const tried = new Map<string, number>(); // project id → last attempt (a failure must not retry on every reload)
-async function refreshStale(app: TinyApp) {
-  if (refreshing) return;
+
+/** pull every project (Sync), or only those over an hour old (background);
+ *  joins a run already going — a full request after a stale-only run re-runs in full */
+function pullAllProjects(app: TinyApp, onlyStale = false): Promise<string[]> {
+  if (jiraRun && (onlyStale || jiraRunAll)) return jiraRun;
+  if (jiraRun) return jiraRun.then(() => pullAllProjects(app, onlyStale));
   const cutoff = Date.now() - 60 * 60_000;
-  const stale = P.projects().filter((p) => (tried.get(p.id) ?? 0) < cutoff && (!p.jira || Date.parse(p.jira.fetchedAt) < cutoff));
-  if (!stale.length) return;
-  refreshing = true;
-  try { for (const p of stale) await pullProject(app, p.id); app.push('data-changed'); }
-  finally { refreshing = false; }
+  const list = P.projects().filter((p) => !onlyStale || ((tried.get(p.id) ?? 0) < cutoff && (!p.jira || Date.parse(p.jira.fetchedAt) < cutoff)));
+  const sw = SW.sprintWork();
+  const swStale = !onlyStale || ((tried.get(SW.SPRINT_WORK_ID) ?? 0) < cutoff && (!sw || Date.parse(sw.fetchedAt) < cutoff));
+  if (!list.length && !swStale) return Promise.resolve([]);
+  jiraRunAll = !onlyStale;
+  jiraRun = (async () => {
+    const errors: string[] = [];
+    for (const p of list) { const w = await pullProject(app, p.id); if (w) errors.push(w); }
+    if (swStale) { const w = await pullSprintWork(app); if (w) errors.push(w); }
+    app.push('data-changed');
+    return errors;
+  })().finally(() => { jiraRun = null; jiraRunAll = false; app.push('status-changed'); });
+  app.push('status-changed');
+  return jiraRun;
+}
+const refreshStale = (app: TinyApp) => void pullAllProjects(app, true);
+
+/** the team's tickets in open + upcoming sprints, any project; returns an error message or null */
+async function pullSprintWork(app: TinyApp): Promise<string | null> {
+  const j = await getJira(app);
+  if (!j) return null;
+  tried.set(SW.SPRINT_WORK_ID, Date.now());
+  const jira = createJira(j.site, j.email, j.token);
+  try {
+    // each team member's Jira account: known from the projects' assignees, else looked up by work email (cached; a miss retried weekly)
+    const people = repo.peopleWithEmail();
+    const links = P.links();
+    const known = new Map<string, string>(); // employee → account
+    for (const p of P.projects()) for (const a of p.jira?.assignees ?? []) {
+      const m = matchPerson(a, people, links);
+      if (m.id && !known.has(m.id)) known.set(m.id, a.accountId);
+    }
+    for (const [acc, emp] of Object.entries(links)) if (!known.has(emp)) known.set(emp, acc);
+    const cache = SW.accounts();
+    const week = Date.now() - 7 * 864e5;
+    for (const p of people) {
+      if (known.has(p.id) || !p.email) continue;
+      const c = cache[p.email.toLowerCase()];
+      if (c && (c.id || Date.parse(c.at) > week)) { if (c.id) known.set(p.id, c.id); continue; }
+      const id = await jira.accountByEmail(p.email).catch(() => null);
+      cache[p.email.toLowerCase()] = { id, at: new Date().toISOString() };
+      if (id) known.set(p.id, id);
+    }
+    SW.setAccounts(cache);
+    const accountToPerson = Object.fromEntries([...known].map(([emp, acc]) => [acc, emp]));
+    const w = await jira.sprintWork([...known.values()]);
+    SW.setSprintWork({ fetchedAt: new Date().toISOString(), ...w, people: accountToPerson, unmatched: people.length - known.size, error: null });
+    return null;
+  } catch (x) {
+    const msg = x instanceof JiraError ? x.message : 'Could not reach Jira.';
+    const old = SW.sprintWork();
+    if (old) SW.setSprintWork({ ...old, error: msg });
+    return `Team sprint tickets: ${msg}`;
+  }
+}
+
+/** Jira's half of the status: when the oldest project was pulled, which failed */
+async function jiraStatus(app: TinyApp) {
+  const ps = P.projects();
+  const at = ps.map((p) => p.jira?.fetchedAt ?? null);
+  return {
+    configured: !!(await getJira(app)),
+    syncing: jiraRun !== null,
+    projects: ps.length,
+    /** the oldest project's pull (null while one has never been pulled) */
+    lastSyncAt: !ps.length || at.includes(null) ? null : at.reduce((a, b) => (b! < a! ? b : a)),
+    errors: [...ps.filter((p) => p.error && !(p.jira && p.error.startsWith('No epics'))).map((p) => `${p.key}: ${p.error}`),
+      ...(SW.sprintWork()?.error ? [`Team sprint tickets: ${SW.sprintWork()!.error}`] : [])],
+  };
 }
 
 /** fetch one project's epics + tickets into the store; returns an error message or null */
@@ -613,7 +710,11 @@ async function pullProject(app: TinyApp, id: string): Promise<string | null> {
   try {
     snap = await createJira(j.site, j.email, j.token).project(p.key, p.track ?? 'auto');
   } catch (x) {
-    const msg = x instanceof JiraError ? x.message : 'Could not reach Jira.';
+    let msg = x instanceof JiraError ? x.message : 'Could not reach Jira.';
+    // a 404 alone can't say why: ask Jira whether it's the token, the project access or the issue
+    if (x instanceof JiraError && x.status === 404) {
+      try { msg = `Jira 404 — ${await createJira(j.site, j.email, j.token).explain404(p.key)}`; } catch { /* keep the plain 404 */ }
+    }
     // removed or re-keyed while Jira answered: this error is about a project that is gone
     return (await P.setSnapshot(id, null, msg, p.key)) ? `${p.key}: ${msg}` : null;
   }
