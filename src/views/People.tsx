@@ -12,6 +12,9 @@ import { fmtRange, fmtShort, leaveRanges, sprintName } from '../format.ts';
 import { Select } from '../components/Select.tsx';
 import { CopyButton } from '../components/CopyButton.tsx';
 import { copyList, type Item } from '../copy.ts';
+import { groupByTeam, useTeamOrder } from '../teamColors.ts';
+import { TeamTag } from '../components/TeamColor.tsx';
+import { PersonTrend } from '../components/PersonTrend.tsx';
 
 const n = (x: number) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
 const pct = (x: number | null) => (x === null ? 'no capacity' : `${Math.round(x * 100)}%`);
@@ -90,6 +93,24 @@ export function PeopleView({ version }: { version: number }) {
   const [project, setProject] = useState(ALL);
   const [open, setOpen] = useState<Record<string, boolean>>({}); // person → epic rows shown (folded by default)
   const [overOnly, setOverOnly] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [trend, setTrend] = useState<Record<string, boolean>>({}); // person → trend chart shown
+  const [note, setNote] = useState('');
+  const [linking, setLinking] = useState<string | null>(null);
+  /** link a person to their Jira account by hand: paste the id, profile link, or a JQL with "assignee = <id>" */
+  const linkJira = async (id: string, name: string) => {
+    const raw = await tiny.dialog.prompt(`Jira account for ${name} — paste their account id, Jira profile link, or a JQL query with “assignee = <id>”`,
+      { default: '', ok: 'Link', cancel: 'Cancel' });
+    if (!raw?.trim()) return;
+    setLinking(id); setNote('');
+    try {
+      const r = await api.linkJiraAccount(id, raw);
+      setNote(r.warning ?? `Linked — ${r.tickets} ${r.tickets === 1 ? 'ticket' : 'tickets'} in open or upcoming sprints.`);
+      setReload((x) => x + 1);
+    } catch (e: any) { setNote(String(e?.message ?? e)); }
+    finally { setLinking(null); }
+  };
+  const teamOrder = useTeamOrder();
 
   // the project cards too: the current-sprint summary per project (same block as the Overview)
   const [projects, setProjects] = useState<ProjectHealth[] | null>(null);
@@ -104,14 +125,14 @@ export function PeopleView({ version }: { version: number }) {
       void loadScopes(d.projects).then((x) => { if (live) setScopes(x); });
     }).catch(() => { /* the summary is optional */ });
     return () => { live = false; };
-  }, [version]);
+  }, [version, reload]);
 
   const epicOf = useMemo(() => new Map((data?.epics ?? []).map((e) => [e.key, e])), [data]);
   const keep = useMemo(() => (project === ALL || !data ? null
     : new Set(data.epics.filter((e) => e.projects.some((p) => p.id === project)).map((e) => e.key))), [data, project]);
 
   if (!data) return <div className="empty">{err || 'Loading…'}</div>;
-  if (!data.projects.length) {
+  if (!data.people.length) {
     return <div className="empty">No project has Jira data yet. Add a project under Projects (and refresh it from Jira) — this board then shows each person’s capacity across all of them.</div>;
   }
 
@@ -138,10 +159,19 @@ export function PeopleView({ version }: { version: number }) {
   const multi = rows.filter((r) => r.p.epics.filter((k) => !keep || keep.has(k)).length > 1).length;
   const allOpen = rows.length > 0 && rows.every((r) => open[r.p.id]);
   const hasBacklog = rows.some((r) => r.backlog.length > 0);
+  // the whole team, grouped by team (app-wide team order), people A–Z within
+  const groups = groupByTeam(rows, (r) => r.p.team, teamOrder);
+  /** a team's active sprint: available, in Jira, load, who has nothing in it */
+  const teamNow = (list: typeof rows) => {
+    if (activeIdx < 0) return null;
+    const cs = list.map((r) => r.cells[activeIdx]);
+    const av = cs.reduce((a, c) => a + c.available, 0), j = cs.reduce((a, c) => a + c.jira, 0);
+    return { av, j, load: j <= 0 ? 0 : av > 0 ? j / av : null, idle: cs.filter((c) => !c.tickets).length };
+  };
   // what Copy puts on the clipboard: person → sprint → epic, as nested bullets
   const tix = (k: number, open = false) => `${k} ${open ? 'open ' : ''}${k === 1 ? 'ticket' : 'tickets'}`;
   const loadText = (c: AllocCell) => (!c.tickets ? 'no tickets' : c.jira <= 0 ? `${c.tickets} unestimated ${c.tickets === 1 ? 'ticket' : 'tickets'}` : `${n(c.jira)} d in Jira · load ${pct(c.load)}`);
-  const bullets: Item[] = rows.map(({ p, cells, backlog }) => {
+  const personBullet = ({ p, cells, backlog }: (typeof rows)[number]): Item => {
     const mine = p.epics.filter((k) => !keep || keep.has(k));
     const sprintsOut: Item[] = shown.map((s) => {
       const c = cells[s.i];
@@ -159,6 +189,13 @@ export function PeopleView({ version }: { version: number }) {
     const extra: Item[] = [{ text: `Total over ${shown.length} ${shown.length === 1 ? 'sprint' : 'sprints'}: available ${n(t.av)} of ${t.w} working days${t.l ? ` · leave ${n(t.l)} d` : ''} · ${n(t.j)} d in Jira · load ${pct(t.j <= 0 ? 0 : t.av > 0 ? t.j / t.av : null)} · ${n(Math.max(0, t.av - t.j))} d unallocated` }];
     if (backlog.length) extra.push({ text: `Not in a sprint: ${n(backlog.reduce((a, x) => a + x.remaining, 0))} d in ${tix(backlog.reduce((a, x) => a + x.open, 0), true)}` });
     return { text: `${p.name} — ${mine.length} ${mine.length === 1 ? 'epic' : 'epics'}${p.leaveKnown ? '' : ' · leave unknown'}`, kids: [...sprintsOut, ...extra] };
+  };
+  const bullets: Item[] = groups.map(([team, list]) => {
+    const t = teamNow(list);
+    return {
+      text: `${team} — ${list.length} ${list.length === 1 ? 'person' : 'people'}${t && liveName ? ` · ${sprintName(liveName)}: ${n(t.j)} d in Jira of ${n(t.av)} d available (load ${pct(t.load)})${t.idle ? ` · ${t.idle} with no sprint tickets` : ''}` : ''}`,
+      kids: list.map(personBullet),
+    };
   });
   if (!keep) {
     const un = shown.filter((s) => data.unassigned[s.i].tickets > 0).map((s) => ({ text: `${sprintName(s.name)}: ${n(data.unassigned[s.i].jira)} d in ${tix(data.unassigned[s.i].tickets)}` }));
@@ -187,6 +224,7 @@ export function PeopleView({ version }: { version: number }) {
         <button type="button" className="link small" onClick={() => setOpen(Object.fromEntries(rows.map((r) => [r.p.id, !allOpen])))}>{allOpen ? 'Collapse all' : 'Show all epics'}</button>
         <CopyButton title="Copy as a bullet list: each person → sprint (working, available, leave, days in Jira, load) → epic" />
       </div>
+      {note && <div className="banner" data-nocopy>{note} <button type="button" className="link small" onClick={() => setNote('')}>Dismiss</button></div>}
       {data.missing.length > 0 && <div className="banner">Not counted yet — no Jira data: {data.missing.join(', ')}. Refresh them under Projects.</div>}
 
       {(() => {
@@ -232,7 +270,16 @@ export function PeopleView({ version }: { version: number }) {
             </tr>
           </thead>
           <tbody>
-            {rows.map(({ p, cells, backlog }) => {
+            {groups.map(([team, list]) => { const tn = teamNow(list); return (
+              <Fragment key={'team:' + team}>
+              <tr className="alloc-team">
+                <td colSpan={2 + shown.length + (hasBacklog ? 1 : 0)}>
+                  <TeamTag name={team} /> <span className="muted small">{list.length} {list.length === 1 ? 'person' : 'people'}</span>
+                  {tn && liveName && <span className="small"> · {sprintName(liveName)}: <b>{n(tn.j)} d</b> in Jira of {n(tn.av)} d available <Load load={tn.load} />
+                    {tn.idle > 0 && <span className="muted"> · {tn.idle} with no sprint tickets</span>}</span>}
+                </td>
+              </tr>
+              {list.map(({ p, cells, backlog }) => {
               const mine = p.epics.filter((k) => !keep || keep.has(k));
               const colour = (k: string) => { const i = p.epics.indexOf(k); return i >= 0 && i < SLOTS ? i + 1 : 0; }; // follows the epic, not the filter
               const isOpen = !!open[p.id];
@@ -242,9 +289,17 @@ export function PeopleView({ version }: { version: number }) {
                   <tr className="alloc-person" onClick={() => setOpen({ ...open, [p.id]: !isOpen })} aria-expanded={isOpen}>
                     <td>
                       {isOpen ? '▾' : '▸'} <b>{p.name}</b>
-                      <div className="muted small">{mine.length} {mine.length === 1 ? 'epic' : 'epics'}{projects.size > 1 ? ` · ${projects.size} projects` : ''}</div>
+                      <div className="muted small">{mine.length ? `${mine.length} ${mine.length === 1 ? 'epic' : 'epics'}${projects.size > 1 ? ` · ${projects.size} projects` : ''}` : (data.sprintWork?.missing ?? []).includes(p.id) ? '' : 'no tickets in Jira sprints'}</div>
+                      {!mine.length && (data.sprintWork?.missing ?? []).includes(p.id) && <div className="warn-text small" title="Their BambooHR work email and name matched no single Jira account, so their tickets can’t be fetched">Jira account not found</div>}
+                      {!mine.length && !p.id.startsWith('jira:') && data.jiraSite && (
+                        <button type="button" className="link small" disabled={linking === p.id} title="Paste their Jira account id, profile link, or a JQL with “assignee = <id>”"
+                          onClick={(e) => { e.stopPropagation(); void linkJira(p.id, p.name); }}>{linking === p.id ? 'Linking…' : 'Link Jira account…'}</button>
+                      )}
                       {projectList && <PersonProjectsLine personId={p.id} projects={projectList} scopes={scopes} other={otherOf(p.id)} />}
                       {!p.leaveKnown && <div className="warn-text small" title="Not matched to a BambooHR person: weekdays counted, leave unknown">leave unknown</div>}
+                      <button type="button" className="link small trend-link" aria-expanded={!!trend[p.id]} data-nocopy
+                        title="Capacity, planned and burned days per sprint"
+                        onClick={(e) => { e.stopPropagation(); setTrend({ ...trend, [p.id]: !trend[p.id] }); }}>{trend[p.id] ? 'Hide trend' : 'Show trend'}</button>
                     </td>
                     {shown.map((s) => (
                       <td key={s.name} className={(s.state === 'active' ? 'sprint-active ' : '') + (cells[s.i].tickets ? '' : 'not-in-sprint')}>
@@ -263,6 +318,13 @@ export function PeopleView({ version }: { version: number }) {
                     {hasBacklog && <td>{backlog.length ? <><b>{n(backlog.reduce((a, i) => a + i.remaining, 0))} d</b>
                       <div className="muted small">{(() => { const k = backlog.reduce((a, i) => a + i.open, 0); return `${k} open ${k === 1 ? 'ticket' : 'tickets'}`; })()}</div></> : <span className="muted small">—</span>}</td>}
                   </tr>
+                  {trend[p.id] && (
+                    <tr className="alloc-trend">
+                      <td colSpan={2 + shown.length + (hasBacklog ? 1 : 0)}>
+                        <PersonTrend name={p.name} sprints={all} cells={cells} />
+                      </td>
+                    </tr>
+                  )}
                   {isOpen && projectList && (
                     <tr className="alloc-projects">
                       <td colSpan={2 + shown.length + (hasBacklog ? 1 : 0)}>
@@ -307,6 +369,8 @@ export function PeopleView({ version }: { version: number }) {
                 </Fragment>
               );
             })}
+              </Fragment>
+            ); })}
           </tbody>
           {!keep && (data.unassigned.some((u) => u.tickets > 0) || data.unassignedBacklog.tickets > 0) && (
             <tfoot>

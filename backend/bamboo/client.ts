@@ -41,22 +41,23 @@ export function createClient(companyDomain: string, apiKey: string, opts: { time
     const url = base + path.replace(/^\//, '') + qs;
     let delay = 1000;
     for (let attempt = 1; ; attempt++) {
+      // one timer per attempt, armed until the BODY is read: a connection that
+      // dies mid-download (the Mac slept) must abort, not hang the sync forever
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
+      try {
       let res: Response;
       try {
-        const ctl = new AbortController();
-        const timer = setTimeout(() => ctl.abort(), timeoutMs);
-        try {
-          res = await fetch(url, {
-            method,
-            headers: {
-              Authorization: auth,
-              Accept: 'application/json',
-              ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-            },
-            body: body !== undefined ? JSON.stringify(body) : undefined,
-            signal: ctl.signal,
-          });
-        } finally { clearTimeout(timer); }
+        res = await fetch(url, {
+          method,
+          headers: {
+            Authorization: auth,
+            Accept: 'application/json',
+            ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          signal: ctl.signal,
+        });
       } catch (e: any) {
         if (attempt < 5) { await sleep(delay); delay *= 2; continue; }
         throw new BambooError(`Network error calling BambooHR (${path}): ${e?.name === 'AbortError' ? 'timed out' : 'unreachable'}`, 0);
@@ -73,10 +74,16 @@ export function createClient(companyDomain: string, apiKey: string, opts: { time
           : res.status === 404 ? ' — check the company domain' : '';
         throw new BambooError(`BambooHR ${res.status} on ${path}${hint}`, res.status);
       }
-      const text = await res.text();
+      let text: string;
+      try { text = await res.text(); }
+      catch (e: any) {
+        if (attempt < 5) { await sleep(delay); delay *= 2; continue; }
+        throw new BambooError(`Network error reading BambooHR (${path}): ${e?.name === 'AbortError' ? 'timed out' : 'connection lost'}`, 0);
+      }
       if (!text) return null;
       try { return JSON.parse(text); }
       catch { throw new BambooError(`BambooHR returned non-JSON for ${path}`, res.status); }
+      } finally { clearTimeout(timer); }
     }
   }
 

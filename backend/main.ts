@@ -18,9 +18,10 @@ import * as TG from './talent.ts';
 import { outsideCounts, releaseProduct, releaseView, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, RELEASE_SCHEDULE_PAGE } from './domain/release.ts';
 import { parseSnapshot } from './domain/forecastReport.ts';
 import { createJira, JiraError } from './jira/client.ts';
-import { cleanSite } from './jira/mappers.ts';
+import { cleanSite, parseAccountId, sameName } from './jira/mappers.ts';
 import * as SW from './sprintWork.ts';
 import { matchPerson } from './domain/projectHealth.ts';
+import { shouldRestart } from './sync/stall.ts';
 import { clientFor, setTeamSetting, teamSetting, resetSyncState, settle, startLoop, stopLoop, syncNow, syncState } from './sync/scheduler.ts';
 
 const DB_FILE = 'leave-radar.sqlite'; // every team's data, one cache
@@ -361,6 +362,22 @@ export const api: Record<string, TinyApiHandler> = {
     app.push('data-changed');
     return { ok: true };
   },
+  /** link a team member to a Jira account by hand — an account id, a profile
+   *  link (…/people/<id>), or JQL with "assignee = <id>" — then re-pull the team's sprint tickets */
+  linkJiraAccount: async ({ employeeId, account }: { employeeId: string; account: string }, app) => {
+    await whenReady();
+    const emp = String(employeeId ?? '');
+    if (!Q.linkablePeople().some((p) => p.id === emp)) throw new Error('That person is not in your team.');
+    const id = parseAccountId(String(account ?? ''));
+    if (!id) throw new Error('Paste a Jira account id (e.g. 5efe9be2…), their Jira profile link, or JQL with “assignee = <id>”.');
+    // one account per person: drop links they had to other accounts
+    for (const [acc, e] of Object.entries(P.links())) if (e === emp && acc !== id) await P.setLink(acc, '');
+    await P.setLink(id, emp);
+    const w = await pullSprintWork(app);
+    app.push('data-changed');
+    const n = SW.sprintWork()?.tickets.filter((t) => t.assigneeId === id).length ?? 0;
+    return { ok: true, accountId: id, tickets: n, warning: w };
+  },
   /** a board crashed while rendering: keep the last few in <data>/ui-errors.log (newest last) for diagnosis */
   reportUiError: async ({ view, message, stack }: { view?: string; message?: string; stack?: string }) => {
     const path = dataPath('ui-errors.log');
@@ -627,26 +644,31 @@ export const api: Record<string, TinyApiHandler> = {
 // ---- Jira project pulls: one run at a time, shared by Sync and the background ----
 let jiraRun: Promise<string[]> | null = null;
 let jiraRunAll = false; // the running pull covers every project (not only stale ones)
+let jiraGen = 0, jiraStarted = 0; // a stalled pull (Mac slept mid-pull) is abandoned, like a stalled sync
 const tried = new Map<string, number>(); // project id → last attempt (a failure must not retry on every reload)
 
 /** pull every project (Sync), or only those over an hour old (background);
  *  joins a run already going — a full request after a stale-only run re-runs in full */
-function pullAllProjects(app: TinyApp, onlyStale = false): Promise<string[]> {
+function pullAllProjects(app: TinyApp, onlyStale = false, restart = false): Promise<string[]> {
+  if (jiraRun && shouldRestart(jiraStarted, Date.now(), restart)) jiraRun = null; // stalled: start over
   if (jiraRun && (onlyStale || jiraRunAll)) return jiraRun;
   if (jiraRun) return jiraRun.then(() => pullAllProjects(app, onlyStale));
   const cutoff = Date.now() - 60 * 60_000;
   const list = P.projects().filter((p) => !onlyStale || ((tried.get(p.id) ?? 0) < cutoff && (!p.jira || Date.parse(p.jira.fetchedAt) < cutoff)));
   const sw = SW.sprintWork();
-  const swStale = !onlyStale || ((tried.get(SW.SPRINT_WORK_ID) ?? 0) < cutoff && (!sw || Date.parse(sw.fetchedAt) < cutoff));
+  const swStale = !onlyStale || ((tried.get(SW.SPRINT_WORK_ID) ?? 0) < cutoff && (!sw || !sw.missing || Date.parse(sw.fetchedAt) < cutoff));
   if (!list.length && !swStale) return Promise.resolve([]);
   jiraRunAll = !onlyStale;
+  const gen = ++jiraGen;
+  jiraStarted = Date.now();
+  const alive = () => gen === jiraGen;
   jiraRun = (async () => {
     const errors: string[] = [];
-    for (const p of list) { const w = await pullProject(app, p.id); if (w) errors.push(w); }
-    if (swStale) { const w = await pullSprintWork(app); if (w) errors.push(w); }
-    app.push('data-changed');
+    for (const p of list) { if (!alive()) return errors; const w = await pullProject(app, p.id); if (w) errors.push(w); }
+    if (swStale && alive()) { const w = await pullSprintWork(app); if (w) errors.push(w); }
+    if (alive()) app.push('data-changed');
     return errors;
-  })().finally(() => { jiraRun = null; jiraRunAll = false; app.push('status-changed'); });
+  })().finally(() => { if (!alive()) return; jiraRun = null; jiraRunAll = false; app.push('status-changed'); });
   app.push('status-changed');
   return jiraRun;
 }
@@ -667,21 +689,42 @@ async function pullSprintWork(app: TinyApp): Promise<string | null> {
       const m = matchPerson(a, people, links);
       if (m.id && !known.has(m.id)) known.set(m.id, a.accountId);
     }
-    for (const [acc, emp] of Object.entries(links)) if (!known.has(emp)) known.set(emp, acc);
+    for (const [acc, emp] of Object.entries(links)) known.set(emp, acc); // a hand-made link wins
     const cache = SW.accounts();
     const week = Date.now() - 7 * 864e5;
     for (const p of people) {
-      if (known.has(p.id) || !p.email) continue;
-      const c = cache[p.email.toLowerCase()];
-      if (c && (c.id || Date.parse(c.at) > week)) { if (c.id) known.set(p.id, c.id); continue; }
-      const id = await jira.accountByEmail(p.email).catch(() => null);
-      cache[p.email.toLowerCase()] = { id, at: new Date().toISOString() };
+      if (known.has(p.id)) continue;
+      const ck = (p.email || 'id:' + p.id).toLowerCase();
+      const c = cache[ck];
+      // a miss is retried weekly — and at once if it predates the name fallback (v2)
+      if (c && (c.id || (c.v === 2 && Date.parse(c.at) > week))) { if (c.id) known.set(p.id, c.id); continue; }
+      const id = await jira.findAccount(p.email, p.displayName).catch(() => null);
+      cache[ck] = { id, at: new Date().toISOString(), v: 2 };
       if (id) known.set(p.id, id);
     }
     SW.setAccounts(cache);
+    let w = await jira.sprintWork([...known.values()]);
+    // still unmatched: look at who actually holds tickets in the team's Jira projects' sprints, and match them by name
+    const left = people.filter((p) => !known.has(p.id));
+    if (left.length) {
+      const projs = [...new Set([...w.tickets, ...P.projects().flatMap((p) => p.jira?.tickets ?? [])].map((t) => t.key.split('-')[0]))];
+      const others = await jira.sprintAssignees(projs, [...known.values()]).catch(() => []);
+      const found: string[] = [];
+      for (const p of left) {
+        const hits = others.filter((a) => (a.email && p.email && a.email.toLowerCase() === p.email.toLowerCase()) || (a.name && sameName(p.displayName, a.name)));
+        if (hits.length !== 1) continue;
+        known.set(p.id, hits[0].accountId); found.push(hits[0].accountId);
+        cache[(p.email || 'id:' + p.id).toLowerCase()] = { id: hits[0].accountId, at: new Date().toISOString(), v: 2 };
+      }
+      if (found.length) {
+        SW.setAccounts(cache);
+        const more = await jira.sprintWork(found);
+        const have = new Set(w.tickets.map((t) => t.key)), haveEpic = new Set(w.epics.map((e) => e.key));
+        w = { tickets: [...w.tickets, ...more.tickets.filter((t) => !have.has(t.key))], epics: [...w.epics, ...more.epics.filter((e) => !haveEpic.has(e.key))], assignees: [...w.assignees, ...more.assignees] };
+      }
+    }
     const accountToPerson = Object.fromEntries([...known].map(([emp, acc]) => [acc, emp]));
-    const w = await jira.sprintWork([...known.values()]);
-    SW.setSprintWork({ fetchedAt: new Date().toISOString(), ...w, people: accountToPerson, unmatched: people.length - known.size, error: null });
+    SW.setSprintWork({ fetchedAt: new Date().toISOString(), ...w, people: accountToPerson, unmatched: people.length - known.size, missing: people.filter((p) => !known.has(p.id)).map((p) => p.id), error: null });
     return null;
   } catch (x) {
     const msg = x instanceof JiraError ? x.message : 'Could not reach Jira.';
@@ -785,7 +828,11 @@ export function init(app: TinyApp) {
 }
 
 export function onSystem(kind: string, _value: unknown, app: TinyApp) {
-  // back from sleep: the cache is probably stale
-  if (kind === 'wake') void ready?.then(async () => { if (await isConfigured(app)) void syncNow(app); });
+  // back from sleep: the cache is stale, and anything in flight when the Mac
+  // slept sits on dead connections — start both over instead of joining them
+  if (kind === 'wake') void ready?.then(async () => {
+    if (await isConfigured(app)) void syncNow(app, { restart: true });
+    if (await getJira(app)) void pullAllProjects(app, true, true);
+  });
 }
 

@@ -18,6 +18,8 @@ export interface SprintWork {
   people: Record<string, string>;
   /** team members no Jira account was found for */
   unmatched: number;
+  /** their BambooHR ids (absent on older pulls) */
+  missing?: string[];
   error: string | null;
 }
 
@@ -29,6 +31,6 @@ export function sprintWork(): SprintWork | null {
 export function setSprintWork(w: SprintWork | null) { cache = w; repo.setSetting('sprintWork', w); }
 
 /** email → Jira account (null = looked up, none found), with when it was looked up */
-type Accounts = Record<string, { id: string | null; at: string }>;
+type Accounts = Record<string, { id: string | null; at: string; v?: number }>;
 export const accounts = () => repo.getSetting<Accounts>('jiraAccounts', {});
 export const setAccounts = (a: Accounts) => repo.setSetting('jiraAccounts', a);

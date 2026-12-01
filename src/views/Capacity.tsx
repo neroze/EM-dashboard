@@ -5,12 +5,13 @@
 import { CopyButton } from '../components/CopyButton.tsx';
 import { Sortable } from '../components/Sortable.tsx';
 import { autoLayout, resetLayouts } from '../state/layout.ts';
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { api, type CapTotals, type QuarterCapacity } from '../api.ts';
 import { openInBamboo } from '../bamboo-link.ts';
 import { fmtDay, fmtRange, fmtShort, pct, sprintName } from '../format.ts';
 import type { CapacityPeriod, UiFilters } from '../types.ts';
 import { TeamTag } from '../components/TeamColor.tsx';
+import { useTeamOrder } from '../teamColors.ts';
 import { ListModeSwitch, TeamFlow } from '../components/PeopleFlow.tsx';
 import { useListMode } from '../state/listMode.ts';
 
@@ -23,6 +24,7 @@ function QuarterPanel({ filters, version }: { filters: UiFilters; version: numbe
   // the range moves to another quarter
   const [sel, setSel] = useState(() => ({ year: Number(filters.from.slice(0, 4)), q: qOf(filters.from) }));
   const [data, setData] = useState<QuarterCapacity | null>(null);
+  const order = useTeamOrder();
   const key = JSON.stringify([filters.teams, filters.people, filters.locations, filters.types]);
   useEffect(() => {
     let live = true;
@@ -35,6 +37,7 @@ function QuarterPanel({ filters, version }: { filters: UiFilters; version: numbe
   });
   if (!data) return <div className="q-cap"><div className="muted">Loading quarter…</div></div>;
   const t = data.total;
+  const teams = [...data.teams].sort((a, b) => order(a.team) - order(b.team) || a.team.localeCompare(b.team));
   const isNow = data.today >= data.from && data.today <= data.to;
   return (
     <section className="q-cap" aria-label="Quarter capacity" data-copy>
@@ -46,45 +49,54 @@ function QuarterPanel({ filters, version }: { filters: UiFilters; version: numbe
         {isNow && <span className="role-badge current">This quarter</span>}
         <CopyButton />
       </div>
-      <div className="q-cap-body">
-        <div className="q-hero">
-          <span className="cap-l">Working days available after leave</span>
-          <span className="q-hero-v">{n(t.available)}<small> days</small></span>
-          <span className="small">of <b>{n(t.working)}</b> working days · <b>{t.working ? pct(t.available / t.working) : '—'}</b> capacity</span>
-          <span className="muted small">{n(t.ifDrafts)} if all drafts are approved · {t.headcount} people</span>
-          <CapBar t={t} />
-          <div className="q-legend small">
-            <span><i className="sw-cap avail" />Free even if drafts approved {n(t.ifDrafts)}</span>
-            <span><i className="sw-cap draft" />Draft leave {n(t.draftOut)}</span>
-            <span><i className="sw-cap planned" />Approved leave {n(t.plannedOut)}</span>
-            <span className="wfh-text">WFH {n(t.wfh)} (counted as available)</span>
-          </div>
-        </div>
-        <div className="q-months">
+      <div className="q-tt" role="table" aria-label={`Capacity by team, Q${data.q} ${data.year}`}>
+        <div className="q-tt-row q-tt-h" role="row">
+          <span role="columnheader">Team</span>
+          <span role="columnheader">Quarter · available after leave</span>
           {data.months.map((m) => {
             const cur = data.today.slice(0, 7) === m.month;
-            return (
-              <div key={m.month} className={'q-month' + (cur ? ' cur' : '')}>
-                <span className={'q-month-n' + (cur ? ' month-cur' : '')}>{MONTHS[Number(m.month.slice(5, 7)) - 1]}</span>
-                <span className="q-month-v">{n(m.available)}<small> / {n(m.working)}</small></span>
-                <CapBar t={m} thin />
-              </div>
-            );
+            return <span key={m.month} role="columnheader" className={'q-tt-m' + (cur ? ' cur' : '')}>{MONTHS[Number(m.month.slice(5, 7)) - 1]}</span>;
           })}
         </div>
-        {data.teams.length > 1 && (
-          <div className="q-teams">
-            {data.teams.map((x) => (
-              <div key={x.team} className="q-team" title={`${x.team}: ${n(x.available)} of ${n(x.working)} working days available (${x.headcount} people)`}>
-                <span className="q-team-n"><TeamTag name={x.team} plain /></span>
-                <span className="q-team-v">{n(x.available)}<small> / {n(x.working)}</small></span>
-                <CapBar t={x} thin />
-              </div>
-            ))}
-          </div>
+        {teams.map((x) => <QuarterRow key={x.team} label={<TeamTag name={x.team} />} t={x} months={x.months} today={data.today} />)}
+        {teams.length !== 1 && (
+          <QuarterRow total label={<b>All teams</b>} t={t} months={data.months} today={data.today} />
         )}
       </div>
+      <div className="q-legend small">
+        <span><i className="sw-cap avail" />Free even if drafts approved</span>
+        <span><i className="sw-cap draft" />Draft leave</span>
+        <span><i className="sw-cap planned" />Approved leave</span>
+        <span className="wfh-text">WFH counts as available</span>
+      </div>
     </section>
+  );
+}
+
+/** one team (or the total) in the quarter table: the quarter, then each month */
+function QuarterRow({ label, t, months, today, total }: { label: ReactNode; t: CapTotals; months: (CapTotals & { month: string })[]; today: string; total?: boolean }) {
+  return (
+    <div className={'q-tt-row' + (total ? ' q-tt-total' : '')} role="row">
+      <span className="q-tt-team" role="cell">{label}<small className="muted">{t.headcount} {t.headcount === 1 ? 'person' : 'people'}</small></span>
+      <span className="q-tt-q" role="cell"
+        title={`${n(t.available)} of ${n(t.working)} working days available after approved leave; ${n(t.ifDrafts)} if all drafts are approved. Approved leave ${n(t.plannedOut)} d, draft ${n(t.draftOut)} d, WFH ${n(t.wfh)} d.`}>
+        <span className="q-tt-v">{n(t.available)}<small> / {n(t.working)} d</small>
+          <b className="q-tt-pct">{t.working ? pct(t.available / t.working) : '—'}</b></span>
+        <CapBar t={t} thin={!total} />
+        <small className="muted">{n(t.ifDrafts)} if drafts approved · leave {n(t.plannedOut)}{t.draftOut ? ` + ${n(t.draftOut)} draft` : ''}</small>
+      </span>
+      {months.map((m) => {
+        const cur = today.slice(0, 7) === m.month;
+        return (
+          <span key={m.month} className={'q-tt-m' + (cur ? ' cur' : '')} role="cell"
+            title={`${MONTHS[Number(m.month.slice(5, 7)) - 1]}: ${n(m.available)} of ${n(m.working)} working days available (${n(m.ifDrafts)} if drafts approved)`}>
+            <i className="q-tt-ml">{MONTHS[Number(m.month.slice(5, 7)) - 1].slice(0, 3)}</i>
+            <span className="q-tt-mv">{n(m.available)}<small> / {n(m.working)}</small></span>
+            <CapBar t={m} thin />
+          </span>
+        );
+      })}
+    </div>
   );
 }
 

@@ -89,3 +89,24 @@ export function cleanSite(input: string): string {
   if (!/^[a-z0-9][a-z0-9.-]{1,200}\.[a-z]{2,}$/.test(s)) throw new Error('Jira site should look like "acme.atlassian.net".');
   return s;
 }
+
+/** a Jira account id out of whatever was pasted: the id, a profile / search link, or JQL */
+export function parseAccountId(raw: string): string | null {
+  const s = decodeURIComponent(raw.trim()).replace(/^["']|["']$/g, '');
+  const ID = /(?:\d{6}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24})/i;
+  const m = /assignee\s*(?:=|in\s*\()\s*["']?([^"'\s),]+)/i.exec(s) ?? /\/people\/([^/?#\s]+)/i.exec(s) ?? /[?&](?:accountId|assignee)=([^&#\s]+)/i.exec(s);
+  const cand = m ? m[1] : s;
+  const id = ID.exec(cand);
+  return id && (id[0] === cand || !!m || id[0] === s) ? id[0] : null;
+}
+
+/** a name's words, accents and punctuation dropped: "Ánna-Marie  Lee" → ["anna", "marie", "lee"] */
+export const nameWords = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+/** the same person by name: every word of the shorter name is in the longer
+ *  ("First Last" ↔ "First Middle Last", "Last, First") */
+export function sameName(a: string, b: string): boolean {
+  const x = nameWords(a), y = nameWords(b);
+  if (!x.length || !y.length) return false;
+  const [s, l] = x.length <= y.length ? [x, y] : [y, x];
+  return s.every((w) => l.includes(w));
+}

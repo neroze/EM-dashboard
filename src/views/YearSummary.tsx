@@ -11,6 +11,8 @@ import { Select } from '../components/Select.tsx';
 import { Sortable } from '../components/Sortable.tsx';
 import { ListModeSwitch, TeamFlow } from '../components/PeopleFlow.tsx';
 import { useListMode } from '../state/listMode.ts';
+import { TeamTag } from '../components/TeamColor.tsx';
+import { useTeamGroups } from '../teamColors.ts';
 
 type Q = 1 | 2 | 3 | 4;
 type Metric = 'days' | 'requests';
@@ -85,23 +87,10 @@ export function YearSection({ filters, version, color }: { filters: UiFilters; v
 
       {!data ? <div className="widget"><div className="w-empty">Loading…</div></div> : (
         <Sortable grid units maxCols={4} minCol={290} id="dash.year" className="year-grid" items={[
-          { key: 'totals', node: (
+          { key: 'totals', span: 2, node: (
           <div className="widget" data-copy>
-            <div className="w-head"><span className="w-title">Selected quarters</span><span className="w-range">{selLabel} {year}</span><CopyButton /></div>
-            <div className="yr-totals">
-              <Total label="Leave" color={SERIES[0].color} t={leave} />
-              <Total label="Work from home" color={SERIES[1].color} t={wfh} />
-            </div>
-            <div className="q-cards">
-              {quarters.map((q) => (
-                <button type="button" key={q.q} className={'q-card' + (sel.has(q.q) ? ' on' : '')} onClick={() => toggle(q.q)}
-                  title={`${sel.has(q.q) ? 'Remove' : 'Add'} Q${q.q}`}>
-                  <span className="q-h"><b>Q{q.q}</b><span className="muted small">{MONTHS[(q.q - 1) * 3]}–{MONTHS[(q.q - 1) * 3 + 2]}</span></span>
-                  <span className="q-v"><i style={{ background: SERIES[0].color }} />{n2(q.leave.days)} d<span className="muted"> · {q.leave.requests} req</span></span>
-                  <span className="q-v"><i style={{ background: SERIES[1].color }} />{n2(q.wfh.days)} d<span className="muted"> · {q.wfh.requests} req</span></span>
-                </button>
-              ))}
-            </div>
+            <div className="w-head"><span className="w-title">Selected quarters by team</span><span className="w-range">{selLabel} {year}</span><CopyButton /></div>
+            <TeamQuarters quarters={quarters} sel={sel} leave={leave} wfh={wfh} />
           </div>
           ) },
           { key: 'chart', className: 'span-2', node: (
@@ -145,6 +134,96 @@ export function YearSection({ filters, version, color }: { filters: UiFilters; v
     </section>
   );
 }
+
+interface TeamRow { team: string; leave: Tot; wfh: Tot; people: Set<string>; byQ: Record<number, { leave: number; wfh: number }> }
+interface Tot { days: number; requests: number }
+
+/** the selected quarters per team: leave and WFH totals (days, requests), then
+ *  each quarter's leave / WFH days (unselected quarters dimmed).
+ *  The last row is all teams together. */
+function TeamQuarters({ quarters, sel, leave, wfh }: {
+  quarters: YearSummary['quarters']; sel: Set<Q>; leave: KindTotals; wfh: KindTotals;
+}) {
+  const map = new Map<string, TeamRow>();
+  const row = (team: string) => {
+    let r = map.get(team);
+    if (!r) map.set(team, r = { team, leave: { days: 0, requests: 0 }, wfh: { days: 0, requests: 0 }, people: new Set(), byQ: {} });
+    return r;
+  };
+  for (const q of quarters) {
+    for (const k of ['leave', 'wfh'] as const) {
+      for (const [id, p] of Object.entries(q[k].byPerson)) {
+        const r = row(p.team || 'No team');
+        const bq = r.byQ[q.q] ??= { leave: 0, wfh: 0 };
+        bq[k] = n2(bq[k] + p.days);
+        if (!sel.has(q.q)) continue;
+        r[k] = { days: n2(r[k].days + p.days), requests: r[k].requests + p.requests };
+        r.people.add(id);
+      }
+    }
+  }
+  const groups = useTeamGroups([...map.values()], (r) => r.team);
+  const rows = groups.map(([, list]) => list[0]);
+  const maxLeave = Math.max(0, ...rows.map((r) => r.leave.days));
+  const maxWfh = Math.max(0, ...rows.map((r) => r.wfh.days));
+  if (!rows.length) return <div className="w-empty">No leave or work from home in {year(quarters)}.</div>;
+  const cell = (t: Tot, max: number, color: string) => (
+    <span className="tq-k">
+      <span className="tq-v">{n2(t.days)}<small> d · {t.requests} req</small></span>
+      <span className="tq-bar"><span style={{ width: `${max ? (t.days / max) * 100 : 0}%`, background: color }} /></span>
+    </span>
+  );
+  return (
+    <div className="tq" role="table" aria-label="Selected quarters by team">
+      <div className="tq-row tq-h" role="row">
+        <span role="columnheader">Team</span>
+        <span role="columnheader"><i className="tq-sw" style={{ background: SERIES[0].color }} />Leave</span>
+        <span role="columnheader"><i className="tq-sw" style={{ background: SERIES[1].color }} />Work from home</span>
+        <span className="tq-qs" role="columnheader">
+          {quarters.map((q) => (
+            <span key={q.q} className={'tq-qh' + (sel.has(q.q) ? ' on' : '')} title={`${MONTHS[(q.q - 1) * 3]}–${MONTHS[(q.q - 1) * 3 + 2]} · leave days, WFH below`}>Q{q.q}</span>
+          ))}
+        </span>
+      </div>
+      {rows.map((r) => (
+        <div key={r.team} className="tq-row" role="row">
+          <span className="tq-team" role="cell"><TeamTag name={r.team} /><small className="muted">{r.people.size} {r.people.size === 1 ? 'person' : 'people'}</small></span>
+          <span role="cell">{cell(r.leave, maxLeave, SERIES[0].color)}</span>
+          <span role="cell">{cell(r.wfh, maxWfh, SERIES[1].color)}</span>
+          <span className="tq-qs" role="cell">
+            {quarters.map((q) => {
+              const v = r.byQ[q.q] ?? { leave: 0, wfh: 0 };
+              return (
+                <span key={q.q} className={'tq-q' + (sel.has(q.q) ? ' on' : '')} title={`${r.team} · Q${q.q}: leave ${fmtDays(v.leave)}, work from home ${fmtDays(v.wfh)}`}>
+                  <span className="tq-ql">Q{q.q}</span>
+                  <b>{v.leave ? n2(v.leave) : '–'}</b>
+                  <small>{v.wfh ? `${n2(v.wfh)} wfh` : ''}</small>
+                </span>
+              );
+            })}
+          </span>
+        </div>
+      ))}
+      {rows.length > 1 && (
+        <div className="tq-row tq-total" role="row">
+          <span className="tq-team" role="cell"><b>All teams</b><small className="muted">{new Set([...Object.keys(leave.byPerson), ...Object.keys(wfh.byPerson)]).size} people</small></span>
+          <span role="cell">{cell(leave, leave.days, SERIES[0].color)}</span>
+          <span role="cell">{cell(wfh, wfh.days, SERIES[1].color)}</span>
+          <span className="tq-qs" role="cell">
+            {quarters.map((q) => (
+              <span key={q.q} className={'tq-q' + (sel.has(q.q) ? ' on' : '')} title={`All teams · Q${q.q}: leave ${fmtDays(q.leave.days)}, work from home ${fmtDays(q.wfh.days)}`}>
+                <span className="tq-ql">Q{q.q}</span>
+                <b>{q.leave.days ? n2(q.leave.days) : '–'}</b>
+                <small>{q.wfh.days ? `${n2(q.wfh.days)} wfh` : ''}</small>
+              </span>
+            ))}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+const year = (qs: YearSummary['quarters']) => qs[0]?.from.slice(0, 4) ?? 'this year';
 
 type SortBy = 'days' | 'requests';
 
@@ -191,16 +270,6 @@ function PersonWidget({ title, range, t, color, empty }: { title: string; range:
         }} />
         {!rows.length && <div className="w-empty">{empty}</div>}
       </div>
-    </div>
-  );
-}
-
-function Total({ label, color, t }: { label: string; color: string; t: KindTotals }) {
-  return (
-    <div className="yr-total">
-      <span className="lg"><i style={{ background: color }} />{label}</span>
-      <span className="w-count">{n2(t.days)}<small> days</small></span>
-      <span className="muted small">{t.requests} request{t.requests === 1 ? '' : 's'}</span>
     </div>
   );
 }

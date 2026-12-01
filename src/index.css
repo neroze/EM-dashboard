@@ -1962,3 +1962,107 @@ button.sd-alert:hover, button.sd-alert:focus-visible { background: color-mix(in 
 .rs-pill.bad { color: var(--band-red); background: color-mix(in srgb, var(--band-red) 14%, transparent); }
 .rs-skel { display: block; height: .9em; margin: 4px 0; border-radius: 4px; background: var(--panel-2); }
 .rs-sprint { border-left: 3px solid var(--accent); }
+.rs-plugins { margin-bottom: 12px; border-left: 3px solid color-mix(in srgb, var(--accent) 55%, var(--muted)); }
+.rs-sort > .sort-item > .rs-card, .rs-sort > .sort-item > .rs-month { height: 100%; box-sizing: border-box; }
+.rs-sort .rs-plugins { margin-bottom: 0; }
+.rs-summary .rs-skel { display: inline-block; vertical-align: middle; }
+.rs-title { font-size: 14px; }
+.rs-w .w-list { overflow: hidden; }
+.rs-w.rs-sprint { border-left: 3px solid var(--accent); }
+.rs-w.rs-plugins { border-left: 3px solid color-mix(in srgb, var(--accent) 55%, var(--muted)); }
+/* People board: one header row per team */
+.alloc-grid tr.alloc-team > td { background: var(--panel-2, color-mix(in srgb, var(--accent) 3%, var(--panel))); border-top: 2px solid var(--line-2); padding-top: 10px; padding-bottom: 6px; }
+.alloc-grid tr.alloc-team .band { margin-left: 4px; }
+
+/* People board: a person's sprint trend (capacity · planned · burned) */
+.trend { padding: 4px 2px 2px; }
+.trend-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; margin-bottom: 6px; }
+.trend-legend { margin-left: auto; display: inline-flex; gap: 12px; color: var(--muted); }
+.trend-legend .lg { display: inline-block; width: 10px; height: 10px; border-radius: 3px; vertical-align: -1px; margin-right: 4px; }
+.trend-legend .lg.planned { background: color-mix(in srgb, var(--accent) 28%, var(--panel)); }
+.trend-legend .lg.burned { background: var(--accent); }
+.trend-legend .lg.cap { height: 2px; width: 14px; border-radius: 1px; background: var(--text); vertical-align: 3px; }
+.trend-plot { position: relative; }
+.trend-plot svg { display: block; overflow: visible; }
+.trend-grid { stroke: var(--line); stroke-width: 1; }
+.trend-axis { font-size: 10px; fill: var(--muted); }
+.trend-planned { fill: color-mix(in srgb, var(--accent) 28%, var(--panel)); }
+.trend-burned { fill: var(--accent); stroke: var(--panel); stroke-width: 1; }
+.trend-cap { stroke: var(--text); stroke-width: 2; stroke-linecap: round; }
+.trend-now { fill: var(--today); }
+.trend-col.future .trend-planned { fill: color-mix(in srgb, var(--accent) 16%, var(--panel)); stroke: color-mix(in srgb, var(--accent) 45%, var(--panel)); stroke-dasharray: 3 2; }
+.trend-col rect[tabindex]:focus { outline: none; }
+.trend-tip { position: absolute; top: 4px; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); padding: 6px 9px; pointer-events: none; white-space: nowrap; z-index: 2; }
+.trend-note { margin: 4px 0 0; }
+.alloc-grid tr.alloc-trend > td { background: var(--panel); }
+
+/* Capacity: the quarter grouped by team — one row per team (quarter, then each month), total last */
+.q-tt { display: flex; flex-direction: column; border: 1px solid var(--line-2); border-radius: 12px; background: var(--panel); overflow: hidden; }
+.q-tt-row {
+  display: grid; grid-template-columns: minmax(130px, 1fr) minmax(200px, 1.6fr) repeat(3, minmax(84px, 1fr));
+  gap: 4px 16px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--line-2);
+}
+.q-tt-row:first-child { border-top: 0; }
+.q-tt-h { padding-top: 6px; padding-bottom: 6px; font-size: 11px; font-weight: 600; color: var(--muted); background: var(--panel-2); }
+.q-tt-h .q-tt-m.cur { color: var(--accent); }
+.q-tt-team { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+.q-tt-team .team-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.q-tt-q, .q-tt-m { display: flex; flex-direction: column; min-width: 0; }
+.q-tt-v { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 4px; }
+.q-tt-v small, .q-tt-mv small { font-size: 11px; font-weight: 500; color: var(--muted); }
+.q-tt-pct { margin-left: auto; font-size: 12px; font-weight: 650; color: var(--planned); }
+.q-tt-mv { font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.q-tt-row:not(.q-tt-h) .q-tt-m.cur { position: relative; }
+.q-tt-row:not(.q-tt-h) .q-tt-m.cur .q-tt-mv { color: var(--accent); }
+.q-tt-ml { display: none; font-style: normal; font-size: 10.5px; color: var(--muted); }
+.q-tt-total { background: color-mix(in srgb, var(--planned-bg) 8%, var(--panel)); }
+.q-tt-total .q-tt-v { font-size: 22px; color: var(--planned); }
+.q-tt-total .q-tt-v small { color: var(--muted); }
+.q-cap > .q-legend { margin-top: 6px; }
+/* narrow: months move under the quarter, three across */
+@container content (max-width: 720px) {
+  .q-tt-row { grid-template-columns: minmax(110px, 0.8fr) repeat(3, minmax(0, 1fr)); }
+  .q-tt-q { grid-column: 2 / -1; }
+  .q-tt-m { grid-row: 2; }
+  .q-tt-row > :nth-child(3) { grid-column: 2; }
+  .q-tt-row > :nth-child(4) { grid-column: 3; }
+  .q-tt-row > :nth-child(5) { grid-column: 4; }
+  .q-tt-h > .q-tt-m { display: none; }
+  .q-tt-ml { display: block; }
+}
+
+/* Dashboard quarter summary, grouped by team */
+.tq { display: flex; flex-direction: column; }
+.tq-row {
+  display: grid; grid-template-columns: minmax(110px, 0.9fr) minmax(120px, 1fr) minmax(120px, 1fr) minmax(200px, 1.4fr);
+  gap: 4px 14px; align-items: center; padding: 7px 2px; border-top: 1px solid var(--line-2);
+}
+.tq-h { border-top: 0; padding-top: 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.tq-h > span { display: inline-flex; align-items: center; gap: 5px; }
+.tq-sw { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+.tq-team { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+.tq-team .team-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tq-k { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.tq-v { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tq-v small { font-size: 11px; font-weight: 500; color: var(--muted); }
+.tq-bar { height: 4px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
+.tq-bar > span { display: block; height: 100%; border-radius: 2px; }
+.tq-qs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.tq-h .tq-qs { display: grid; }
+.tq-qh { text-align: center; opacity: 0.45; }
+.tq-qh.on { opacity: 1; color: var(--text); }
+.tq-q { display: flex; flex-direction: column; align-items: center; line-height: 1.15; opacity: 0.4; font-variant-numeric: tabular-nums; }
+.tq-q.on { opacity: 1; }
+.tq-q b { font-size: 13px; }
+.tq-q small { font-size: 10.5px; color: var(--muted); min-height: 1.15em; }
+.tq-ql { display: none; font-size: 10px; color: var(--muted); }
+.tq-total { background: var(--tint); border-radius: 8px; border-top-color: transparent; margin-top: 2px; padding-left: 8px; padding-right: 8px; }
+.tq-total .tq-v { font-size: 17px; }
+/* narrow widget: the quarters drop under the totals */
+@container (max-width: 560px) {
+  .tq-row { grid-template-columns: minmax(96px, 0.8fr) minmax(0, 1fr) minmax(0, 1fr); }
+  .tq-row > .tq-qs { grid-column: 2 / -1; }
+  .tq-h > .tq-qs { display: none; }
+  .tq-row:not(.tq-h) .tq-q { flex-direction: row; gap: 5px; justify-content: flex-start; align-items: baseline; }
+  .tq-ql { display: inline; }
+}

@@ -68,6 +68,8 @@ export const api = {
   importRun: (id: string, text: string) => call<{ date: string; tickets: number }>('importRun', { id, text }),
   deleteRun: (id: string, date: string) => call<{ ok: boolean }>('deleteRun', { id, date }),
   linkPerson: (accountId: string, employeeId: string) => call<{ ok: boolean }>('linkPerson', { accountId, employeeId }),
+  /** a team member's Jira account by hand (id, profile link or JQL); re-pulls the team's sprint tickets */
+  linkJiraAccount: (employeeId: string, account: string) => call<{ ok: boolean; accountId: string; tickets: number; warning: string | null }>('linkJiraAccount', { employeeId, account }),
   reportUiError: (view: string, message: string, stack: string) => call<{ ok: boolean }>('reportUiError', { view, message, stack }),
   getReleaseSchedule: () => call<{ jiraSite: string | null; page: { id: string; title: string; html: string; version: number | null; url: string } | null; fetchedAt: string }>('getReleaseSchedule'),
   getReleaseEpics: (product: string) => call<{ products: RelProduct[]; product: string; jiraSite: string | null; epics: RelEpic[] }>('getReleaseEpics', { product }),
@@ -99,7 +101,7 @@ export interface QuarterCapacity {
   year: number; q: number; from: string; to: string; today: string;
   total: CapTotals;
   months: (CapTotals & { month: string; from: string; to: string })[];
-  teams: (CapTotals & { team: string })[];
+  teams: (CapTotals & { team: string; months: (CapTotals & { month: string; from: string; to: string })[] })[];
 }
 
 export interface Settings {
@@ -221,14 +223,14 @@ export interface AllocationData {
   missing: string[];
   sprints: { name: string; startDate: string; endDate: string; state: 'past' | 'active' | 'future' }[];
   people: {
-    id: string; name: string; leaveKnown: boolean; cells: AllocCell[];
+    id: string; name: string; team: string; leaveKnown: boolean; cells: AllocCell[];
     backlog: { remaining: number; tickets: number; items: AllocItem[] };
     epics: string[]; projects: string[];
   }[];
   epics: { key: string; summary: string; status: string; done: boolean; projects: { id: string; name: string }[] }[];
   unassigned: { jira: number; remaining: number; tickets: number }[];
   /** the team's open/upcoming sprint tickets outside every tracked project (null: never pulled) */
-  sprintWork?: { fetchedAt: string; error: string | null; unmatched: number; tickets: SprintWorkTicket[] } | null;
+  sprintWork?: { fetchedAt: string; error: string | null; unmatched: number; missing: string[]; tickets: SprintWorkTicket[] } | null;
   unassignedBacklog: { remaining: number; tickets: number };
 }
 export interface ProjectsData { jiraSite: string | null; projects: ProjectHealth[]; people: { id: string; name: string }[] }

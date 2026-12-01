@@ -1,7 +1,7 @@
 // Jira Cloud REST client (read-only). Basic auth with account email + API
 // token (id.atlassian.com → Security → API tokens). Never logs the token or
 // response bodies — errors carry status + path only.
-import { EPIC_FIELDS, mapEpic, mapTicket, TICKET_FIELDS, type Assignee } from './mappers.ts';
+import { EPIC_FIELDS, mapEpic, mapTicket, nameWords, sameName, TICKET_FIELDS, type Assignee } from './mappers.ts';
 import type { ProjectEpic, Ticket } from '../domain/projectHealth.ts';
 import { mapOutside, mapReleaseEpic, mapReleaseTask, OUTSIDE_FIELDS, RELEASE_EPIC_FIELDS, RELEASE_TASK_FIELDS } from './releaseMappers.ts';
 import { jiraTime, type SprintChange } from '../domain/sprintScope.ts';
@@ -26,9 +26,12 @@ export function createJira(site: string, email: string, token: string, timeoutMs
   async function request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<any> {
     let delay = 1000;
     for (let attempt = 1; ; attempt++) {
-      let res: Response;
+      // one timer per attempt, armed until the BODY is read (a connection that dies
+      // mid-download while the Mac sleeps must abort, not hang the sync forever)
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), timeoutMs);
+      try {
+      let res: Response;
       try {
         res = await fetch(path.startsWith('https://') ? path : base + path, {
           method,
@@ -39,7 +42,7 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       } catch (e: any) {
         if (attempt < 4) { await sleep(delay); delay *= 2; continue; }
         throw new JiraError(`Could not reach Jira (${e?.name === 'AbortError' ? 'timed out' : 'unreachable'}).`, 0);
-      } finally { clearTimeout(timer); }
+      }
       if ((res.status === 429 || res.status === 503) && attempt < 4) {
         const ra = Number(res.headers.get('retry-after'));
         await sleep(Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 60_000) : delay);
@@ -52,8 +55,14 @@ export function createJira(site: string, email: string, token: string, timeoutMs
           : res.status === 404 ? ' — not found (check the key and site)' : '';
         throw new JiraError(`Jira ${res.status} on ${path.split('?')[0]}${hint}`, res.status);
       }
-      const text = await res.text();
+      let text: string;
+      try { text = await res.text(); }
+      catch (e: any) {
+        if (attempt < 4) { await sleep(delay); delay *= 2; continue; }
+        throw new JiraError(`Lost the connection to Jira (${e?.name === 'AbortError' ? 'timed out' : 'connection lost'}).`, 0);
+      }
       return text ? JSON.parse(text) : null;
+      } finally { clearTimeout(timer); }
     }
   }
 
@@ -211,15 +220,47 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       return { tickets: issues.map(mapOutside).filter((t): t is OutsideTicket => !!t), incomplete: more };
     },
 
-    /** a person's Jira account from their work email (null: no single match) */
-    async accountByEmail(email: string): Promise<string | null> {
-      const r = await request('GET', `user/search?query=${encodeURIComponent(email)}&maxResults=5`);
-      const users = (Array.isArray(r) ? r : []).filter((u: any) => u?.accountId && u.accountType === 'atlassian' && u.active !== false);
-      const exact = users.find((u: any) => typeof u.emailAddress === 'string' && u.emailAddress.toLowerCase() === email.toLowerCase());
-      return exact ? String(exact.accountId) : users.length === 1 ? String(users[0].accountId) : null;
+    /** a person's Jira account: by work email, else by name (Jira's email can
+     *  differ from BambooHR's, or be hidden) — null when there's no single match */
+    async findAccount(email: string | null, name: string): Promise<string | null> {
+      const users = async (q: string) => {
+        const r = await request('GET', `user/search?query=${encodeURIComponent(q)}&maxResults=20`);
+        return (Array.isArray(r) ? r : []).filter((u: any) => u?.accountId && u.accountType === 'atlassian' && u.active !== false);
+      };
+      if (email) {
+        const us = await users(email);
+        const exact = us.find((u: any) => typeof u.emailAddress === 'string' && u.emailAddress.toLowerCase() === email.toLowerCase());
+        if (exact) return String(exact.accountId);
+        if (us.length === 1) return String(us[0].accountId);
+      }
+      // by name: every word of the shorter name in the longer ("A B" ↔ "A M B"), and only one such user
+      const mine = nameWords(name);
+      if (!mine.length) return null;
+      const queries = [name, `${mine[0]} ${mine[mine.length - 1]}`, ...(email ? [email.split('@')[0].replace(/[._-]+/g, ' ')] : [])];
+      for (const q of [...new Set(queries)]) {
+        const hits = (await users(q)).filter((u: any) => sameName(name, String(u.displayName ?? '')));
+        if (hits.length === 1) return String(hits[0].accountId);
+        if (hits.length > 1) return null; // ambiguous: link by hand
+      }
+      return null;
     },
 
-    /** every ticket assigned to these accounts in an open or upcoming sprint,
+    /** who holds tickets in open / upcoming sprints of these Jira projects,
+     *  other than `except` — finds team members the account lookup missed */
+    async sprintAssignees(projects: string[], except: string[]): Promise<Assignee[]> {
+      if (!projects.length) return [];
+      const keys = projects.map((p) => `"${p.replace(/"/g, '')}"`).join(', ');
+      const not = except.length ? ` AND assignee not in (${except.map((a) => `"${a.replace(/"/g, '')}"`).join(', ')})` : '';
+      const out = new Map<string, Assignee>();
+      for (const r of await search(`project in (${keys}) AND (sprint in openSprints() OR sprint in futureSprints()) AND assignee is not EMPTY${not}`, ['assignee'], 5000)) {
+        const a = r?.fields?.assignee;
+        if (a?.accountId && !out.has(a.accountId)) out.set(String(a.accountId), { accountId: String(a.accountId), name: a.displayName ? String(a.displayName) : null, email: a.emailAddress ? String(a.emailAddress) : null });
+      }
+      return [...out.values()];
+    },
+
+    /** every ticket assigned to these accounts in an open or upcoming sprint
+     *  (plus those finished in sprints closed in the last 180 days),
      *  in any project: the sprint view regardless of what the Projects board
      *  tracks. Grouped under their epic; a sub-task under its story's epic; no
      *  epic → under the Jira project's key ("no epic"). */
@@ -229,7 +270,8 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       const raw: any[] = [];
       for (let i = 0; i < accountIds.length; i += 40) {
         const ids = accountIds.slice(i, i + 40).map((a) => `"${a.replace(/"/g, '')}"`).join(', ');
-        raw.push(...await search(`assignee in (${ids}) AND (sprint in openSprints() OR sprint in futureSprints()) ORDER BY rank`, [...TICKET_FIELDS, sf], 3000));
+        // open + upcoming sprints, and what was finished in sprints closed this half-year (the trend's past)
+        raw.push(...await search(`assignee in (${ids}) AND (sprint in openSprints() OR sprint in futureSprints() OR (sprint in closedSprints() AND resolved >= -180d)) ORDER BY rank`, [...TICKET_FIELDS, sf], 5000));
       }
       const assignees = new Map<string, Assignee>();
       const tickets: Ticket[] = [];

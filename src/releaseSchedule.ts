@@ -157,3 +157,8 @@ export function byProduct(up: UpcomingRow[]): { product: string; rows: UpcomingR
   return [...m.entries()].map(([product, rows]) => ({ product, rows: [...rows].sort((a, b) => a.release_date.localeCompare(b.release_date)) }))
     .sort((a, b) => a.rows[0].release_date.localeCompare(b.rows[0].release_date) || a.product.localeCompare(b.product));
 }
+
+/** a plugin release: the page names them "Plugins / Unix", "Plugin - Threat Intelligence", … */
+export const isPlugin = (product: string) => /^\s*plugins?\b/i.test(product);
+/** "Plugins / Threat Intelligence" → "Threat Intelligence" (a bare "Plugins" stays as is) */
+export const pluginName = (product: string) => product.replace(/^\s*plugins?\s*[/:\-–—|]\s*/i, '').trim() || product.trim();
