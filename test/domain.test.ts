@@ -11,7 +11,7 @@ import { band, baselineOf, closedOutByEpic, closeWithEpics, evaluateProject, qua
 import { allocation } from '../backend/domain/allocation.ts';
 import { buildReport } from '../backend/domain/forecastReport.ts';
 import { mergeBurn } from '../src/burn.ts';
-import { cleanSite, mapEpic, mapTicket, quarterLabels } from '../backend/jira/mappers.ts';
+import { cleanSite, mapEpic, mapTicket, parseAccountId, quarterLabels, sameName } from '../backend/jira/mappers.ts';
 import { toCsv, toXlsx } from '../backend/domain/export.ts';
 import { sortRecords } from '../backend/domain/sort.ts';
 import { appStatus, bambooStatusesFor } from '../backend/domain/status.ts';
@@ -1283,4 +1283,44 @@ test('release schedule: the current sprint and the releases inside it', () => {
   ];
   const l = releasesBetween(rows, '2026-11-27', '2026-12-10', '2026-11-30');
   assert.deepEqual(l.map((r) => `${r.product}|${r.daysAway}|${r.status}`), ['AC|-3|released', 'Fleet|4|Scheduled']);
+});
+
+// ---- sync: a stuck sync (Mac slept mid-sync) is abandoned, not joined forever ----
+import { shouldRestart, SYNC_STALL_MS } from '../backend/sync/stall.ts';
+test('sync stall: join a young sync, restart a stalled one or on wake', () => {
+  const t0 = 1_000_000;
+  assert.equal(shouldRestart(t0, t0 + 60_000), false);                 // 1 min in: join it
+  assert.equal(shouldRestart(t0, t0 + SYNC_STALL_MS), true);           // 10 min: stuck
+  assert.equal(shouldRestart(t0, t0 + 8 * 3600_000), true);            // slept overnight mid-sync
+  assert.equal(shouldRestart(t0, t0 + 1000, true), true);              // back from sleep: always over
+});
+
+import { isPlugin, pluginName } from '../src/releaseSchedule.ts';
+test('release schedule: plugin products gather in one widget', () => {
+  for (const p of ['Plugins / Unix', 'Plugin - Threat Intelligence', 'plugins: SOAR', 'Plugins']) assert.ok(isPlugin(p), p);
+  for (const p of ['Logpoint', 'Fleet', 'Pluginsville', 'AC']) assert.ok(!isPlugin(p), p);
+  assert.equal(pluginName('Plugins / Threat Intelligence'), 'Threat Intelligence');
+  assert.equal(pluginName('Plugin - Unix'), 'Unix');
+  assert.equal(pluginName('Plugins'), 'Plugins');
+});
+
+test('parseAccountId: an id, JQL, or a profile link', () => {
+  const id = '5efe9be278797a0bb706fe83';
+  assert.equal(parseAccountId(id), id);
+  assert.equal(parseAccountId(`sprint in openSprints() AND (project = LPSM) AND assignee = ${id}`), id);
+  assert.equal(parseAccountId(`assignee in ("${id}")`), id);
+  assert.equal(parseAccountId(`https://x.atlassian.net/jira/people/${id}`), id);
+  assert.equal(parseAccountId(`https://x.atlassian.net/issues/?jql=assignee%3D${id}`), id);
+  const v2 = '712020:0a1b2c3d-1111-2222-3333-444455556666';
+  assert.equal(parseAccountId(v2), v2);
+  assert.equal(parseAccountId('someone'), null);
+  assert.equal(parseAccountId(''), null);
+});
+
+test('sameName: word subsets, accents, order; not partial words', () => {
+  assert.equal(sameName('Ana Lee', 'Ana M. Lee'), true);
+  assert.equal(sameName('Lee, Ana', 'ana lee'), true);
+  assert.equal(sameName('Ánâ Lee', 'Ana Lee'), true);
+  assert.equal(sameName('Ana Lee', 'Ana Leeson'), false);
+  assert.equal(sameName('', 'Ana'), false);
 });

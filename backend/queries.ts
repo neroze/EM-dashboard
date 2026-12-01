@@ -226,15 +226,19 @@ export function quarterCapacity(fIn: Partial<Filters>, year: number, q: number) 
     .map((d) => ({ employeeId: d.employeeId, day: d.day, fraction: d.fraction, status: appStatus(d.bambooStatus), wfh: isWfhType(d.typeName) }));
   const hol = holidayIndex(repo.holidays(from, to));
   const teams = capacityByTeam(people, days, from, to, hol);
-  const months = [0, 1, 2].map((i) => {
+  const perMonth = [0, 1, 2].map((i) => {
     const mFrom = addMonths(from, i), mTo = addDays(addMonths(from, i + 1), -1);
-    return { month: mFrom.slice(0, 7), from: mFrom, to: mTo, ...capTotals(capacityByTeam(people, days, mFrom, mTo, hol)) };
+    return { month: mFrom.slice(0, 7), from: mFrom, to: mTo, teams: capacityByTeam(people, days, mFrom, mTo, hol) };
   });
   return {
     year: yr, q: qq, from, to, today: t,
     total: capTotals(teams),
-    months,
-    teams: teams.map((x) => ({ team: x.team, ...capTotals([x]) })),
+    months: perMonth.map(({ teams: mt, ...m }) => ({ ...m, ...capTotals(mt) })),
+    // per team: its quarter totals + the same three months
+    teams: teams.map((x) => ({
+      team: x.team, ...capTotals([x]),
+      months: perMonth.map(({ teams: mt, ...m }) => ({ ...m, ...capTotals(mt.filter((y) => y.team === x.team)) })),
+    })),
   };
 }
 
@@ -634,7 +638,10 @@ export function peopleAllocation(projects: Project[], links: Record<string, stri
     const used = new Set(extra.map((k) => k.epicKey));
     sources.push({ projectId: SPRINT_WORK_ID, projectName: SPRINT_WORK_NAME, epics: sw!.epics.filter((e) => used.has(e.key)), tickets: extra });
   }
-  const a = allocation(sources, cal, personOf, day, t, until);
+  // the whole team is listed, tickets or not (someone may work outside every project)
+  const team = repo.people();
+  const teamOf = new Map(team.map((x) => [x.id, x.team || 'Unassigned']));
+  const a = allocation(sources, cal, personOf, day, t, until, team.map((x) => x.id));
   const nameOf = new Map(people.map((x) => [x.id, x.displayName]));
   const accountOf = new Map([...match.values()].map((m) => [m.id ?? 'jira:' + m.accountId, m]));
   const fin = (u: number | null) => (u === null ? null : Number.isFinite(u) ? Math.round(u * 1000) / 1000 : null);
@@ -644,7 +651,7 @@ export function peopleAllocation(projects: Project[], links: Record<string, stri
       ...(extra.length ? [{ id: SPRINT_WORK_ID, name: SPRINT_WORK_NAME, deadline: '' }] : [])],
     /** the team's sprint tickets outside every tracked project, for each person's sprint list */
     sprintWork: sw ? {
-      fetchedAt: sw.fetchedAt, error: sw.error, unmatched: sw.unmatched,
+      fetchedAt: sw.fetchedAt, error: sw.error, unmatched: sw.unmatched, missing: sw.missing ?? [],
       tickets: extra.map((k) => ({
         key: k.key, summary: k.summary, status: k.status, done: k.done, type: k.type ?? null, epicKey: k.epicKey,
         personId: personOf(k.assigneeId), sprint: mapSprint(k.sprint, cal),
@@ -658,7 +665,8 @@ export function peopleAllocation(projects: Project[], links: Record<string, stri
       return {
         ...x,
         name: nameOf.get(x.id) ?? m?.name ?? 'Unknown',
-        leaveKnown: !!m && m.how !== 'none',
+        team: teamOf.get(x.id) ?? 'Not in BambooHR',
+        leaveKnown: teamOf.has(x.id) || (!!m && m.how !== 'none'),
         cells: x.cells.map((c) => ({ ...c, load: fin(c.load), loadAhead: fin(c.loadAhead) })),
       };
     }).sort((p, q) => p.name.localeCompare(q.name)),

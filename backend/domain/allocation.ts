@@ -69,6 +69,8 @@ export function allocation(
   day: DayFn,
   today: string,
   until: string,
+  /** people listed even with no tickets (the whole team), by person id */
+  everyone: string[] = [],
 ): Allocation {
   // tickets once each; an epic remembers every project it belongs to
   const tickets = new Map<string, Ticket>();
@@ -95,7 +97,7 @@ export function allocation(
   const idx = new Map(span.map((c, i) => [c.name, i]));
 
   // person → sprint index (-1 = backlog) → tickets
-  const byPerson = new Map<string, Map<number, Ticket[]>>();
+  const byPerson = new Map<string, Map<number, Ticket[]>>(everyone.map((id) => [id, new Map()]));
   const unassigned = span.map(() => [] as Ticket[]);
   const unBacklog: Ticket[] = [];
   for (const t of tickets.values()) {

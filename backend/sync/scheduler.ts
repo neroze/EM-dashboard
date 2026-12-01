@@ -18,6 +18,7 @@ import { addMonths, minDate, today } from '../domain/dates.ts';
 import type { Holiday, LeaveDayRow, LeaveRequestRow } from '../domain/types.ts';
 import { getCredentials } from '../secrets.ts';
 import { markScope } from './orgTree.ts';
+import { shouldRestart } from './stall.ts';
 import * as T from '../teams.ts';
 
 export const SYNC_EVERY_MS = 15 * 60_000;
@@ -27,6 +28,8 @@ const DAILY_MS = 24 * 3600_000;
 const REPORT_FIELDS = ['id', 'displayName', 'firstName', 'lastName', 'location', 'supervisorEId', 'supervisorId', 'status', 'terminationDate', 'workEmail'];
 
 let running: Promise<void> | null = null;
+let runGen = 0;      // bumped per sync: an abandoned (stalled) sync can no longer write
+let runStarted = 0;
 let timer: any = null;
 let lastError: string | null = null;
 let lastRunAt: string | null = null;
@@ -50,34 +53,47 @@ export async function clientFor(app: TinyApp, team = T.primaryTeam().id): Promis
 
 export function resetSyncState() { lastError = null; lastRunAt = null; }
 
-/** runs a sync, or joins the one already running */
-export function syncNow(app: TinyApp, opts: { full?: boolean } = {}): Promise<void> {
-  if (running) return running;
-  running = doSync(app, !!opts.full).finally(() => {
+/** runs a sync, or joins the one already running — unless that one has
+ *  stalled (or `restart`, e.g. back from sleep: its connections are dead):
+ *  then it is abandoned and a fresh sync starts */
+export function syncNow(app: TinyApp, opts: { full?: boolean; restart?: boolean } = {}): Promise<void> {
+  if (running && !shouldRestart(runStarted, Date.now(), opts.restart)) return running;
+  const gen = ++runGen;
+  runStarted = Date.now();
+  const alive = () => gen === runGen;
+  const p: Promise<void> = doSync(app, !!opts.full, alive).finally(() => {
+    if (!alive()) return; // abandoned: the newer sync owns the state
     running = null;
     app.push('status-changed');
   });
+  running = p;
   app.push('status-changed');
-  return running;
+  return p;
 }
 
+class Superseded extends Error { constructor() { super('superseded by a newer sync'); } }
+
 /** sync every selected team in turn, each with its own key */
-async function doSync(app: TinyApp, full: boolean) {
+async function doSync(app: TinyApp, full: boolean, alive: () => boolean) {
   lastRunAt = new Date().toISOString();
   const errors: string[] = [];
   let any = false;
   for (const team of T.selectedTeams()) {
+    if (!alive()) return;
     const c = await clientFor(app, team.id);
     if (!c) continue; // a team without a key yet
     any = true;
-    const err = await syncTeam(team, c.client, c.demo, full, c.demoRoot);
+    const err = await syncTeam(team, c.client, c.demo, full, alive, c.demoRoot);
     if (err) errors.push(T.selectedTeams().length > 1 ? `${team.name}: ${err}` : err);
   }
+  if (!alive()) return;
   repo.applyScope(T.selectedIds());
   lastError = !any ? 'Not set up' : errors.length ? errors.join(' · ') : null;
 }
 
-async function syncTeam(team: T.Team, client: BambooClient, demo: boolean, full: boolean, demoRoot?: string): Promise<string | null> {
+async function syncTeam(team: T.Team, client: BambooClient, demo: boolean, full: boolean, alive: () => boolean, demoRoot?: string): Promise<string | null> {
+  /** before every write: an abandoned sync must not overwrite the newer one's data */
+  const live = () => { if (!alive()) throw new Superseded(); };
   const t0 = Date.now();
   const at = new Date().toISOString();
   try {
@@ -103,6 +119,7 @@ async function syncTeam(team: T.Team, client: BambooClient, demo: boolean, full:
       const squads = await loadSquads();
       const map = T.withoutTeamNames(squads.map); // extra-squad overrides only; otherwise the team's name
       const emps = markScope(mapEmployees(raw, t), myId).map((e) => ({ ...e, team: map[e.id] ?? null }));
+      live();
       repo.replaceTeamEmployees(team.id, emps);
       setTeamSetting(team.id, 'myEmployeeId', myId);
       setTeamSetting(team.id, 'employeesSyncedAt', now);
@@ -112,13 +129,17 @@ async function syncTeam(team: T.Team, client: BambooClient, demo: boolean, full:
     // 3. types + holidays (daily)
     const metaAge = now - repo.getSetting('metaSyncedAt', 0);
     if (full || metaAge > DAILY_MS) {
-      repo.replaceTypes(mapTypes(await client.get('meta/time_off/types')));
+      const types = mapTypes(await client.get('meta/time_off/types'));
       const whosOut = await client.get('time_off/whos_out', { start: from, end: to });
       const local = await loadLocalHolidays();
+      live();
+      repo.replaceTypes(types);
       repo.replaceHolidays([...mapHolidays(whosOut), ...local.filter((h) => h.day >= from && h.day <= to)], from, to);
       repo.setSetting('metaSyncedAt', now);
     }
-    repo.replaceSprints(await loadSprints());
+    const sprints = await loadSprints();
+    live();
+    repo.replaceSprints(sprints);
 
     // 4–6. requests in the window, scoped, expanded to days
     const raw = await client.get('time_off/requests', {
@@ -136,10 +157,12 @@ async function syncTeam(team: T.Team, client: BambooClient, demo: boolean, full:
       const loc = scoped.get(row.employeeId)!;
       days.push(...expandDays(row, requestDates(r), (d) => hol(d, loc), hoursPerDay));
     }
+    live();
     repo.replaceRequests(rows, days, from, to, from, team.id);
     repo.logSync(at, true, rows.length, null, Date.now() - t0);
     return null;
   } catch (e: any) {
+    if (e instanceof Superseded) return null; // the newer sync reports for itself
     const msg = String(e?.message ?? e);
     try { repo.logSync(at, false, 0, `${team.name}: ${msg}`, Date.now() - t0); } catch { /* db gone */ }
     return msg;
