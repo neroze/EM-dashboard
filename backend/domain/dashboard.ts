@@ -27,6 +27,7 @@ export interface SameDay { day: string; people: { employeeId: string; person: st
 export interface Ranked {
   employeeId: string; person: string; team: string; days: number; requests: number; planned: number; draft: number;
   byType: Record<string, number>; // days per leave type
+  dates: string[]; // the days away this month, sorted
 }
 /** one working day of the month: distinct people away, days by type */
 export interface DailyPoint { day: string; people: number; byType: Record<string, number> }
@@ -36,6 +37,7 @@ export interface SprintPerson {
   employeeId: string; person: string; team: string;
   days: number; planned: number; draft: number;
   first: string; last: string; // first / last leave day inside the sprint
+  dates: string[]; // every leave day inside the sprint, sorted
   types: string[];
   requests: { id: string; url?: string }[];
 }
@@ -138,19 +140,20 @@ function sprintLeave(sp: SprintDef & { role: SprintRole }, byId: Map<string, Das
     if (!rec || !isActive(rec.status)) continue;
     const p = people.get(d.employeeId) ?? {
       employeeId: d.employeeId, person: rec.person, team: rec.team, days: 0, planned: 0, draft: 0,
-      first: d.day, last: d.day, types: [], requests: [],
+      first: d.day, last: d.day, dates: [] as string[], types: [], requests: [],
     };
     p.days += d.fraction;
     if (rec.status === 'planned') { p.planned += d.fraction; planned += d.fraction; } else { p.draft += d.fraction; draft += d.fraction; }
     if (d.day < p.first) p.first = d.day;
     if (d.day > p.last) p.last = d.day;
+    if (!p.dates.includes(d.day)) p.dates.push(d.day);
     if (!p.types.includes(rec.typeName)) p.types.push(rec.typeName);
     if (!p.requests.some((x) => x.id === rec.id)) p.requests.push({ id: rec.id, url: rec.url });
     byType[rec.typeName] = (byType[rec.typeName] ?? 0) + d.fraction;
     people.set(d.employeeId, p);
   }
   const list = [...people.values()]
-    .map((p) => ({ ...p, days: round(p.days), planned: round(p.planned), draft: round(p.draft) }))
+    .map((p) => ({ ...p, days: round(p.days), planned: round(p.planned), draft: round(p.draft), dates: [...p.dates].sort() }))
     .sort((a, b) => b.days - a.days || a.person.localeCompare(b.person));
   return {
     name: sp.name, startDate: sp.startDate, endDate: sp.endDate, role: sp.role,
@@ -214,15 +217,16 @@ function section(t: string, r: ReturnType<typeof dashRanges>, recs: DashRecord[]
   const rank = new Map<string, Ranked & { ids: Set<string> }>();
   for (const d of active) {
     const rec = byId.get(d.requestId)!;
-    const x = rank.get(d.employeeId) ?? { employeeId: d.employeeId, person: rec.person, team: rec.team, days: 0, requests: 0, planned: 0, draft: 0, byType: {}, ids: new Set<string>() };
+    const x = rank.get(d.employeeId) ?? { employeeId: d.employeeId, person: rec.person, team: rec.team, days: 0, requests: 0, planned: 0, draft: 0, byType: {}, ids: new Set<string>(), dates: [] as string[] };
     x.byType[rec.typeName] = (x.byType[rec.typeName] ?? 0) + d.fraction;
     x.days += d.fraction;
     if (rec.status === 'planned') x.planned += d.fraction; else x.draft += d.fraction;
     x.ids.add(d.requestId);
+    if (!x.dates.includes(d.day)) x.dates.push(d.day);
     rank.set(d.employeeId, x);
   }
   const ranking = [...rank.values()]
-    .map(({ ids, ...x }) => ({ ...x, requests: ids.size, days: round(x.days), planned: round(x.planned), draft: round(x.draft),
+    .map(({ ids, ...x }) => ({ ...x, requests: ids.size, days: round(x.days), planned: round(x.planned), draft: round(x.draft), dates: [...x.dates].sort(),
       byType: Object.fromEntries(Object.entries(x.byType).map(([k, v]) => [k, round(v)])) }))
     .sort((a, b) => b.days - a.days || b.requests - a.requests || a.person.localeCompare(b.person));
 

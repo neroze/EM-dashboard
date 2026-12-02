@@ -41,8 +41,34 @@ function LeaveDates({ list, max = 3 }: { list: LeaveDate[]; max?: number }) {
 function Status({ b, text }: { b: BandName; text?: string }) {
   return <span className={'band ' + b}><span aria-hidden="true">{ICON[b]}</span> {text ?? STATUS[b]}</span>;
 }
-function Util({ b, u }: { b: BandName; u: number | null }) {
-  return <span className={'band ' + b} title={STATUS[b]}><span aria-hidden="true">{ICON[b]}</span> {u === null ? 'no capacity' : pct(u)}</span>;
+/** the fit in plain words: "2.5 d of work, only 1 d free before the deadline" */
+function say(need: number, have: number, by: string) {
+  const d = (x: number) => `${n(x)} ${x === 1 ? 'day' : 'days'}`;
+  if (have <= 0.005) return `${d(need)} of work, no free days ${by}`;
+  if (need > have) return `${d(need)} of work, only ${d(have)} free ${by}`;
+  return `${d(need)} of work, ${d(have)} free ${by}`;
+}
+/** load as days, not a percentage: "1.5 d over" when the work doesn't fit the
+ *  free days, "3.5 d spare" when it does. `need` = the work (days); the free
+ *  days follow from it (need ÷ load), so this works for any window. The % and
+ *  both figures stay in the tooltip. Without `need` it falls back to the %. */
+function Util({ b, u, need, sub, by }: { b: BandName; u: number | null; need?: number; sub?: boolean; /** plain-sentence sub line ending, e.g. 'before the deadline' */ by?: string }) {
+  const icon = <span aria-hidden="true">{ICON[b]}</span>;
+  if (need === undefined) return <span className={'band ' + b} title={STATUS[b]}>{icon} {u === null ? 'no capacity' : pct(u)}</span>;
+  if (need <= 0.005) return <span className="muted small">no work</span>;
+  const have = u === null || !Number.isFinite(u) || u <= 0 ? 0 : need / u;
+  const r1 = (x: number) => Math.round(x * 10) / 10;
+  const gap = r1(have) - r1(need);
+  const text = have <= 0.005 ? 'no free days' : gap < 0 ? `${n(-gap)} d over` : gap === 0 ? 'just fits' : `${n(gap)} d spare`;
+  const title = `${STATUS[b]} · ${n(r1(need))} d of work for ${n(r1(have))} free ${have === 1 ? 'day' : 'days'}`
+    + (have > 0.005 ? ` (${pct(u)} load)` : '')
+    + (gap < 0 ? ` — ${n(-gap)} d more work than time` : '');
+  return (
+    <span className="util">
+      <span className={'band ' + b} title={title}>{icon} {text}</span>
+      {sub && <span className="muted small util-sub">{by ? say(r1(need), r1(have), by) : `${n(r1(need))} d work · ${n(r1(have))} d free`}</span>}
+    </span>
+  );
 }
 function FinishCell({ f, due, late }: { f: Finish; due: string; late: number | null }) {
   if (f === null) return <span className="muted">done</span>;
@@ -326,7 +352,7 @@ function ProjectBody({ p, people, jiraUrl, onChanged }: {
         </div>
         <div className="cap-tile">
           <span className="cap-l">Remaining work</span><span className="cap-v">{n(t.remaining)}<small> days</small></span>
-          <span className="small"><Util b={h.band} u={h.utilisation} /> <span className="muted">of the {n(h.availableAhead)} days left</span></span>
+          <span className="small"><Util b={h.band} u={h.utilisation} need={t.remaining} /> <span className="muted">· {n(h.availableAhead)} free days left</span></span>
         </div>
         <div className="cap-tile">
           <span className="cap-l">At the pace so far</span>
@@ -475,7 +501,7 @@ function ProjectBody({ p, people, jiraUrl, onChanged }: {
           <tr>
             <th>Person</th><th className="num">Open tickets</th><th className="num">Work left (d)</th>
             <th className="num">Working</th><th className="num">Leave</th><th className="num">Available</th>
-            <th title="Work left ÷ available days to the deadline">Load</th>
+            <th title="Work left compared with their available days to the deadline: days over (doesn’t fit) or days spare">What it says</th>
             <th title="Their work in the sprint (Jira) ÷ their available days in it — only if they have tickets there">{curSprint ? sprintName(curSprint.name) : '—'}</th>
             <th>Done by</th>
           </tr>
@@ -503,8 +529,8 @@ function ProjectBody({ p, people, jiraUrl, onChanged }: {
                     <span className="leave-pill">−{n(x.leaveAhead)}</span><LeaveDates list={x.leaveDatesAhead} />
                   </> : '0'}</td>
                   <td className="num"><b>{n(x.availableAhead)}</b></td>
-                  <td><Util b={x.band} u={x.utilisation} /></td>
-                  <td>{sc ? <><Util b={sc.band} u={sc.utilisation} /> <span className="muted small">{n(curSprint!.state === 'active' ? sc.remaining : sc.committed)} of {n(sc.available)} d</span></>
+                  <td><Util b={x.band} u={x.utilisation} need={x.remaining} sub by="before the deadline" /></td>
+                  <td>{sc ? <Util b={sc.band} u={sc.utilisation} need={curSprint!.state === 'active' ? sc.remaining : sc.committed} sub by={curSprint!.state === 'active' ? 'left in the sprint' : 'in the sprint'} />
                     : <span className="muted small">no tickets</span>}</td>
                   <td><FinishCell f={x.finish} due={p.deadline} late={x.lateDays} /></td>
                 </> : <td colSpan={6} />}
@@ -528,7 +554,7 @@ function ProjectBody({ p, people, jiraUrl, onChanged }: {
             <td className="num">{active.reduce((s, x) => s + x.workingAhead, 0)}</td>
             <td className="num">{n(h.leaveAhead)}{active.some((x) => x.matched === 'none') && <span className="warn-text small"> + unknown</span>}</td>
             <td className="num">{n(h.availableAhead)}</td>
-            <td><Util b={h.band} u={h.utilisation} /></td>
+            <td><Util b={h.band} u={h.utilisation} need={t.remaining} sub by="before the deadline" /></td>
             <td />
             <td><FinishCell f={h.finish} due={p.deadline} late={h.lateDays} /></td>
           </tr>
@@ -867,7 +893,7 @@ function Sprints({ h, deadline }: { h: NonNullable<ProjectHealth['health']>; dea
             <th title="Estimate burned on this sprint’s tickets ÷ available days. The tick marks how much of the sprint’s time has passed.">Capacity burned (by estimate)</th>
             <th className="num" title="Estimate of the Jira tickets in this sprint (done + remaining)">In sprint (Jira)</th>
             <th className="num">Remaining</th>
-            <th title="In-sprint work ÷ available (active sprint: remaining ÷ days left)">Load</th>
+            <th title="In-sprint work compared with available days (active sprint: remaining work vs days left): days over or days spare">What it says</th>
             <th title="Remaining work the forecast schedules into this sprint, by assignee, around their leave">Forecast load</th>
           </tr>
         </thead>
@@ -899,10 +925,9 @@ function Sprints({ h, deadline }: { h: NonNullable<ProjectHealth['health']>; dea
                 </>}
                 <td className="num">{s.tickets ? <>{n(s.committed)}<div className="muted small">{s.open}/{s.tickets} open</div></> : <span className="muted">—</span>}</td>
                 <td className="num">{s.tickets ? n(s.remaining) : ''}</td>
-                <td>{s.tickets ? <Util b={s.band} u={s.utilisation} /> : <span className="muted small">nothing planned</span>}</td>
+                <td>{s.tickets ? <Util b={s.band} u={s.utilisation} need={s.state === 'active' ? s.remaining : s.committed} /> : <span className="muted small">nothing planned</span>}</td>
                 <td>{s.state === 'past' ? <span className="muted small">—</span>
-                  : s.forecast > 0 ? <><Util b={s.forecastUtilisation === null ? 'red' : s.forecastUtilisation > 1 ? 'red' : s.forecastUtilisation > 0.8 ? 'amber' : 'green'} u={s.forecastUtilisation} />
-                    <span className="muted small"> {n(s.forecast)} d</span></> : s.assignedPeople ? <span className="muted small">free</span> : null}
+                  : s.forecast > 0 ? <><Util b={s.forecastUtilisation === null ? 'red' : s.forecastUtilisation > 1 ? 'red' : s.forecastUtilisation > 0.8 ? 'amber' : 'green'} u={s.forecastUtilisation} need={s.forecast} /></> : s.assignedPeople ? <span className="muted small">free</span> : null}
                   {s.state !== 'past' && s.forecastOthers > 0 && <div className="muted small">+{n(s.forecastOthers)} d by people with no ticket here</div>}</td>
               </tr>
               {isOpen && !s.people.length && (
@@ -926,9 +951,9 @@ function Sprints({ h, deadline }: { h: NonNullable<ProjectHealth['health']>; dea
                     <td>{c.committed > 0 ? <span className="small"><b>{n(c.done)}</b><span className="muted"> of {n(c.available)} d · {pct(c.burnedPct)}</span></span> : <span className="muted small">—</span>}</td>
                     <td className="num">{c.committed > 0 ? n(c.committed) : <span className="muted">—</span>}</td>
                     <td className="num">{c.committed > 0 ? n(c.remaining) : ''}</td>
-                    <td>{c.committed > 0 ? <Util b={c.band} u={c.utilisation} /> : <span className="muted small">no work</span>}</td>
+                    <td>{c.committed > 0 ? <Util b={c.band} u={c.utilisation} need={s.state === 'active' ? c.remaining : c.committed} /> : <span className="muted small">no work</span>}</td>
                     <td>{s.state === 'past' ? <span className="muted small">—</span>
-                      : c.forecast > 0 ? <><Util b={fu === null || fu > 1 ? 'red' : fu > 0.8 ? 'amber' : 'green'} u={fu} /><span className="muted small"> {n(c.forecast)} d</span></>
+                      : c.forecast > 0 ? <><Util b={fu === null || fu > 1 ? 'red' : fu > 0.8 ? 'amber' : 'green'} u={fu} need={c.forecast} /></>
                       : <span className="muted small">free</span>}</td>
                   </tr>
                 );
@@ -948,7 +973,7 @@ function Sprints({ h, deadline }: { h: NonNullable<ProjectHealth['health']>; dea
         </tbody>
       </table>
 
-      <h4 className="grid-title">Per person <span className="muted small">shown only for sprints they have tickets in · available = their working days − their own leave · load = their Jira work ÷ their available days · burned = estimate done</span></h4>
+      <h4 className="grid-title">Per person <span className="muted small">shown only for sprints they have tickets in · available = their working days − their own leave · fit = their Jira work vs their available days (days over or spare) · burned = estimate done</span></h4>
       <div className="grid-scroll">
         <table className="list cap sprint-grid">
           <thead>
@@ -972,7 +997,7 @@ function Sprints({ h, deadline }: { h: NonNullable<ProjectHealth['health']>; dea
                         <b>{n(c.available)}</b><span className="muted"> of {c.working} d</span>
                         {c.leave > 0 && <span className="leave-pill" title={leaveRanges(c.leaveDates).join('\n')}>−{n(c.leave)} leave</span>}
                       </div>
-                      <div className="small"><Util b={c.band} u={c.utilisation} />
+                      <div className="small"><Util b={c.band} u={c.utilisation} need={s.state === 'active' ? c.remaining : c.committed} />
                         <span className="muted"> {n(s.state === 'active' ? c.remaining : c.committed)} d {s.state === 'active' ? 'left' : 'work'}</span></div>
                       <div className="muted small">burned {n(c.done)} d · {pct(c.burnedPct)}</div>
                     </td>

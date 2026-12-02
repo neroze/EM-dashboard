@@ -11,7 +11,7 @@ import { openInBamboo } from '../bamboo-link.ts';
 import { Sortable } from '../components/Sortable.tsx';
 import { autoLayout, resetLayouts } from '../state/layout.ts';
 import { fmtDay, fmtShort } from '../format.ts';
-import type { LeaveRun, LongLeaveYear, MonthRuns, UiFilters } from '../types.ts';
+import type { CoveragePerson, LeaveRun, LongLeaveCoverage, LongLeaveYear, MonthRuns, UiFilters } from '../types.ts';
 import { ListModeSwitch, PeopleFlow, TeamFlow } from '../components/PeopleFlow.tsx';
 import { useListMode } from '../state/listMode.ts';
 import { MonthRangePicker } from '../components/MonthRange.tsx';
@@ -29,9 +29,9 @@ const shortRange = (a: string, b: string) => (a === b ? fmtShort(a)
 interface Board { today: string; months: MonthRuns[]; long: LeaveRun[]; mini: LeaveRun[]; label: string; multiYear: boolean }
 type Range = MonthRange;
 const norm = normRange;
-const LL_PRESETS = ['next3', 'next6', 'next12', 'year', 'nextyear'];
+const LL_PRESETS = ['fiscal', 'lastfiscal', 'next3', 'next6', 'next12', 'year', 'nextyear'];
 
-const RANGE_KEY = 'longleave:range';
+const RANGE_KEY = 'longleave:range:v2'; // v2: default became the fiscal year (Mar → Feb)
 const typesKey = (kind: string) => `longleave:hiddenTypes:${kind}`;
 function loadHidden(kind: string): Set<string> {
   try { const a = JSON.parse(localStorage.getItem(typesKey(kind)) ?? '[]'); return new Set(Array.isArray(a) ? a.map(String) : []); } catch { return new Set(); }
@@ -42,7 +42,7 @@ function loadRange(): Range {
     const r = JSON.parse(localStorage.getItem(RANGE_KEY) ?? 'null');
     if (r && /^\d{4}-\d{2}$/.test(r.from) && /^\d{4}-\d{2}$/.test(r.to)) return norm(r);
   } catch { /* private mode */ }
-  return MONTH_PRESETS.find((p) => p.id === 'year')!.range(new Date().toLocaleDateString('en-CA'));
+  return MONTH_PRESETS.find((p) => p.id === 'fiscal')!.range(new Date().toLocaleDateString('en-CA'));
 }
 function saveRange(r: Range) { try { localStorage.setItem(RANGE_KEY, JSON.stringify(r)); } catch { /* private mode */ } }
 
@@ -86,6 +86,14 @@ export function LongLeaveView({ filters, version, typeOrder = [] }: {
     return () => { live = false; };
   }, [range.from, range.to, who, version]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // fiscal-year coverage: independent of the month range (always the current March → February year)
+  const [cover, setCover] = useState<LongLeaveCoverage | null>(null);
+  useEffect(() => {
+    let live = true;
+    void api.getLongLeaveCoverage(filters).then((c) => { if (live) setCover(c); });
+    return () => { live = false; };
+  }, [who, version]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const [launchDay] = useState(() => new Date().toLocaleDateString('en-CA'));
   const today = data?.today ?? launchDay;
   const toggle = (s: Show) => setShow((cur) => {
@@ -113,6 +121,8 @@ export function LongLeaveView({ filters, version, typeOrder = [] }: {
           </button>
           <button type="button" className="link small" onClick={resetLayouts} title="Put every section and widget back in its default order">Reset layout</button>
       </div>
+
+      {cover && <FiscalCoverage c={cover} />}
 
       {!data ? <div className="empty">Loading…</div> : (
         <Sortable id="ll.sections" label="section" className="dash-sections" items={[
@@ -337,4 +347,62 @@ function TeamGroups({ runs, month, rows }: { runs: LeaveRun[]; month?: MonthRuns
     </>,
     actions: r.requests[0]?.url ? <button type="button" className="link small" title="Open in BambooHR" onClick={() => openInBamboo(r.requests[0].url!)}>↗</button> : undefined,
   }))} />;
+}
+
+const COVER_TXT = { taken: 'Taken', booked: 'Booked', planned: 'Requested', none: 'No long leave' } as const;
+
+/** who hasn't had long leave (10+ working days in a row) in the current fiscal
+ *  year, March → end of February. Highlighted: the people with none at all,
+ *  then those who have one booked or requested but not started yet. */
+function FiscalCoverage({ c }: { c: LongLeaveCoverage }) {
+  const [mode, setMode] = useListMode('ll-fy');
+  const [showWaiting, setShowWaiting] = useState(true);
+  const none = c.people.filter((p) => p.state === 'none');
+  const waiting = c.people.filter((p) => p.state === 'booked' || p.state === 'planned')
+    .sort((a, b) => (a.run?.start ?? '').localeCompare(b.run?.start ?? ''));
+  const total = c.people.length;
+  const fits = c.weekdaysLeft >= 10;
+  const asFlow = (p: CoveragePerson) => ({
+    key: p.employeeId, name: p.person, team: p.team,
+    status: p.state === 'none' ? 'nolong' : p.state === 'planned' ? 'draft' : 'planned',
+    suffix: p.run ? `${n2(p.run.days)}d · ${shortRange(p.run.start, p.run.end)}` : undefined,
+    detail: p.run ? <><span className="sd-when">{shortRange(p.run.start, p.run.end)}</span><span className={p.state === 'planned' ? 'draft-text' : ''}>{COVER_TXT[p.state]}</span></> : <span>none this fiscal year</span>,
+    title: `${p.person} · ${p.team}\n` + (p.run ? `${COVER_TXT[p.state]}: ${fmtDay(p.run.start)} – ${fmtDay(p.run.end)} · ${n2(p.run.days)} working days` : `No long leave in ${c.fy.label}`),
+  });
+  return (
+    <section className="dash-sec ll-fy">
+      <div className="dash-sec-head">
+        <span className="dash-chip">!</span>
+        <h2>Long leave this fiscal year <span className="h2-sep">·</span> <span className="month-cur h2-month">{c.fy.label}</span></h2>
+        <span className="muted small">10+ working days in a row, scheduled leave only · a leave counts in the year it starts</span>
+      </div>
+      <div className="widget ll-fy-w" data-copy>
+        <div className="w-head">
+          <span className="w-title">Not had long leave yet</span>
+          <span className="w-range">{c.fy.label}</span>
+          {(none.length > 0 || waiting.length > 0) && <ListModeSwitch mode={mode} onChange={setMode} />}
+          <CopyButton />
+        </div>
+        <div className="yr-totals">
+          <div className="yr-total ll-fy-none"><span className="w-count">{none.length}<small> of {total}</small></span><span className="small">with <b>no long leave</b> at all</span></div>
+          <div className="yr-total"><span className="w-count">{waiting.length}<small> {waiting.length === 1 ? 'person' : 'people'}</small></span><span className="muted small">booked or requested, not started yet</span></div>
+          <div className="yr-total"><span className="w-count">{c.counts.taken}<small> {c.counts.taken === 1 ? 'person' : 'people'}</small></span><span className="muted small">already taken</span></div>
+        </div>
+        <div className="w-pills">
+          <span className={'pill ' + (fits ? '' : 'll-fy-late')}>{c.weekdaysLeft} weekdays left in the fiscal year{fits ? '' : ' — too few for a 10-day leave'}</span>
+        </div>
+        {none.length
+          ? <TeamFlow counts rows={mode === 'rows'} people={none.map(asFlow)} />
+          : <div className="w-empty">Everyone has long leave taken, booked or requested this fiscal year.</div>}
+        {waiting.length > 0 && (
+          <div className="ll-fy-wait">
+            <button type="button" className="link small" aria-expanded={showWaiting} onClick={() => setShowWaiting((v) => !v)}>
+              {showWaiting ? '▾' : '▸'} Booked or requested, not started yet ({waiting.length})
+            </button>
+            {showWaiting && <TeamFlow counts rows={mode === 'rows'} detailed={mode !== 'rows'} people={waiting.map(asFlow)} />}
+          </div>
+        )}
+      </div>
+    </section>
+  );
 }

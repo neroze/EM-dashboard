@@ -1,7 +1,7 @@
 // Thin typed wrapper over tiny.api.call. Every read goes to the backend's
 // SQLite cache; only setup / syncNow / sendDigest touch the network.
 import type {
-  CalendarData, CapacityPeriod, Dashboard, LongLeaveYear, YearSummary, Filters, LeaveRecord, Lookups, OverlapDay, SavedView, Sort, Status, Summary, UiFilters,
+  CalendarData, CapacityPeriod, Dashboard, LongLeaveCoverage, LongLeaveYear, YearSummary, Filters, LeaveRecord, Lookups, OverlapDay, SavedView, Sort, Status, Summary, UiFilters,
 } from './types.ts';
 import type { CopyTable, Layout, Level, Ratings, RosterPerson, TalentEmployee, WeightTable, Weights } from '../backend/domain/talent.ts';
 
@@ -40,7 +40,9 @@ export const api = {
   getDashboard: (f: UiFilters) => call<Dashboard>('getDashboard', { filters: toFilters(f) }),
   getYearSummary: (f: UiFilters, year: number) => call<YearSummary>('getYearSummary', { filters: toFilters(f), year }),
   getLongLeave: (f: UiFilters, year: number) => call<LongLeaveYear>('getLongLeave', { filters: toFilters(f), year }),
+  getLongLeaveCoverage: (f: UiFilters) => call<LongLeaveCoverage>('getLongLeaveCoverage', { filters: toFilters(f) }),
   approveRequest: (id: string) => call<{ ok: boolean }>('approveRequest', { id }),
+  checkLongLeavePolicy: (id: string) => call<PolicyCheck | null>('checkLongLeavePolicy', { id }),
   getQuarterCapacity: (f: UiFilters, year: number, q: number) => call<QuarterCapacity>('getQuarterCapacity', { filters: toFilters(f), year, q }),
   getSummary: (f: UiFilters) => call<Summary>('getSummary', { filters: toFilters(f) }),
   getLookups: () => call<Lookups>('getLookups'),
@@ -96,12 +98,21 @@ export const api = {
 export interface TalentState { employees: TalentEmployee[]; weights: WeightTable; layout: Layout; copy: CopyTable; roster: RosterPerson[] }
 export interface TalentInput { id?: string; bambooId?: string; rev?: number; name: string; role: string; level: Level; ratings: Partial<Ratings>; notes: string }
 
-export interface CapTotals { working: number; plannedOut: number; draftOut: number; wfh: number; available: number; ifDrafts: number; headcount: number }
+export interface CapTotals {
+  working: number; plannedOut: number; draftOut: number; wfh: number; available: number; ifDrafts: number; headcount: number;
+  /** long-leave policy: days held back for open slots (approved-only view / if every draft is approved) */
+  reserve?: number; reserveIfDrafts?: number;
+}
+export interface TeamPolicy { slots: number; used: number; pending: number; open: number; over: boolean; overIfDrafts: boolean }
+export interface LongLeavePolicy { enabled: boolean; peoplePerSlot: number; slotDays: number; teamSlots: Record<string, number> }
+export interface PolicyCheck { team: string; quarter: string; slots: number; used: number; after: number; over: boolean; runDays: number; runStart: string; runEnd: string }
 export interface QuarterCapacity {
   year: number; q: number; from: string; to: string; today: string;
+  /** null = policy off; applied false = a people / location filter is on, so nothing is held back */
+  policy: { slotDays: number; peoplePerSlot: number; applied: boolean } | null;
   total: CapTotals;
   months: (CapTotals & { month: string; from: string; to: string })[];
-  teams: (CapTotals & { team: string; months: (CapTotals & { month: string; from: string; to: string })[] })[];
+  teams: (CapTotals & { team: string; policy: TeamPolicy | null; months: (CapTotals & { month: string; from: string; to: string })[] })[];
 }
 
 export interface Settings {
@@ -113,6 +124,8 @@ export interface Settings {
   squadMap: Record<string, string>;
   people: { id: string; name: string; team: string | null; autoTeam: string | null }[];
   digest: { enabled: boolean; weekday: number; hour: number; lastSent: string | null };
+  longLeavePolicy: LongLeavePolicy;
+  teamHeadcount: Record<string, number>;
   hasSlackWebhook: boolean;
 }
 

@@ -17,6 +17,7 @@ import * as R from './releases.ts';
 import * as TG from './talent.ts';
 import { outsideCounts, releaseProduct, releaseView, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, RELEASE_SCHEDULE_PAGE } from './domain/release.ts';
 import { parseSnapshot } from './domain/forecastReport.ts';
+import { cleanPolicy } from './domain/policy.ts';
 import { createJira, JiraError } from './jira/client.ts';
 import { cleanSite, parseAccountId, sameName } from './jira/mappers.ts';
 import * as SW from './sprintWork.ts';
@@ -184,6 +185,9 @@ async function settings(app: TinyApp) {
         .sort((a, b) => (a.autoTeam ?? '').localeCompare(b.autoTeam ?? '') || a.name.localeCompare(b.name));
     })(),
     digest: repo.getSetting<DigestSetting>('digest', DIGEST_DEFAULT),
+    longLeavePolicy: Q.longLeavePolicy(),
+    // head count per team, so Settings can show each team's slots
+    teamHeadcount: repo.people().reduce<Record<string, number>>((m, p) => { m[p.team] = (m[p.team] ?? 0) + 1; return m; }, {}),
     hasSlackWebhook: !!(await getSlackWebhook(app)),
   };
 }
@@ -247,6 +251,7 @@ export const api: Record<string, TinyApiHandler> = {
   getDashboard: async ({ filters }: { filters: Partial<Filters> }) => { await whenReady(); return Q.dashboard(filters); },
   getYearSummary: async ({ filters, year }: { filters: Partial<Filters>; year: number }) => { await whenReady(); return Q.year(filters, Number(year)); },
   getLongLeave: async ({ filters, year }: { filters: Partial<Filters>; year: number }) => { await whenReady(); return Q.longLeave(filters, Number(year)); },
+  getLongLeaveCoverage: async ({ filters }: { filters: Partial<Filters> }) => { await whenReady(); return Q.longLeaveCoverage(filters); },
   // ---- writes to BambooHR (the only ones) -----------------------------------
   /** approve one draft (requested) leave request. Only for people in my
    *  reporting line, only from "requested"; BambooHR itself decides whether
@@ -275,6 +280,9 @@ export const api: Record<string, TinyApiHandler> = {
     app.push('data-changed');
     return { ok: true };
   },
+
+  /** approving this draft would break its team's long-leave policy? (null = no long leave / fine to ask plainly) */
+  checkLongLeavePolicy: async ({ id }: { id: string }) => { await whenReady(); return Q.policyCheck(String(id ?? '')); },
 
   getQuarterCapacity: async ({ filters, year, q }: { filters: Partial<Filters>; year: number; q: number }) => {
     await whenReady(); return Q.quarterCapacity(filters, Number(year), Number(q));
@@ -519,6 +527,7 @@ export const api: Record<string, TinyApiHandler> = {
         hour: Math.max(0, Math.min(23, Number(s.digest.hour ?? cur.hour) | 0)),
       });
     }
+    if (s.longLeavePolicy && typeof s.longLeavePolicy === 'object') repo.setSetting('longLeavePolicy', cleanPolicy(s.longLeavePolicy));
     if (s.slackWebhook !== undefined) {
       const url = String(s.slackWebhook || '').trim();
       if (url && !/^https:\/\/hooks\.slack\.com\//.test(url)) throw new Error('Slack webhook URLs start with https://hooks.slack.com/');

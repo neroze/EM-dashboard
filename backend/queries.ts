@@ -1,6 +1,6 @@
 // Read side: everything the views show, built from the SQLite cache only.
 import * as repo from './db/repo.ts';
-import { capacityByTeam, teamLoad, type CapDay, type OverlapDay, type TeamCapacity } from './domain/capacity.ts';
+import { capacityByTeam, teamLoad, workingDays, type CapDay, type OverlapDay, type TeamCapacity } from './domain/capacity.ts';
 import { sprintScope, type SprintChange } from './domain/sprintScope.ts';
 import { buildDashboard, dashRanges, isWfhType, pickSprints, wfhConflicts, WFH_CONFLICT_WEEKS, yearSummary } from './domain/dashboard.ts';
 import { baselineOf, closedOutByEpic, schedulable, SPRINT_SCHEDULABLE_DAYS, closeWithEpics, evaluateProject, quarterTotals, leaveDates, mapSprint, matchPerson, sprintBreakdown, windowDays, withCalendarDates, type DayFn, type PersonResult } from './domain/projectHealth.ts';
@@ -8,7 +8,8 @@ import { allocation } from './domain/allocation.ts';
 import { buildReport, isCancelled, sprintLabel, type EngineerCapacity, type ReportSprint, type Snapshot } from './domain/forecastReport.ts';
 import type { Project } from './projects.ts';
 import { SPRINT_WORK_ID, SPRINT_WORK_NAME, type SprintWork } from './sprintWork.ts';
-import { countsAsLongLeave, findRuns, longLeaveYear } from './domain/longleave.ts';
+import { countsAsLongLeave, findRuns, fiscalYear, longLeaveCoverage as coverage, longLeaveYear, type LeaveRun } from './domain/longleave.ts';
+import { checkApproval, cleanPolicy, policyUse, POLICY_DEFAULT, reserveDays, spreadReserve, type LongLeavePolicy, type TeamPolicyUse } from './domain/policy.ts';
 import { addDays, addMonths, diffDays, eachDay, isDate, isWeekend, maxDate, minDate, today } from './domain/dates.ts';
 import { appStatus, bambooStatusesFor, DEFAULT_STATUSES, isActive } from './domain/status.ts';
 import type { AppStatus, Filters, Holiday, LeaveRecord } from './domain/types.ts';
@@ -230,15 +231,51 @@ export function quarterCapacity(fIn: Partial<Filters>, year: number, q: number) 
     const mFrom = addMonths(from, i), mTo = addDays(addMonths(from, i + 1), -1);
     return { month: mFrom.slice(0, 7), from: mFrom, to: mTo, teams: capacityByTeam(people, days, mFrom, mTo, hol) };
   });
+
+  // long-leave policy: hold back days for each team's open slots. Only for
+  // whole teams — a people / location filter shows booked leave only.
+  const policy = longLeavePolicy();
+  const whole = !f.people?.length && !f.locations?.length;
+  const use = new Map<string, TeamPolicyUse>();
+  const held = new Map<string, { reserve: number; reserveIfDrafts: number; months: { reserve: number; reserveIfDrafts: number }[] }>();
+  if (policy.enabled && whole && teams.length) {
+    const runs = leaveRuns(addDays(from, -45), addDays(to, 45), { teams: teams.map((x) => x.team), people: [], locations: [] });
+    for (const u of policyUse(runs, teams.map((x) => ({ team: x.team, headcount: x.headcount })), from, to, policy)) use.set(u.team, u);
+    const restFrom = t > from ? addDays(t, 1) : from; // today itself is already decided
+    for (const x of teams) {
+      const u = use.get(x.team)!;
+      const mine = people.filter((p) => p.team === x.team);
+      const per = (a: string, b: string) => (a > b ? 0 : mine.reduce((s, p) => s + workingDays(a, b, p.location, hol), 0));
+      const restMonths = perMonth.map((m) => per(maxDate(m.from, restFrom), m.to));
+      const restPerPerson = mine.length ? restMonths.reduce((a, v) => a + v, 0) / mine.length : 0;
+      const reserve = reserveDays(u.open, policy.slotDays, restPerPerson);
+      const reserveIfDrafts = reserveDays(u.openIfDrafts, policy.slotDays, restPerPerson);
+      const a = spreadReserve(reserve, restMonths), b = spreadReserve(reserveIfDrafts, restMonths);
+      held.set(x.team, { reserve, reserveIfDrafts, months: a.map((v, i) => ({ reserve: v, reserveIfDrafts: b[i] })) });
+    }
+  }
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  const heldSum = (pick: (h: { reserve: number; reserveIfDrafts: number; months: { reserve: number; reserveIfDrafts: number }[] }) => { reserve: number; reserveIfDrafts: number }) => {
+    let reserve = 0, reserveIfDrafts = 0;
+    for (const h of held.values()) { const v = pick(h); reserve += v.reserve; reserveIfDrafts += v.reserveIfDrafts; }
+    return { reserve: r2(reserve), reserveIfDrafts: r2(reserveIfDrafts) };
+  };
+  const none = { reserve: 0, reserveIfDrafts: 0 };
   return {
     year: yr, q: qq, from, to, today: t,
-    total: capTotals(teams),
-    months: perMonth.map(({ teams: mt, ...m }) => ({ ...m, ...capTotals(mt) })),
-    // per team: its quarter totals + the same three months
-    teams: teams.map((x) => ({
-      team: x.team, ...capTotals([x]),
-      months: perMonth.map(({ teams: mt, ...m }) => ({ ...m, ...capTotals(mt.filter((y) => y.team === x.team)) })),
-    })),
+    policy: policy.enabled ? { slotDays: policy.slotDays, peoplePerSlot: policy.peoplePerSlot, applied: whole } : null,
+    total: { ...capTotals(teams), ...heldSum((h) => h) },
+    months: perMonth.map(({ teams: mt, ...m }, i) => ({ ...m, ...capTotals(mt), ...heldSum((h) => h.months[i]) })),
+    // per team: its quarter totals + the same three months + its policy use
+    teams: teams.map((x) => {
+      const h = held.get(x.team);
+      const u = use.get(x.team);
+      return {
+        team: x.team, ...capTotals([x]), ...(h ? { reserve: h.reserve, reserveIfDrafts: h.reserveIfDrafts } : none),
+        policy: u ? { slots: u.slots, used: u.used, pending: u.pending, open: u.open, over: u.over, overIfDrafts: u.overIfDrafts } : null,
+        months: perMonth.map(({ teams: mt, ...m }, i) => ({ ...m, ...capTotals(mt.filter((y) => y.team === x.team)), ...(h ? h.months[i] : none) })),
+      };
+    }),
   };
 }
 
@@ -318,9 +355,23 @@ export function longLeave(fIn: Partial<Filters>, y: number) {
   const t = today();
   const yr = Number.isInteger(y) && y > 1990 && y < 2200 ? y : Number(t.slice(0, 4));
   // a margin either side so runs crossing New Year are measured whole
-  const from = addDays(`${yr}-01-01`, -45), to = addDays(`${yr}-12-31`, 45);
-  // scheduled leave only: work from home, sick and substitute leave (and
-  // their days) never reach the runs
+  const runs = leaveRuns(addDays(`${yr}-01-01`, -45), addDays(`${yr}-12-31`, 45), f);
+  return longLeaveYear(yr, t, runs, repo.earliestDay());
+}
+
+/** who has / hasn't had long leave in the current fiscal year (March → February) */
+export function longLeaveCoverage(fIn: Partial<Filters>) {
+  const f = normalize(fIn);
+  const t = today();
+  const fy = fiscalYear(t);
+  const runs = leaveRuns(addDays(fy.from, -45), addDays(fy.to, 45), f);
+  return coverage(repo.people(f), runs, t, fy);
+}
+
+/** long / mini leave runs touching [from, to] (measure with a margin: a run
+ *  is only whole if the window covers it). Scheduled leave only: work from
+ *  home, sick and substitute leave (and their days) never reach the runs. */
+function leaveRuns(from: string, to: string, f: Pick<Filters, 'teams' | 'people' | 'locations'>): LeaveRun[] {
   const recs = repo.requests({ from, to, statuses: ['planned', 'draft'], teams: f.teams, people: f.people, locations: f.locations })
     .filter((x) => countsAsLongLeave(x.typeName))
     .map((x) => ({
@@ -330,8 +381,22 @@ export function longLeave(fIn: Partial<Filters>, y: number) {
   const loc = new Map(repo.people().map((p) => [p.id, p.location]));
   const hol = holidayIndex(repo.holidays(from, to));
   const days = repo.days(from, to, ['approved', 'requested']).filter((d) => countsAsLongLeave(d.typeName));
-  const runs = findRuns(recs, days, (d, emp) => hol(d, loc.get(emp) ?? ''));
-  return longLeaveYear(yr, t, runs, repo.earliestDay());
+  return findRuns(recs, days, (d, emp) => hol(d, loc.get(emp) ?? ''));
+}
+
+export const longLeavePolicy = (): LongLeavePolicy => cleanPolicy(repo.getSetting('longLeavePolicy', POLICY_DEFAULT));
+
+/** would approving this draft break its team's long-leave policy? */
+export function policyCheck(requestId: string) {
+  const p = longLeavePolicy();
+  if (!p.enabled) return null;
+  const req = repo.requests({ from: '1900-01-01', to: '2999-12-31', statuses: ['draft'], people: [], teams: [], locations: [] }).find((r) => r.id === requestId);
+  if (!req) return null;
+  // whole quarters either side of the request, with a margin for runs crossing their edges
+  const qStart = (d: string) => `${d.slice(0, 4)}-${String(Math.floor((Number(d.slice(5, 7)) - 1) / 3) * 3 + 1).padStart(2, '0')}-01`;
+  const from = addDays(qStart(addDays(req.startDate, -45)), -45), to = addDays(addMonths(qStart(addDays(req.endDate, 45)), 3), 45);
+  const runs = leaveRuns(from, to, { teams: [req.team], people: [], locations: [] });
+  return checkApproval(requestId, runs, repo.people({ teams: [req.team] }).length, p);
 }
 
 /** one entry per sprint name (both boards share dates) */

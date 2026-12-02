@@ -6,7 +6,7 @@ import { CopyButton } from '../components/CopyButton.tsx';
 import { Sortable } from '../components/Sortable.tsx';
 import { autoLayout, resetLayouts } from '../state/layout.ts';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
-import { api, type CapTotals, type QuarterCapacity } from '../api.ts';
+import { api, type CapTotals, type QuarterCapacity, type TeamPolicy } from '../api.ts';
 import { openInBamboo } from '../bamboo-link.ts';
 import { fmtDay, fmtRange, fmtShort, pct, sprintName } from '../format.ts';
 import type { CapacityPeriod, UiFilters } from '../types.ts';
@@ -39,6 +39,7 @@ function QuarterPanel({ filters, version }: { filters: UiFilters; version: numbe
   const t = data.total;
   const teams = [...data.teams].sort((a, b) => order(a.team) - order(b.team) || a.team.localeCompare(b.team));
   const isNow = data.today >= data.from && data.today <= data.to;
+  const held = (t.reserve ?? 0) > 0 || teams.some((x) => x.policy);
   return (
     <section className="q-cap" aria-label="Quarter capacity" data-copy>
       <div className="q-cap-head">
@@ -52,13 +53,16 @@ function QuarterPanel({ filters, version }: { filters: UiFilters; version: numbe
       <div className="q-tt" role="table" aria-label={`Capacity by team, Q${data.q} ${data.year}`}>
         <div className="q-tt-row q-tt-h" role="row">
           <span role="columnheader">Team</span>
-          <span role="columnheader">Quarter · available after leave</span>
+          <span role="columnheader">{held ? 'Quarter · projected after leave + long-leave policy' : 'Quarter · available after leave'}</span>
           {data.months.map((m) => {
             const cur = data.today.slice(0, 7) === m.month;
             return <span key={m.month} role="columnheader" className={'q-tt-m' + (cur ? ' cur' : '')}>{MONTHS[Number(m.month.slice(5, 7)) - 1]}</span>;
           })}
         </div>
-        {teams.map((x) => <QuarterRow key={x.team} label={<TeamTag name={x.team} />} t={x} months={x.months} today={data.today} />)}
+        {teams.map((x) => (
+          <QuarterRow key={x.team} t={x} months={x.months} today={data.today}
+            label={<><TeamTag name={x.team} />{x.policy && data.policy && <PolicyBadge p={x.policy} team={x.team} slotDays={data.policy.slotDays} />}</>} />
+        ))}
         {teams.length !== 1 && (
           <QuarterRow total label={<b>All teams</b>} t={t} months={data.months} today={data.today} />
         )}
@@ -66,32 +70,49 @@ function QuarterPanel({ filters, version }: { filters: UiFilters; version: numbe
       <div className="q-legend small">
         <span><i className="sw-cap avail" />Free even if drafts approved</span>
         <span><i className="sw-cap draft" />Draft leave</span>
+        {held && <span><i className="sw-cap reserve" />Held for long leave not booked yet</span>}
         <span><i className="sw-cap planned" />Approved leave</span>
         <span className="wfh-text">WFH counts as available</span>
       </div>
+      {data.policy && (
+        <div className="q-policy muted small">
+          {data.policy.applied
+            ? <>Team policy: 1 long leave (10+ working days) per {data.policy.peoplePerSlot} people per quarter, counted in the quarter it starts.
+              Each slot not yet taken by approved leave holds back {data.policy.slotDays} working days (at most what is left of the quarter). Change it in Settings.</>
+            : <>Long-leave policy not applied: it plans for whole teams, and a people or location filter is on.</>}
+        </div>
+      )}
     </section>
   );
 }
 
 /** one team (or the total) in the quarter table: the quarter, then each month */
 function QuarterRow({ label, t, months, today, total }: { label: ReactNode; t: CapTotals; months: (CapTotals & { month: string })[]; today: string; total?: boolean }) {
+  const res = t.reserve ?? 0;
+  const proj = proj1(t);
   return (
     <div className={'q-tt-row' + (total ? ' q-tt-total' : '')} role="row">
       <span className="q-tt-team" role="cell">{label}<small className="muted">{t.headcount} {t.headcount === 1 ? 'person' : 'people'}</small></span>
       <span className="q-tt-q" role="cell"
-        title={`${n(t.available)} of ${n(t.working)} working days available after approved leave; ${n(t.ifDrafts)} if all drafts are approved. Approved leave ${n(t.plannedOut)} d, draft ${n(t.draftOut)} d, WFH ${n(t.wfh)} d.`}>
-        <span className="q-tt-v">{n(t.available)}<small> / {n(t.working)} d</small>
-          <b className="q-tt-pct">{t.working ? pct(t.available / t.working) : '—'}</b></span>
+        title={`${n(t.available)} of ${n(t.working)} working days available after approved leave`
+          + (res ? `; ${n(proj)} projected once ${n(res)} d are held for long leave the policy allows but nobody has booked yet` : '')
+          + `; ${n(projIfDrafts(t))} if all drafts are approved. Approved leave ${n(t.plannedOut)} d, draft ${n(t.draftOut)} d, WFH ${n(t.wfh)} d.`}>
+        <span className="q-tt-v">{n(proj)}<small> / {n(t.working)} d</small>
+          <b className="q-tt-pct">{t.working ? pct(proj / t.working) : '—'}</b></span>
         <CapBar t={t} thin={!total} />
-        <small className="muted">{n(t.ifDrafts)} if drafts approved · leave {n(t.plannedOut)}{t.draftOut ? ` + ${n(t.draftOut)} draft` : ''}</small>
+        <small className="muted">
+          {res ? <>{n(t.available)} booked − <span className="reserve-text">{n(res)} held for long leave</span> · </> : null}
+          {n(projIfDrafts(t))} if drafts approved · leave {n(t.plannedOut)}{t.draftOut ? ` + ${n(t.draftOut)} draft` : ''}
+        </small>
       </span>
       {months.map((m) => {
         const cur = today.slice(0, 7) === m.month;
         return (
           <span key={m.month} className={'q-tt-m' + (cur ? ' cur' : '')} role="cell"
-            title={`${MONTHS[Number(m.month.slice(5, 7)) - 1]}: ${n(m.available)} of ${n(m.working)} working days available (${n(m.ifDrafts)} if drafts approved)`}>
+            title={`${MONTHS[Number(m.month.slice(5, 7)) - 1]}: ${n(proj1(m))} of ${n(m.working)} working days available`
+              + (m.reserve ? ` (${n(m.available)} booked − ${n(m.reserve)} held for long leave)` : '') + ` · ${n(projIfDrafts(m))} if drafts approved`}>
             <i className="q-tt-ml">{MONTHS[Number(m.month.slice(5, 7)) - 1].slice(0, 3)}</i>
-            <span className="q-tt-mv">{n(m.available)}<small> / {n(m.working)}</small></span>
+            <span className="q-tt-mv">{n(proj1(m))}<small> / {n(m.working)}</small></span>
             <CapBar t={m} thin />
           </span>
         );
@@ -100,17 +121,37 @@ function QuarterRow({ label, t, months, today, total }: { label: ReactNode; t: C
   );
 }
 
-/** working days split: available | approved leave | draft leave */
+/** projected = available after approved leave, minus the long-leave policy's held days */
+const proj1 = (t: CapTotals) => Math.round((t.available - (t.reserve ?? 0)) * 100) / 100;
+const projIfDrafts = (t: CapTotals) => Math.round((t.ifDrafts - (t.reserveIfDrafts ?? 0)) * 100) / 100;
+
+/** working days split: free | draft leave | held for long leave | approved leave */
 function CapBar({ t, thin }: { t: CapTotals; thin?: boolean }) {
   if (!t.working) return null;
+  const res = t.reserve ?? 0;
   const w = (v: number) => `${Math.max(0, (v / t.working) * 100)}%`;
   return (
     <div className={'cap-split' + (thin ? ' thin' : '')} role="img"
-      aria-label={`${n(t.available)} available, ${n(t.plannedOut)} approved leave, ${n(t.draftOut)} draft leave`}>
-      <span className="avail" style={{ width: w(t.available - t.draftOut) }} />
+      aria-label={`${n(proj1(t))} available, ${n(t.plannedOut)} approved leave, ${n(t.draftOut)} draft leave${res ? `, ${n(res)} held for long leave` : ''}`}>
+      <span className="avail" style={{ width: w(t.available - res - t.draftOut) }} />
       <span className="draft" style={{ width: w(t.draftOut) }} />
+      {res > 0 && <span className="reserve" style={{ width: w(res) }} />}
       <span className="planned" style={{ width: w(t.plannedOut) }} />
     </div>
+  );
+}
+
+/** a team's long-leave slots this quarter: "Long leave 3/4 · 1 draft", red when over */
+function PolicyBadge({ p, team, slotDays }: { p: TeamPolicy; team: string; slotDays: number }) {
+  const cls = p.over ? ' over' : p.overIfDrafts ? ' warn' : p.used >= p.slots ? ' full' : '';
+  const title = `${team} may have ${p.slots} long leave${p.slots === 1 ? '' : 's'} (10+ working days) this quarter. `
+    + `${p.used} approved${p.pending ? `, ${p.pending} still draft` : ''}. `
+    + (p.over ? `Over the policy by ${p.used - p.slots}.` : p.overIfDrafts ? `Approving every draft would go over the policy.`
+      : p.open ? `${p.open} open slot${p.open === 1 ? '' : 's'}: ${slotDays} days each are held back in the projection.` : 'All slots taken: nothing extra is held back.');
+  return (
+    <span className={'pol-badge' + cls} title={title}>
+      {p.over ? '⚠ ' : ''}Long leave {p.used}/{p.slots}{p.pending ? <span className="pol-d"> +{p.pending} draft</span> : null}
+    </span>
   );
 }
 

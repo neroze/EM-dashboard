@@ -20,6 +20,30 @@ export function fmtRange(a: string, b: string) {
   return a === b ? fmtDay(a) : `${fmtShort(a)} – ${fmtShort(b)}`;
 }
 
+/** a compact date span in the user's locale: "12 Nov", "12–14 Nov", "28 Nov – 2 Dec" */
+export function fmtSpan(a: string, b: string) {
+  if (a === b) return fmtShort(a);
+  try { return shortFmt.formatRange(utc(a), utc(b)); } catch { return `${fmtShort(a)} – ${fmtShort(b)}`; }
+}
+
+/** sorted days as runs: consecutive weekdays join (a weekend inside doesn't break a run) */
+export function dayRunPairs(days: string[]): [string, string][] {
+  const nextWeekday = (d: string) => {
+    let t = Date.parse(d + 'T00:00:00Z');
+    do t += 86400000; while (new Date(t).getUTCDay() % 6 === 0); // skip Sat (6) and Sun (0)
+    return new Date(t).toISOString().slice(0, 10);
+  };
+  const runs: [string, string][] = [];
+  for (const d of days) {
+    const last = runs[runs.length - 1];
+    if (last && d <= nextWeekday(last[1])) { if (d > last[1]) last[1] = d; } else runs.push([d, d]);
+  }
+  return runs;
+}
+
+/** sorted days as compact spans: "3–5 Nov, 12 Nov" */
+export const fmtDayRuns = (days: string[]) => dayRunPairs(days).map(([a, b]) => fmtSpan(a, b)).join(', ');
+
 export function fmtDays(n: number) {
   return n === 0.5 ? '½ day' : `${+n.toFixed(2)} ${n === 1 ? 'day' : 'days'}`;
 }

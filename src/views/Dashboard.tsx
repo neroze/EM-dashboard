@@ -7,7 +7,9 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { openInBamboo } from '../bamboo-link.ts';
 import { approveLeave } from '../approve.ts';
-import { fmtDay, fmtDays, fmtMonth, fmtRange, fmtShort, sprintName, STATUS_LABEL } from '../format.ts';
+import { dayRunPairs, fmtDay, fmtDayRuns, fmtDays, fmtMonth, fmtRange, fmtShort, fmtSpan, sprintName, STATUS_LABEL } from '../format.ts';
+
+const shortDays = (n: number) => fmtDays(n).replace(' days', 'd').replace(' day', 'd');
 import { Sortable } from '../components/Sortable.tsx';
 import { CopyButton } from '../components/CopyButton.tsx';
 import { copyTable } from '../copy.ts';
@@ -197,7 +199,7 @@ function PeriodWidget({ title, range, p, statuses, clash }: { title: string; ran
         </>
       )}>
       <TeamFlow counts rows={mode === 'rows'} people={items.map((i) => ({
-        key: i.id, name: i.person, team: i.team, status: i.status, suffix: fmtDays(i.days).replace(' days', 'd').replace(' day', 'd'),
+        key: i.id, name: i.person, team: i.team, status: i.status, suffix: `${shortDays(i.days)} · ${fmtSpan(i.startDate, i.endDate)}`, value: shortDays(i.days),
         ...clashProps(clash(i, p.from, p.to), openClash),
         title: `${i.person} · ${i.team}\n${i.typeName} · ${fmtRange(i.startDate, i.endDate)} · ${fmtDays(i.days)}\n${STATUS_LABEL[i.status]}`,
         detail: <><span className="sd-type"><i className="type-sq" style={{ '--tc': color(i.typeName) } as React.CSSProperties} />{i.typeName}</span>
@@ -305,11 +307,12 @@ function RankWidget({ title, range, rows }: { title: string; range: string; rows
           meter: maxDays ? r.days / maxDays : 0, meterColor: swatch(i),
           value: <>{n2(r.days)} d<span className="muted"> · {r.requests} req</span></>,
           key: r.employeeId, name: r.person, team: r.team, status: r.draft && r.draft >= r.days ? 'draft' : r.draft ? 'mixed' : 'planned',
-          suffix: `${n2(r.days)}d`,
+          suffix: `${n2(r.days)}d` + (r.dates?.length ? ` · ${fmtDayRuns(r.dates)}` : ''),
           lead: <><span className="sd-lead">{i + 1}</span><i className="sw-sq" style={{ background: swatch(i) }} /></>,
           detail: <>{Object.keys(r.byType).map((t) => <span key={t} className="sd-type"><i className="type-sq" style={{ '--tc': color(t) } as React.CSSProperties} />{t}</span>)}
+            {r.dates?.length ? <span className="sd-when">{fmtDayRuns(r.dates)}</span> : null}
             {mode !== 'rows' && <span>{r.requests} {r.requests === 1 ? 'request' : 'requests'}</span>}</>,
-          title: `${r.person} · ${r.team}\n` + Object.entries(r.byType).map(([t, v]) => `${t}: ${fmtDays(v)}`).join('\n') + (r.draft ? `\n(${fmtDays(r.draft)} still draft)` : ''),
+          title: `${r.person} · ${r.team}\n` + (r.dates?.length ? fmtDayRuns(r.dates) + '\n' : '') + Object.entries(r.byType).map(([t, v]) => `${t}: ${fmtDays(v)}`).join('\n') + (r.draft ? `\n(${fmtDays(r.draft)} still draft)` : ''),
         };
       })} meta={(_t, list) => <span className="muted small">· {fmtDays(n2(list.reduce((a, p) => a + (rows.find((r) => r.employeeId === p.key)?.days ?? 0), 0)))}</span>} />
       {!rows.length && <div className="w-empty">Nobody this month.</div>}
@@ -388,10 +391,10 @@ function SprintPeople({ people, rows }: { people: SprintLeave['people']; rows?: 
 function sprintPerson(p: SprintLeave['people'][number], color: (t: string) => string): FlowPerson {
   return {
     key: p.employeeId, name: p.person, team: p.team, status: p.draft && !p.planned ? 'draft' : p.draft ? 'mixed' : 'planned',
-    suffix: `${n2(p.days)}d`,
+    suffix: `${n2(p.days)}d · ${fmtDayRuns(p.dates ?? [p.first, p.last])}`, value: `${n2(p.days)}d`,
     detail: <>{p.types.map((t) => <span key={t} className="sd-type"><i className="type-sq" style={{ '--tc': color(t) } as React.CSSProperties} />{t}</span>)}
-      <span className="sd-when">{p.first === p.last ? fmtShort(p.first) : `${fmtShort(p.first)}–${fmtShort(p.last)}`}</span></>,
-    title: `${p.person} · ${p.team}\n${p.types.join(', ')}\n${p.first === p.last ? fmtDay(p.first) : `${fmtDay(p.first)} – ${fmtDay(p.last)}`} · ${fmtDays(p.days)}` + (p.draft ? `\n${fmtDays(p.draft)} still draft` : ''),
+      <span className="sd-when">{fmtDayRuns(p.dates ?? [p.first, p.last])}</span></>,
+    title: `${p.person} · ${p.team}\n${p.types.join(', ')}\n${fmtDayRuns(p.dates ?? [p.first, p.last])} · ${fmtDays(p.days)}` + (p.draft ? `\n${fmtDays(p.draft)} still draft` : ''),
     actions: p.requests[0]?.url ? <button type="button" className="link small" title="Open in BambooHR" onClick={() => openInBamboo(p.requests[0].url!)}>↗</button> : undefined,
   };
 }
@@ -424,17 +427,7 @@ function SprintWidget({ sp }: { sp: SprintLeave }) {
 
 /** the clash days as ranges: consecutive weekdays join ("Mon 23 – Wed 25"), comma-separated */
 function dayRuns(days: string[]): string {
-  const nextWeekday = (d: string) => {
-    let t = Date.parse(d + 'T00:00:00Z');
-    do t += 86400000; while (new Date(t).getUTCDay() % 6 === 0); // skip Sat (6) and Sun (0)
-    return new Date(t).toISOString().slice(0, 10);
-  };
-  const runs: [string, string][] = [];
-  for (const d of days) {
-    const last = runs[runs.length - 1];
-    if (last && nextWeekday(last[1]) === d) last[1] = d; else runs.push([d, d]);
-  }
-  return runs.map(([a, b]) => fmtRange(a, b)).join(', ');
+  return dayRunPairs(days).map(([a, b]) => fmtRange(a, b)).join(', ');
 }
 
 /** leave applied for on days whose WFH is already approved: the WFH needs
@@ -575,7 +568,7 @@ function WeekWidget({ title, p, today, clash }: { title: string; p: DashPeriod; 
   const live = p.items.filter((i) => i.status !== 'denied');
   const person = (i: DashItem): FlowPerson => ({
     key: i.id, name: i.person, team: i.team, status: i.status,
-    suffix: fmtDays(i.days).replace(' days', 'd').replace(' day', 'd'),
+    suffix: `${shortDays(i.days)} · ${fmtSpan(i.startDate, i.endDate)}`, value: shortDays(i.days),
     ...clashProps(clash(i, p.from, p.to), openClash),
     title: `${i.person} · ${i.team}\n${i.typeName} · ${fmtRange(i.startDate, i.endDate)} · ${fmtDays(i.days)} this week\n${STATUS_LABEL[i.status]}`,
     detail: <><span className="sd-type"><i className="type-sq" style={{ '--tc': color(i.typeName) } as React.CSSProperties} />{i.typeName}</span>
