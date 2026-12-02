@@ -317,6 +317,8 @@ export default function App() {
           title={(sideCollapsed ? 'Show' : 'Hide') + ' filters (⌘B)'} aria-label="Toggle filters"><span aria-hidden="true">⫶</span><span className="lbl"> Filters</span></button>
       </header>
 
+      <SyncErrorPopup bamboo={status.syncing ? null : status.lastError} jira={status.syncing ? [] : status.jira.errors}
+        lastGood={status.lastSyncAt} onRetry={syncNow} onSettings={() => setSheet('settings')} />
       {status.lastError && (
         <div className="banner">
           Sync failed: {status.lastError}. Showing cached data from {status.lastSyncAt ? `the last good sync, ${fmtAgo(status.lastSyncAt)}` : 'no successful sync yet'}.
@@ -381,5 +383,49 @@ export default function App() {
       {addTeamSheet}
     </div>
     </TeamColorProvider>
+  );
+}
+
+/** a sync problem (BambooHR or Jira) as a popup — once per distinct error, so
+ *  the 15-minute background sync doesn't nag; the banner stays as the reminder */
+function SyncErrorPopup({ bamboo, jira, lastGood, onRetry, onSettings }: {
+  bamboo: string | null; jira: string[]; lastGood: string | null; onRetry: () => void; onSettings: () => void;
+}) {
+  const key = JSON.stringify([bamboo, jira]);
+  const [seen, setSeen] = useState<string | null>(null);
+  const open = (!!bamboo || jira.length > 0) && seen !== key;
+  const close = () => setSeen(key);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setSeen(key); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, key]);
+  if (!open) return null;
+  return (
+    <div className="sheet-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}>
+      <div className="sheet sync-err" role="alertdialog" aria-modal="true" aria-labelledby="sync-err-title">
+        <div className="sheet-head"><h2 id="sync-err-title"><span aria-hidden="true">⚠</span> Sync problem</h2></div>
+        {bamboo && (
+          <section>
+            <h3>BambooHR</h3>
+            <ul className="sync-err-list">{bamboo.split(' · ').map((m) => <li key={m}>{m}</li>)}</ul>
+            <p className="muted small">Showing leave from {lastGood ? `the last good sync, ${fmtAgo(lastGood)}` : 'no successful sync yet'}.</p>
+          </section>
+        )}
+        {jira.length > 0 && (
+          <section>
+            <h3>Jira</h3>
+            <ul className="sync-err-list">{jira.map((m) => <li key={m}>{m}</li>)}</ul>
+            <p className="muted small">Showing the last pulled Jira data for these.</p>
+          </section>
+        )}
+        <div className="sync-err-act">
+          <button type="button" className="primary" onClick={() => { close(); onRetry(); }} autoFocus>Retry sync</button>
+          <button type="button" onClick={() => { close(); onSettings(); }}>Open Settings</button>
+          <button type="button" className="link" onClick={close}>Dismiss</button>
+        </div>
+      </div>
+    </div>
   );
 }

@@ -8,7 +8,7 @@ import { SprintNow } from '../components/SprintNow.tsx';
 import { PersonProjects, PersonProjectsLine } from '../components/PersonProjects.tsx';
 import type { SprintScopeData } from '../api.ts';
 import { liveSprint } from '../burn.ts';
-import { fmtRange, fmtShort, leaveRanges, sprintName } from '../format.ts';
+import { fmtRange, fmtShort, leaveRanges, sprintName, jiraProjectKey } from '../format.ts';
 import { Select } from '../components/Select.tsx';
 import { CopyButton } from '../components/CopyButton.tsx';
 import { copyList, type Item } from '../copy.ts';
@@ -23,6 +23,18 @@ const WORD = { green: 'Fits', amber: 'Full', red: 'Over capacity' } as const;
 const bandOf = (load: number | null): BandName => (load === null || load > 1 ? 'red' : load > 0.8 ? 'amber' : 'green');
 const SLOTS = 5; // epic colours; a person's 6th+ epic folds into "Other"
 const ALL = '__all';
+
+/** a person's epics grouped by Jira project — the ticket prefix (LP-12 → LP).
+ *  Any new project gets its own group on its own; groups A–Z. */
+function groupByJiraProject(keys: string[]) {
+  const groups = new Map<string, { id: string; epics: string[] }>();
+  for (const k of keys) {
+    const id = jiraProjectKey(k) || 'Other';
+    const g = groups.get(id) ?? { id, epics: [] };
+    g.epics.push(k); groups.set(id, g);
+  }
+  return [...groups.values()].sort((x, y) => x.id.localeCompare(y.id));
+}
 
 /** a cell narrowed to the epics in view (one project, or all) */
 function narrow(c: AllocCell, keep: Set<string> | null): AllocCell {
@@ -332,7 +344,34 @@ export function PeopleView({ version }: { version: number }) {
                       </td>
                     </tr>
                   )}
-                  {isOpen && mine.map((k) => {
+                  {isOpen && groupByJiraProject(mine).flatMap((g) => [
+                    (() => {
+                      const sum = (c: AllocCell) => c.items.filter((i) => g.epics.includes(i.epicKey)).reduce((a, i) => ({ j: a.j + i.jira, r: a.r + i.remaining, o: a.o + i.open, t: a.t + i.tickets }), { j: 0, r: 0, o: 0, t: 0 });
+                      const bl = backlog.filter((i) => g.epics.includes(i.epicKey));
+                      return (
+                        <tr key={'g:' + g.id} className="alloc-group">
+                          <td><b className="mono">{g.id}</b><span className="muted small"> · {g.epics.length} {g.epics.length === 1 ? 'epic' : 'epics'}</span></td>
+                          {shown.map((s) => {
+                            const t = sum(cells[s.i]), c = cells[s.i];
+                            return (
+                              <td key={s.name} className={s.state === 'active' ? 'sprint-active' : ''}>
+                                {t.t ? <>
+                                  <b>{n(t.j)} d</b><span className="muted small"> · {c.available > 0 ? `${Math.round((t.j / c.available) * 100)}% of their days` : 'no days free'}</span>
+                                  <div className="muted small">{n(t.r)} d left · {t.o}/{t.t} open</div>
+                                </> : <span className="muted small">—</span>}
+                              </td>
+                            );
+                          })}
+                          <td className="alloc-total">{(() => {
+                            const j = shown.reduce((a, s) => a + sum(cells[s.i]).j, 0);
+                            const av = shown.reduce((a, s) => a + cells[s.i].available, 0);
+                            return j > 0 ? <><b>{n(j)} d</b><span className="muted small"> · {av > 0 ? `${Math.round((j / av) * 100)}% of their days` : 'no days free'}</span></> : <span className="muted small">—</span>;
+                          })()}</td>
+                          {hasBacklog && <td>{bl.length ? <><b>{n(bl.reduce((a, i) => a + i.remaining, 0))} d</b><div className="muted small">{bl.reduce((a, i) => a + i.open, 0)} open</div></> : <span className="muted small">—</span>}</td>}
+                        </tr>
+                      );
+                    })(),
+                    ...g.epics.map((k) => {
                     const e = epicOf.get(k);
                     const at = (c: AllocCell): AllocItem | undefined => c.items.find((i) => i.epicKey === k);
                     const bl = backlog.find((i) => i.epicKey === k);
@@ -365,7 +404,7 @@ export function PeopleView({ version }: { version: number }) {
                         {hasBacklog && <td>{bl ? <><b>{n(bl.remaining)} d</b><div className="muted small">{bl.open} open</div></> : <span className="muted small">—</span>}</td>}
                       </tr>
                     );
-                  })}
+                  })])}
                 </Fragment>
               );
             })}

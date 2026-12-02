@@ -31,7 +31,7 @@ type Range = MonthRange;
 const norm = normRange;
 const LL_PRESETS = ['fiscal', 'lastfiscal', 'next3', 'next6', 'next12', 'year', 'nextyear'];
 
-const RANGE_KEY = 'longleave:range:v2'; // v2: default became the fiscal year (Mar → Feb)
+const RANGE_KEY = 'longleave:range:v3'; // v3: default is the fiscal year, March → March
 const typesKey = (kind: string) => `longleave:hiddenTypes:${kind}`;
 function loadHidden(kind: string): Set<string> {
   try { const a = JSON.parse(localStorage.getItem(typesKey(kind)) ?? '[]'); return new Set(Array.isArray(a) ? a.map(String) : []); } catch { return new Set(); }
@@ -112,7 +112,7 @@ export function LongLeaveView({ filters, version, typeOrder = [] }: {
           <button type="button" className={'chip planned' + (show.has('planned') ? ' on' : '')} onClick={() => toggle('planned')}><span className="dot planned" /> Approved</button>
           <button type="button" className={'chip draft' + (show.has('draft') ? ' on' : '')} onClick={() => toggle('draft')}><span className="dot draft" /> Planned</button>
         </div>
-        <span className="ll-info" tabIndex={0} title="Only scheduled leave counts: work from home, sick leave and substitute leave are left out, and a day of them breaks a run. Leave is counted in consecutive working days — weekends and holidays don't break a run, and back-to-back scheduled requests join up." aria-label="How leave is counted">i</span>
+        <span className="ll-info" tabIndex={0} title="Scheduled leave (annual, vacation, paternity…) counts; substitute leave next to it counts too, but substitute leave alone never makes a long or mini leave. Work from home and sick leave are left out, and a day of them breaks a run. A person can have more than one long leave in a year. Leave is counted in consecutive working days — weekends and holidays don't break a run, public holidays inside a run count toward its length (9 leave days over Christmas = long leave), and back-to-back scheduled requests join up." aria-label="How leave is counted">i</span>
         <div className="spacer" />
         <button type="button" className="auto-layout" onClick={autoLayout}
             title="Arrange every widget for this window: time order (today → week → month → …), charts wide, rows filled edge to edge">
@@ -156,7 +156,7 @@ function KindSection({ kind, title, rule, data, keep, typeOrder }: {
       <div className="dash-sec-head">
         <span className="dash-chip">{kind === 'long' ? '✈︎' : '☀︎'}</span>
         <h2>{title}</h2>
-        <span className="muted small">{rule} · {data.label} · scheduled leave only</span>
+        <span className="muted small">{rule} · {data.label} · scheduled leave (+ substitute leave next to it)</span>
         <span className="dash-sec-tools"><span className="muted small">Month cards</span><ListModeSwitch mode={cardMode} onChange={setCardMode} /></span>
       </div>
 
@@ -302,7 +302,7 @@ function MonthColumns({ kind, months: allMonths, curMonth, multiYear, typeOrder 
             <span className="sd-when">{shortRange(r.start, r.end)}</span>
             {r.start < m.from && <span className="sd-cont" title={`Started in ${monthName(ym(r.start), true, true)} — shown here for the days in ${monthName(m.month, true, true)}`}>↩ started {monthName(ym(r.start), ym(r.start).slice(0, 4) !== m.month.slice(0, 4))}</span>}
           </>,
-          title: `${r.person} · ${r.team}\n${r.types.join(', ')}\n${fmtDay(r.start)} – ${fmtDay(r.end)} · ${n2(r.days)} working days\n${STATUS_TXT[r.status]}${r.start < m.from ? `\nStarted in ${monthName(ym(r.start), true, true)}; continues into ${monthName(m.month, false, true)}` : ''}`,
+          title: `${r.person} · ${r.team}\n${r.types.join(', ')}\n${fmtDay(r.start)} – ${fmtDay(r.end)} · ${n2(r.days)} days of leave${r.holidays ? ` + ${r.holidays} public holiday${r.holidays === 1 ? '' : 's'}` : ''}\n${STATUS_TXT[r.status]}${r.start < m.from ? `\nStarted in ${monthName(ym(r.start), true, true)}; continues into ${monthName(m.month, false, true)}` : ''}`,
         })),
       }))} empty={<div className="w-empty">{offCount ? 'Nobody with the selected leave types.' : 'Nobody in these months.'}</div>} />
     </div>
@@ -337,7 +337,7 @@ function MonthLabel({ name, current, count }: { name: string; current: boolean; 
 function TeamGroups({ runs, month, rows }: { runs: LeaveRun[]; month?: MonthRuns; today?: string; rows?: boolean }) {
   return <TeamFlow counts rows={rows} people={runs.map((r) => ({
     key: r.id, name: r.person, team: r.team, status: r.status, suffix: `${n2(r.days)}d`,
-    title: `${r.person} · ${r.team}\n${r.types.join(', ')}\n${fmtDay(r.start)} – ${fmtDay(r.end)} · ${n2(r.days)} working days\n${STATUS_TXT[r.status]}`,
+    title: `${r.person} · ${r.team}\n${r.types.join(', ')}\n${fmtDay(r.start)} – ${fmtDay(r.end)} · ${n2(r.days)} days of leave${r.holidays ? ` + ${r.holidays} public holiday${r.holidays === 1 ? '' : 's'}` : ''}\n${STATUS_TXT[r.status]}`,
     detail: <>
       <span>{r.types.join(', ')}</span>
       <span className="sd-when">{shortRange(r.start, r.end)}</span>
@@ -349,57 +349,123 @@ function TeamGroups({ runs, month, rows }: { runs: LeaveRun[]; month?: MonthRuns
   }))} />;
 }
 
-const COVER_TXT = { taken: 'Taken', booked: 'Booked', planned: 'Requested', none: 'No long leave' } as const;
+const withYear = (a: string, b: string, y: string) => shortRange(a, b) + (a.slice(0, 4) !== y || b.slice(0, 4) !== y ? ` ${b.slice(0, 4)}` : '');
 
-/** who hasn't had long leave (10+ working days in a row) in the current fiscal
- *  year, March → end of February. Highlighted: the people with none at all,
- *  then those who have one booked or requested but not started yet. */
-function FiscalCoverage({ c }: { c: LongLeaveCoverage }) {
+/** who hasn't TAKEN long leave (10+ working days in a row) yet in the current
+ *  fiscal year, March → March — one list. People with one already
+ *  scheduled show its dates (approved or still requested); people with none
+ *  this year show any booked for after it; the rest are highlighted. */
+function FiscalCoverage({ c: raw }: { c: LongLeaveCoverage }) {
+  // tolerate a backend that hasn't restarted yet (older payload shape)
+  const c = { ...raw, people: raw.people.map((p) => ({ ...p, taken: p.taken ?? [], upcoming: p.upcoming ?? [], later: p.later ?? null })) };
   const [mode, setMode] = useListMode('ll-fy');
-  const [showWaiting, setShowWaiting] = useState(true);
-  const none = c.people.filter((p) => p.state === 'none');
-  const waiting = c.people.filter((p) => p.state === 'booked' || p.state === 'planned')
-    .sort((a, b) => (a.run?.start ?? '').localeCompare(b.run?.start ?? ''));
+  const notTaken = c.people.filter((p) => p.state !== 'taken');
+  // took one already, and has another scheduled (approved or draft): listed with the rest
+  const again = c.people.filter((p) => p.state === 'taken' && p.upcoming.length > 0);
+  const none = notTaken.filter((p) => p.state === 'none' && !p.later);
+  const scheduled = notTaken.length - none.length + again.length;
+  // nothing scheduled first, then by the scheduled start
+  const startOf = (p: CoveragePerson) => p.upcoming[0]?.start ?? p.run?.start ?? p.later?.start ?? '';
+  const tookIt = c.people.filter((p) => p.state === 'taken').sort((a, b) => b.taken.length - a.taken.length || a.person.localeCompare(b.person));
+  const [showTaken, setShowTaken] = useState(false);
+  const twice = tookIt.filter((p) => p.taken.length + p.upcoming.length > 1).length;
+  const list = [...notTaken, ...again].sort((a, b) => Number(!!startOf(a)) - Number(!!startOf(b)) || startOf(a).localeCompare(startOf(b)) || a.person.localeCompare(b.person));
   const total = c.people.length;
   const fits = c.weekdaysLeft >= 10;
-  const asFlow = (p: CoveragePerson) => ({
-    key: p.employeeId, name: p.person, team: p.team,
-    status: p.state === 'none' ? 'nolong' : p.state === 'planned' ? 'draft' : 'planned',
-    suffix: p.run ? `${n2(p.run.days)}d · ${shortRange(p.run.start, p.run.end)}` : undefined,
-    detail: p.run ? <><span className="sd-when">{shortRange(p.run.start, p.run.end)}</span><span className={p.state === 'planned' ? 'draft-text' : ''}>{COVER_TXT[p.state]}</span></> : <span>none this fiscal year</span>,
-    title: `${p.person} · ${p.team}\n` + (p.run ? `${COVER_TXT[p.state]}: ${fmtDay(p.run.start)} – ${fmtDay(p.run.end)} · ${n2(p.run.days)} working days` : `No long leave in ${c.fy.label}`),
-  });
+  const y = c.today.slice(0, 4);
+  // grouped by status: nothing scheduled → draft → approved → only after the year
+  type G = 'none' | 'draft' | 'approved' | 'later';
+  const groupOf = (p: CoveragePerson): G => {
+    if (p.upcoming.length) return p.upcoming.some((r) => !r.requested) ? 'approved' : 'draft';
+    if (p.state === 'booked') return 'approved';
+    if (p.state === 'planned') return 'draft';
+    return p.later ? 'later' : 'none';
+  };
+  const GROUPS: { key: G; label: string; hint: string }[] = [
+    { key: 'none', label: 'Nothing scheduled', hint: 'no long leave this fiscal year' },
+    { key: 'draft', label: 'Draft', hint: 'requested, waiting for approval' },
+    { key: 'approved', label: 'Approved', hint: 'scheduled, not started yet' },
+    { key: 'later', label: 'Next fiscal year', hint: 'none this year, one booked after it' },
+  ];
+  const groups = GROUPS.map((g) => ({ ...g, people: list.filter((p) => groupOf(p) === g.key) })).filter((g) => g.people.length);
+  const asFlow = (p: CoveragePerson) => (p.state === 'taken' ? takenFlow(p) : notTakenFlow(p));
+  const notTakenFlow = (p: CoveragePerson) => {
+    // every long leave not started yet, approved and draft; else one booked after the year
+    const runs = p.upcoming.length ? p.upcoming.map((r) => ({ ...r, next: false }))
+      : p.run ? [{ ...p.run, requested: p.state === 'planned', next: false }]
+      : p.later ? [{ ...p.later, next: true }] : [];
+    const label = (r: typeof runs[number]) => (r.next ? 'Next fiscal year · ' : '') + (r.requested ? 'Draft' : 'Approved');
+    const hol = (r: typeof runs[number]) => (r.holidays ? ` + ${r.holidays} public ${r.holidays === 1 ? 'holiday' : 'holidays'}` : '');
+    const anyApproved = runs.some((r) => !r.requested && !r.next);
+    const days = runs.reduce((a, r) => a + r.days, 0);
+    return {
+      key: p.employeeId, name: p.person, team: p.team,
+      status: !runs.length ? 'nolong' : runs[0].next ? 'nolong-later' : anyApproved ? (runs.some((r) => r.requested) ? 'mixed' : 'planned') : 'draft',
+      suffix: runs.length ? `${n2(days)}d` : undefined, // the dates are on the detail line
+      value: runs.length ? `${n2(days)}d` : '—',
+      detail: runs.length
+        ? <>{runs.map((r) => (
+            <span key={r.start} className="ll-fy-run"><span className={r.requested ? 'draft-text' : ''}>{label(r)}</span> <span className="sd-when">{withYear(r.start, r.end, y)}</span>{r.holidays > 0 && <span className="muted"> · +{r.holidays} hol</span>}</span>
+          ))}</>
+        : <span className="warn-text">No long leave scheduled</span>,
+      title: `${p.person} · ${p.team}\n` + (runs.length
+        ? runs.map((r) => `${label(r)}: ${fmtDay(r.start)} – ${fmtDay(r.end)} · ${n2(r.days)} days of leave${hol(r)}`).join('\n')
+        : `No long leave scheduled in ${c.fy.label}`),
+    };
+  };
+  const takenFlow = (p: CoveragePerson) => {
+    const all = [...p.taken.map((r) => ({ ...r, requested: false, done: true })), ...p.upcoming.map((r) => ({ ...r, done: false }))];
+    const days = all.reduce((a, r) => a + r.days, 0);
+    const lbl = (r: typeof all[number]) => (r.done ? 'Taken' : r.requested ? 'Draft' : 'Approved');
+    return {
+      key: p.employeeId, name: p.person, team: p.team, status: p.upcoming.some((r) => r.requested) ? 'mixed' : 'planned',
+      suffix: `${all.length > 1 ? `${all.length}× · ` : ''}${n2(days)}d`,
+      value: `${all.length > 1 ? `${all.length}× · ` : ''}${n2(days)}d`,
+      detail: <>{all.map((r) => (
+        <span key={r.start} className="ll-fy-run"><span className={r.requested ? 'draft-text' : r.done ? 'muted' : ''}>{lbl(r)}</span> <span className="sd-when">{withYear(r.start, r.end, y)}</span>{r.holidays > 0 && <span className="muted"> · +{r.holidays} hol</span>}</span>
+      ))}</>,
+      title: `${p.person} · ${p.team}\n${all.length} long ${all.length === 1 ? 'leave' : 'leaves'} this fiscal year\n` + all.map((r) => `${lbl(r)}: ${fmtDay(r.start)} – ${fmtDay(r.end)} · ${n2(r.days)} days of leave${r.holidays ? ` + ${r.holidays} public holiday${r.holidays === 1 ? '' : 's'}` : ''}`).join('\n'),
+    };
+  };
   return (
     <section className="dash-sec ll-fy">
       <div className="dash-sec-head">
         <span className="dash-chip">!</span>
         <h2>Long leave this fiscal year <span className="h2-sep">·</span> <span className="month-cur h2-month">{c.fy.label}</span></h2>
-        <span className="muted small">10+ working days in a row, scheduled leave only · a leave counts in the year it starts</span>
+        <span className="muted small">10+ working days in a row (substitute leave can be part of it) · a person can take more than one · a leave counts in the year it starts</span>
       </div>
       <div className="widget ll-fy-w" data-copy>
         <div className="w-head">
-          <span className="w-title">Not had long leave yet</span>
+          <span className="w-title">Long leave: not taken yet, or scheduled</span>
           <span className="w-range">{c.fy.label}</span>
-          {(none.length > 0 || waiting.length > 0) && <ListModeSwitch mode={mode} onChange={setMode} />}
+          {list.length > 0 && <ListModeSwitch mode={mode} onChange={setMode} />}
           <CopyButton />
         </div>
         <div className="yr-totals">
-          <div className="yr-total ll-fy-none"><span className="w-count">{none.length}<small> of {total}</small></span><span className="small">with <b>no long leave</b> at all</span></div>
-          <div className="yr-total"><span className="w-count">{waiting.length}<small> {waiting.length === 1 ? 'person' : 'people'}</small></span><span className="muted small">booked or requested, not started yet</span></div>
+          <div className="yr-total ll-fy-none"><span className="w-count">{none.length}<small> of {total}</small></span><span className="small"><b>nothing scheduled</b></span></div>
+          <div className="yr-total"><span className="w-count">{scheduled}<small> {scheduled === 1 ? 'person' : 'people'}</small></span><span className="muted small">with long leave scheduled, not started yet{again.length ? ` (${again.length} took one already)` : ''}</span></div>
           <div className="yr-total"><span className="w-count">{c.counts.taken}<small> {c.counts.taken === 1 ? 'person' : 'people'}</small></span><span className="muted small">already taken</span></div>
         </div>
         <div className="w-pills">
           <span className={'pill ' + (fits ? '' : 'll-fy-late')}>{c.weekdaysLeft} weekdays left in the fiscal year{fits ? '' : ' — too few for a 10-day leave'}</span>
         </div>
-        {none.length
-          ? <TeamFlow counts rows={mode === 'rows'} people={none.map(asFlow)} />
-          : <div className="w-empty">Everyone has long leave taken, booked or requested this fiscal year.</div>}
-        {waiting.length > 0 && (
+        {list.length
+          ? <div className="ll-fy-groups">{groups.map((g) => (
+              <div key={g.key} className={'ll-fy-group ' + g.key} data-copy-group>
+                <div className="ll-fy-gh" data-copy-line>
+                  <span className={'ll-fy-gdot ' + g.key} aria-hidden="true" /><b>{g.label}</b>
+                  <span className="muted small">{g.people.length} · {g.hint}</span>
+                </div>
+                <TeamFlow counts detailed={mode !== 'rows'} rows={mode === 'rows'} people={g.people.map(asFlow)} />
+              </div>
+            ))}</div>
+          : <div className="w-empty">Everyone has taken long leave this fiscal year.</div>}
+        {tookIt.length > 0 && (
           <div className="ll-fy-wait">
-            <button type="button" className="link small" aria-expanded={showWaiting} onClick={() => setShowWaiting((v) => !v)}>
-              {showWaiting ? '▾' : '▸'} Booked or requested, not started yet ({waiting.length})
+            <button type="button" className="link small" aria-expanded={showTaken} onClick={() => setShowTaken((v) => !v)}>
+              {showTaken ? '▾' : '▸'} Already taken ({tookIt.length}){twice ? ` · ${twice} with more than one` : ''}
             </button>
-            {showWaiting && <TeamFlow counts rows={mode === 'rows'} detailed={mode !== 'rows'} people={waiting.map(asFlow)} />}
+            {showTaken && <TeamFlow counts detailed={mode !== 'rows'} rows={mode === 'rows'} people={tookIt.map(takenFlow)} />}
           </div>
         )}
       </div>

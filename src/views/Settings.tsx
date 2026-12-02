@@ -232,7 +232,7 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
                 <p className="muted small">
                   A long leave counts in the quarter it starts. On the Capacity board each slot not yet taken by approved leave holds back
                   its days, so the projection plans for leave people are allowed but haven’t booked; approving a draft that would go over
-                  the policy asks first. Work from home, sick and substitute leave never count.
+                  the policy asks first. Work from home and sick leave never count; substitute leave counts only as part of other leave.
                 </p>
               </>
             );
@@ -252,6 +252,7 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
         </section>
 
         <JiraSection />
+
         </>}
 
         {group === 'notifications' && <section>

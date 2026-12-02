@@ -60,7 +60,9 @@ async function status(app: TinyApp) {
     lastAttemptAt: last?.at ?? null,
     lastDurationMs: good?.duration_ms ?? null,
     lastRecords: good?.records ?? null,
-    lastError: last && !last.ok ? last.error : null,
+    // the whole last run (every team), not just the last team's log row — with
+    // several teams a failure was hidden when a later team synced fine
+    lastError: s.lastRunAt ? (s.lastError === 'Not set up' ? null : s.lastError) : (last && !last.ok ? last.error : null),
     recordCount: c.requests,
     peopleCount: c.people,
     myEmployeeId: teamSetting<string | null>(T.primaryTeam().id, 'myEmployeeId', null),

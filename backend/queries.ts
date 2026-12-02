@@ -8,7 +8,7 @@ import { allocation } from './domain/allocation.ts';
 import { buildReport, isCancelled, sprintLabel, type EngineerCapacity, type ReportSprint, type Snapshot } from './domain/forecastReport.ts';
 import type { Project } from './projects.ts';
 import { SPRINT_WORK_ID, SPRINT_WORK_NAME, type SprintWork } from './sprintWork.ts';
-import { countsAsLongLeave, findRuns, fiscalYear, longLeaveCoverage as coverage, longLeaveYear, type LeaveRun } from './domain/longleave.ts';
+import { findRuns, partOfLongLeave, fiscalYear, longLeaveCoverage as coverage, longLeaveYear, type LeaveRun } from './domain/longleave.ts';
 import { checkApproval, cleanPolicy, policyUse, POLICY_DEFAULT, reserveDays, spreadReserve, type LongLeavePolicy, type TeamPolicyUse } from './domain/policy.ts';
 import { addDays, addMonths, diffDays, eachDay, isDate, isWeekend, maxDate, minDate, today } from './domain/dates.ts';
 import { appStatus, bambooStatusesFor, DEFAULT_STATUSES, isActive } from './domain/status.ts';
@@ -364,23 +364,24 @@ export function longLeaveCoverage(fIn: Partial<Filters>) {
   const f = normalize(fIn);
   const t = today();
   const fy = fiscalYear(t);
-  const runs = leaveRuns(addDays(fy.from, -45), addDays(fy.to, 45), f);
+  // a year past the end too, to show long leave already booked for next year
+  const runs = leaveRuns(addDays(fy.from, -45), addDays(fy.to, 365), f);
   return coverage(repo.people(f), runs, t, fy);
 }
 
 /** long / mini leave runs touching [from, to] (measure with a margin: a run
  *  is only whole if the window covers it). Scheduled leave only: work from
- *  home, sick and substitute leave (and their days) never reach the runs. */
+ *  home and sick leave never reach the runs; substitute leave only joins one. */
 function leaveRuns(from: string, to: string, f: Pick<Filters, 'teams' | 'people' | 'locations'>): LeaveRun[] {
   const recs = repo.requests({ from, to, statuses: ['planned', 'draft'], teams: f.teams, people: f.people, locations: f.locations })
-    .filter((x) => countsAsLongLeave(x.typeName))
+    .filter((x) => partOfLongLeave(x.typeName))
     .map((x) => ({
       id: x.id, employeeId: x.employeeId, person: x.person, team: x.team, status: appStatus(x.bambooStatus),
       typeName: x.typeName, startDate: x.startDate, endDate: x.endDate, url: linkFor(x.employeeId, x.id),
     }));
   const loc = new Map(repo.people().map((p) => [p.id, p.location]));
   const hol = holidayIndex(repo.holidays(from, to));
-  const days = repo.days(from, to, ['approved', 'requested']).filter((d) => countsAsLongLeave(d.typeName));
+  const days = repo.days(from, to, ['approved', 'requested']).filter((d) => partOfLongLeave(d.typeName));
   return findRuns(recs, days, (d, emp) => hol(d, loc.get(emp) ?? ''));
 }
 

@@ -87,7 +87,12 @@ test('leave days: per-day hours, weekends skipped, half days, holidays', () => {
 
   const d = mapRequest(raw[3], 'now')!; // 24 Dec (Thu) – 28 Dec (Mon), 25th a holiday
   const hol = (day: string) => day === '2026-12-25';
-  assert.deepEqual(expandDays(d, null, hol).map((x) => x.day), ['2026-12-24', '2026-12-28']);
+  // BambooHR charged 2 days: the holiday was off
+  assert.deepEqual(expandDays({ ...d, amount: 2 }, null, hol).map((x) => x.day), ['2026-12-24', '2026-12-28']);
+  // it charged 3: the person didn't get the 25th off (our holiday list is company-wide) — keep it
+  assert.deepEqual(expandDays(d, null, hol).map((x) => x.day), ['2026-12-24', '2026-12-25', '2026-12-28']);
+  // BambooHR's per-day amounts win over our holiday list
+  assert.deepEqual(expandDays(d, { '2026-12-24': 1, '2026-12-25': 1, '2026-12-26': 0, '2026-12-27': 0, '2026-12-28': 1 }, hol).map((x) => x.day), ['2026-12-24', '2026-12-25', '2026-12-28']);
 
   const fourHours = { ...a, amountUnit: 'hours' };
   assert.equal(expandDays(fourHours, { '2026-11-13': 4 }, noHol, 8)[0].fraction, 0.5);
@@ -340,7 +345,7 @@ test('long leave never counts work from home, even right next to leave', async (
   assert.deepEqual(runs.map((r) => [r.kind, r.start, r.end, r.days, r.types]), [['mini', '2026-11-02', '2026-11-06', 5, ['Annual Leave']]]);
 });
 
-test('long leave counts scheduled leave only: sick and substitute leave break a run', async () => {
+test('long leave: sick leave breaks a run; substitute leave alone never makes one', async () => {
   const { findRuns, countsAsLongLeave } = await import('../backend/domain/longleave.ts');
   const { eachDay, isWeekend } = await import('../backend/domain/dates.ts');
   const work = (a: string, b: string) => eachDay(a, b).filter((d) => !isWeekend(d));
@@ -1376,14 +1381,14 @@ test('policy: approving the 5th long leave of a quarter is over the policy', () 
   assert.equal(checkApproval('nope', runs, 16, POLICY_DEFAULT), null);
 });
 
-test('long leave per fiscal year (March → February)', async () => {
+test('long leave per fiscal year (March → March)', async () => {
   const { fiscalYear, longLeaveCoverage } = await import('../backend/domain/longleave.ts');
-  assert.deepEqual(fiscalYear('2026-12-02'), { from: '2026-03-01', to: '2027-02-28', label: 'Mar 2026 – Feb 2027' });
+  assert.deepEqual(fiscalYear('2026-12-02'), { from: '2026-03-01', to: '2027-03-31', label: 'Mar 2026 – Mar 2027' });
   assert.equal(fiscalYear('2027-02-28').from, '2026-03-01');
   assert.equal(fiscalYear('2027-03-01').from, '2027-03-01');
-  assert.equal(fiscalYear('2028-01-10').to, '2028-02-29'); // leap year
+  assert.equal(fiscalYear('2028-01-10').to, '2028-03-31');
   const run = (employeeId: string, start: string, end: string, status: 'planned' | 'draft', kind: 'long' | 'mini' = 'long') =>
-    ({ id: employeeId + start, employeeId, person: 'P' + employeeId, team: 'T', kind, start, end, days: 10, status, types: ['Vacation'], requests: [] });
+    ({ id: employeeId + start, employeeId, person: 'P' + employeeId, team: 'T', kind, start, end, days: 10, holidays: 0, status, types: ['Vacation'], requests: [] });
   const people = ['1', '2', '3', '4', '5', '6'].map((id) => ({ id, displayName: 'P' + id, team: 'T' }));
   const c = longLeaveCoverage(people, [
     run('1', '2026-07-01', '2026-07-14', 'planned'),           // taken
@@ -1391,8 +1396,53 @@ test('long leave per fiscal year (March → February)', async () => {
     run('3', '2027-01-04', '2027-01-15', 'draft'),             // requested only
     run('4', '2026-02-16', '2026-03-03', 'planned'),           // started last fiscal year: doesn't count
     run('5', '2026-08-03', '2026-08-07', 'planned', 'mini'),  // mini leave: doesn't count
+    run('6', '2027-04-05', '2027-04-16', 'draft'),             // after the year: none now, shown as later
   ], '2026-12-02');
+  assert.deepEqual(c.people[5].later, { start: '2027-04-05', end: '2027-04-16', days: 10, holidays: 0, requested: true });
+  assert.equal(c.people[3].later, null);
+  assert.deepEqual(c.people[2].upcoming, [{ start: '2027-01-04', end: '2027-01-15', days: 10, holidays: 0, requested: true }]);
   assert.deepEqual(c.people.map((p) => p.state), ['taken', 'booked', 'planned', 'none', 'none', 'none']);
   assert.deepEqual(c.counts, { taken: 1, booked: 1, planned: 1, none: 3 });
   assert.ok(c.weekdaysLeft > 50);
+});
+
+test('long leave: a public holiday inside a run counts toward its length', async () => {
+  const { findRuns } = await import('../backend/domain/longleave.ts');
+  const days = ['2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24', '2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01']
+    .map((day) => ({ requestId: 'r1', employeeId: 'e1', day, fraction: 1 }));
+  const recs = [{ id: 'r1', employeeId: 'e1', person: 'P', team: 'T', status: 'planned' as const, typeName: 'Annual Leave', startDate: '2026-12-21', endDate: '2027-01-01' }];
+  const hol = (d: string) => d === '2026-12-25' || d === '2026-12-26';
+  const [r] = findRuns(recs, days, hol);
+  assert.equal(r.kind, 'long');
+  assert.equal(r.days, 9);
+  assert.equal(r.holidays, 1); // 26 Dec is a Saturday: not counted
+  // if 25 Dec were a normal workday, it would split the leave: 4 days (nothing) + 5 days (mini)
+  assert.deepEqual(findRuns(recs, days, () => false).map((x) => [x.kind, x.days]), [['mini', 5]]);
+});
+
+test('long leave: a holiday at the edge of the request counts too', async () => {
+  const { findRuns } = await import('../backend/domain/longleave.ts');
+  // requested 14–25 Dec; 25 Dec is a holiday, so the leave days are 14–24 Dec (9)
+  const days = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18', '2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24']
+    .map((day) => ({ requestId: 'r1', employeeId: 'e1', day, fraction: 1 }));
+  const recs = [{ id: 'r1', employeeId: 'e1', person: 'P', team: 'T', status: 'draft' as const, typeName: 'Annual Leave', startDate: '2026-12-14', endDate: '2026-12-25' }];
+  const [r] = findRuns(recs, days, (d) => d === '2026-12-25');
+  assert.deepEqual([r.kind, r.days, r.holidays, r.end], ['long', 9, 1, '2026-12-24']);
+  // a holiday just outside the request doesn't count
+  const [o] = findRuns([{ ...recs[0], endDate: '2026-12-24' }], days, (d) => d === '2026-12-25');
+  assert.equal(o.kind, 'mini');
+});
+
+test('long leave: substitute leave next to annual leave counts toward it', async () => {
+  const { findRuns } = await import('../backend/domain/longleave.ts');
+  const { eachDay, isWeekend } = await import('../backend/domain/dates.ts');
+  const work = (a: string, b: string, id: string) => eachDay(a, b).filter((d) => !isWeekend(d)).map((day) => ({ requestId: id, employeeId: '1', day, fraction: 1 }));
+  const rec = (id: string, typeName: string) => ({ id, employeeId: '1', person: 'P', team: 'T', status: 'planned' as const, typeName, startDate: '', endDate: '' });
+  // 7 annual + 3 substitute = one long leave
+  const runs = findRuns([rec('a', 'Annual Leave'), rec('u', 'Substitute Leave'), rec('b', 'Annual Leave')],
+    [...work('2027-01-04', '2027-01-12', 'a'), ...work('2027-01-13', '2027-01-15', 'u'),
+     // a second long leave later the same year
+     ...work('2027-02-01', '2027-02-12', 'b')], () => false);
+  assert.deepEqual(runs.map((r) => [r.kind, r.start, r.end, r.days, r.types]),
+    [['long', '2027-01-04', '2027-01-15', 10, ['Annual Leave', 'Substitute Leave']], ['long', '2027-02-01', '2027-02-12', 10, ['Annual Leave']]]);
 });
