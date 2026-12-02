@@ -32,9 +32,10 @@ let runGen = 0;      // bumped per sync: an abandoned (stalled) sync can no long
 let runStarted = 0;
 let timer: any = null;
 let lastError: string | null = null;
+let lastErrorAt: string | null = null;
 let lastRunAt: string | null = null;
 
-export const syncState = () => ({ syncing: running !== null, lastError, lastRunAt });
+export const syncState = () => ({ syncing: running !== null, lastError, lastErrorAt, lastRunAt });
 
 /** per-team setting (the "default" team keeps the original key names) */
 export const teamSetting = <V>(team: string, key: string, fallback: V): V => repo.getSetting<V>(T.teamKey(team, key), fallback);
@@ -51,7 +52,7 @@ export async function clientFor(app: TinyApp, team = T.primaryTeam().id): Promis
   return creds ? { client: createClient(creds.companyDomain, creds.apiKey), demo: false } : null;
 }
 
-export function resetSyncState() { lastError = null; lastRunAt = null; }
+export function resetSyncState() { lastError = null; lastErrorAt = null; lastRunAt = null; }
 
 /** runs a sync, or joins the one already running — unless that one has
  *  stalled (or `restart`, e.g. back from sleep: its connections are dead):
@@ -78,17 +79,26 @@ async function doSync(app: TinyApp, full: boolean, alive: () => boolean) {
   lastRunAt = new Date().toISOString();
   const errors: string[] = [];
   let any = false;
-  for (const team of T.selectedTeams()) {
+  // EVERY team, not only the ones selected in the header: switching team must
+  // show current data, not whatever was synced when it was last selected
+  const selected = new Set(T.selectedIds());
+  const all = T.teams();
+  for (const team of all) {
     if (!alive()) return;
     const c = await clientFor(app, team.id);
-    if (!c) continue; // a team without a key yet
+    if (!c) {
+      // a team never connected is only an error when you're looking at it
+      if (selected.has(team.id)) errors.push(`${team.name}: no BambooHR API key — add it in Settings → Integrations`);
+      continue;
+    }
     any = true;
     const err = await syncTeam(team, c.client, c.demo, full, alive, c.demoRoot);
-    if (err) errors.push(T.selectedTeams().length > 1 ? `${team.name}: ${err}` : err);
+    if (err) errors.push(all.length > 1 ? `${team.name}: ${err}` : err);
   }
   if (!alive()) return;
   repo.applyScope(T.selectedIds());
   lastError = !any ? 'Not set up' : errors.length ? errors.join(' · ') : null;
+  lastErrorAt = lastError ? new Date().toISOString() : null;
 }
 
 async function syncTeam(team: T.Team, client: BambooClient, demo: boolean, full: boolean, alive: () => boolean, demoRoot?: string): Promise<string | null> {

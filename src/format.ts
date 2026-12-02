@@ -101,3 +101,6 @@ export function leaveRanges(list: { day: string; out: number }[]): string[] {
   }
   return out;
 }
+
+/** "COS-123" → "COS" */
+export const jiraProjectKey = (issueKey: string) => (/^([A-Za-z][A-Za-z0-9_]*)-\d+$/.exec(issueKey)?.[1] ?? '').toUpperCase();

@@ -3,7 +3,7 @@
 // project their tickets by status, done and left, and which of them joined the
 // sprint after it started (added scope, from where).
 import type { ProjectHealth, ScopeRow, SprintScopeData, SprintWorkTicket } from '../api.ts';
-import { fmtShort, sprintName } from '../format.ts';
+import { fmtShort, jiraProjectKey, sprintName } from '../format.ts';
 
 type Tk = NonNullable<ProjectHealth['health']>['tickets'][number];
 interface Mine { p: ProjectHealth; sprint: string; tickets: Tk[]; left: number; done: number; added: Tk[] }
@@ -34,18 +34,31 @@ function mineIn(personId: string, projects: ProjectHealth[], scopes: Record<stri
 
 const statusMix = (ts: Tk[]) => [...ts.reduce((m, t) => m.set(t.status, { n: (m.get(t.status)?.n ?? 0) + 1, done: t.done, left: (m.get(t.status)?.left ?? 0) + leftOf(t) }),
   new Map<string, { n: number; done: boolean; left: number }>())];
+/** tickets outside the tracked projects, grouped by ticket prefix (LP-1 → LP) */
+function byJiraProject(ts: SprintWorkTicket[]) {
+  const m = new Map<string, { key: string; tickets: SprintWorkTicket[] }>();
+  for (const t of ts) {
+    const key = jiraProjectKey(t.key) || 'Other';
+    const g = m.get(key) ?? { key, tickets: [] };
+    g.tickets.push(t); m.set(key, g);
+  }
+  return [...m.values()].map((g) => ({ ...g, left: g.tickets.reduce((a, t) => a + t.remaining, 0), done: g.tickets.reduce((a, t) => a + (t.days - t.remaining), 0) }))
+    .sort((a, b) => b.left - a.left || a.key.localeCompare(b.key));
+}
+
 const stCls = (v: { done: boolean; left: number }) => 'ov-st' + (v.done ? ' done' : v.left > 0.05 ? ' open' : ' review');
 
 /** collapsed row: "Nested Json 3 d left · Sunset ExtJS 2 d left" — only when they're on 2+ projects */
 export function PersonProjectsLine({ personId, projects, scopes, other = [] }: { personId: string; projects: ProjectHealth[]; scopes: Record<string, SprintScopeData | undefined>; other?: SprintWorkTicket[] }) {
   const mine = mineIn(personId, projects, scopes);
-  if (mine.length + (other.length ? 1 : 0) < 2) return null;
+  const groups = byJiraProject(other);
+  if (mine.length + groups.length < 2) return null;
   return (
     <div className="pp-line small" title="Their work in the sprint in progress">
       {mine.map((m) => (
         <span key={m.p.id} className="pp-chip">{m.p.name} <b>{n(m.left)} d left</b>{m.added.length > 0 && <span className="ov-added-badge">+{m.added.length}</span>}</span>
       ))}
-      {other.length > 0 && <span className="pp-chip pp-other">Not in a project <b>{n(other.reduce((a, t) => a + t.remaining, 0))} d left</b></span>}
+      {groups.map((g) => <span key={g.key} className="pp-chip pp-other" title="Jira sprint tickets the Projects board doesn’t track">{g.key} <b>{n(g.left)} d left</b></span>)}
     </div>
   );
 }
@@ -98,16 +111,16 @@ export function PersonProjects({ personId, projects, scopes, jiraUrl, other = []
             </table>
           </div>
         ))}
-        {other.length > 0 && (
-          <div className="pp-proj pp-other">
+        {byJiraProject(other).map((g) => (
+          <div key={g.key} className="pp-proj pp-other">
             <div className="pp-proj-head" data-copy-line>
-              <b>Not in a project</b> <span className="muted small">Jira sprint tickets the Projects board doesn’t track</span>
-              <span className="pp-st">{statusMix(other.map((t) => ({ status: t.status, done: t.done, remainingDays: t.remaining, originalDays: t.days }) as Tk)).map(([st, v]) => <span key={st} className={stCls(v)}><b>{st}</b> {v.n}</span>)}</span>
-              <span className="small nowrap">{n(otherDone)} d done · <b>{n(otherLeft)} d left</b></span>
+              <b>{g.key}</b> <span className="muted small">· not on the Projects board</span>
+              <span className="pp-st">{statusMix(g.tickets.map((t) => ({ status: t.status, done: t.done, remainingDays: t.remaining, originalDays: t.days }) as Tk)).map(([st, v]) => <span key={st} className={stCls(v)}><b>{st}</b> {v.n}</span>)}</span>
+              <span className="small nowrap">{n(g.done)} d done · <b>{n(g.left)} d left</b></span>
             </div>
             <table className="ov-mini pp-tickets">
               <tbody>
-                {[...other].sort((a, b) => Number(a.done) - Number(b.done) || b.remaining - a.remaining).map((t) => (
+                {[...g.tickets].sort((a, b) => Number(a.done) - Number(b.done) || b.remaining - a.remaining).map((t) => (
                   <tr key={t.key} className={t.done ? 'muted' : ''}>
                     <td>{link(t.key)} {t.summary}<span className="muted small"> · {epicName ? epicName(t.epicKey) : t.epicKey}</span></td>
                     <td className="nowrap small">{t.status}</td>
@@ -117,7 +130,7 @@ export function PersonProjects({ personId, projects, scopes, jiraUrl, other = []
               </tbody>
             </table>
           </div>
-        )}
+        ))}
       </div>
     </div>
   );

@@ -103,12 +103,17 @@ export function expandDays(
   const toFraction = (v: number) =>
     Math.max(0, Math.min(1, req.amountUnit === 'hours' ? v / hoursPerDay : v));
   const rows: LeaveDayRow[] = [];
-  const push = (day: string, fraction: number) => {
-    if (fraction <= 0 || isWeekend(day) || isHoliday(day)) return;
+  const push = (day: string, fraction: number, trusted = false) => {
+    if (fraction <= 0) return;
+    // BambooHR's own per-day amounts are authoritative: it already left out
+    // the person's non-working days and THEIR holidays. Our holiday list is
+    // company-wide (whos_out has no location), so second-guessing it drops
+    // days BambooHR charged (e.g. 25 Dec for staff who don't get it off).
+    if (!trusted && (isWeekend(day) || isHoliday(day))) return;
     rows.push({ requestId: req.id, employeeId: req.employeeId, day, fraction: Math.round(fraction * 100) / 100 });
   };
   if (dates) {
-    for (const day of Object.keys(dates).sort()) push(day, toFraction(dates[day]));
+    for (const day of Object.keys(dates).sort()) push(day, toFraction(dates[day]), true);
     return rows;
   }
   const days = eachDay(req.startDate, req.endDate);
@@ -117,6 +122,16 @@ export function expandDays(
     return rows;
   }
   for (const day of days) push(day, 1);
+  // no per-day amounts: if BambooHR charged more days than we counted, the
+  // "holidays" we skipped inside the range were charged — put them back
+  const charged = req.amount !== null && req.amountUnit !== 'hours' ? req.amount : null;
+  if (charged !== null && rows.length < charged) {
+    for (const day of days) {
+      if (rows.length >= charged) break;
+      if (!isWeekend(day) && isHoliday(day)) rows.push({ requestId: req.id, employeeId: req.employeeId, day, fraction: 1 });
+    }
+    rows.sort((a, b) => a.day.localeCompare(b.day));
+  }
   return rows;
 }
 
