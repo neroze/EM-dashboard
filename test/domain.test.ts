@@ -239,6 +239,7 @@ test('dashboard: windows, WFH split, same-day clashes, ranking', async () => {
   assert.deepEqual(d.wfhTypes, ['Work From Home']);
   assert.deepEqual(d.types, ['Vacation', 'Work From Home']);
   assert.deepEqual(d.leave.ranking[0].byType, { Vacation: 3 });
+  assert.equal(d.leave.ranking[0].dates.length, 3);
   assert.equal(d.leave.daily.length, 21); // Nov 2026 working days
   assert.deepEqual(d.leave.daily.find((x) => x.day === '2026-11-12'), { day: '2026-11-12', people: 2, byType: { Vacation: 1.5 } });
 });
@@ -1323,4 +1324,75 @@ test('sameName: word subsets, accents, order; not partial words', () => {
   assert.equal(sameName('Ánâ Lee', 'Ana Lee'), true);
   assert.equal(sameName('Ana Lee', 'Ana Leeson'), false);
   assert.equal(sameName('', 'Ana'), false);
+});
+
+// ---- long-leave team policy ----
+import { checkApproval, cleanPolicy, policyUse, POLICY_DEFAULT, quarterKey, reserveDays, slotsFor, spreadReserve } from '../backend/domain/policy.ts';
+import type { LeaveRun } from '../backend/domain/longleave.ts';
+
+const lrun = (id: string, team: string, start: string, status: LeaveRun['status'], kind: LeaveRun['kind'] = 'long', reqs = [id]): LeaveRun => ({
+  id, employeeId: 'e' + id, person: 'P' + id, team, kind, start, end: start, days: 10, status, types: ['Annual Leave'],
+  requests: reqs.map((r) => ({ id: r, status: status === 'planned' ? 'planned' : 'draft' })),
+});
+
+test('policy: one slot per 4 people, at least one, overridable per team', () => {
+  assert.equal(slotsFor('SOC', 16, POLICY_DEFAULT), 4);
+  assert.equal(slotsFor('SOC', 18, POLICY_DEFAULT), 4);
+  assert.equal(slotsFor('Small', 3, POLICY_DEFAULT), 1);
+  assert.equal(slotsFor('Empty', 0, POLICY_DEFAULT), 0);
+  assert.equal(slotsFor('SOC', 16, { ...POLICY_DEFAULT, teamSlots: { SOC: 2 } }), 2);
+  assert.deepEqual(cleanPolicy({ peoplePerSlot: 'x', slotDays: -3, teamSlots: { A: 3, B: -1 } }), { ...POLICY_DEFAULT, teamSlots: { A: 3 } });
+});
+
+test('policy: a long leave counts in the quarter it starts; mixed counts as booked', () => {
+  const runs = [
+    lrun('1', 'SOC', '2026-10-05', 'planned'), lrun('2', 'SOC', '2026-11-18', 'mixed'), lrun('3', 'SOC', '2026-12-01', 'draft'),
+    lrun('4', 'SOC', '2026-09-25', 'planned'),            // started in Q3
+    lrun('5', 'SOC', '2026-10-12', 'planned', 'mini'),     // not long
+    lrun('6', 'Other', '2026-10-12', 'planned'),           // other team
+  ];
+  const [u] = policyUse(runs, [{ team: 'SOC', headcount: 16 }], '2026-10-01', '2026-12-31', POLICY_DEFAULT);
+  assert.deepEqual([u.slots, u.used, u.pending, u.open, u.openIfDrafts, u.over, u.overIfDrafts], [4, 2, 1, 2, 1, false, false]);
+  assert.equal(quarterKey('2026-12-31'), '2026-Q4');
+});
+
+test('policy: open slots hold back their days, capped by what is left of the quarter', () => {
+  assert.equal(reserveDays(2, 10, 40), 20);
+  assert.equal(reserveDays(2, 10, 6), 12);
+  assert.equal(reserveDays(3, 10, 0), 0);
+  const parts = spreadReserve(40, [17, 18, 22]);
+  assert.equal(+parts.reduce((a, x) => a + x, 0).toFixed(2), 40);
+  assert.deepEqual(spreadReserve(10, [0, 0, 5]), [0, 0, 10]);
+  assert.deepEqual(spreadReserve(10, [0, 0, 0]), [0, 0, 0]);
+});
+
+test('policy: approving the 5th long leave of a quarter is over the policy', () => {
+  const runs = [1, 2, 3, 4].map((i) => lrun(String(i), 'SOC', `2026-10-0${i}`, 'planned'));
+  runs.push(lrun('d', 'SOC', '2026-11-02', 'draft', 'long', ['req-a', 'req-b']));
+  const c = checkApproval('req-b', runs, 16, POLICY_DEFAULT)!;
+  assert.deepEqual([c.team, c.quarter, c.slots, c.used, c.after, c.over], ['SOC', 'Q4 2026', 4, 4, 5, true]);
+  assert.equal(checkApproval('req-b', runs.slice(1), 16, POLICY_DEFAULT)!.over, false);
+  assert.equal(checkApproval('1', runs, 16, POLICY_DEFAULT), null); // already approved
+  assert.equal(checkApproval('nope', runs, 16, POLICY_DEFAULT), null);
+});
+
+test('long leave per fiscal year (March → February)', async () => {
+  const { fiscalYear, longLeaveCoverage } = await import('../backend/domain/longleave.ts');
+  assert.deepEqual(fiscalYear('2026-12-02'), { from: '2026-03-01', to: '2027-02-28', label: 'Mar 2026 – Feb 2027' });
+  assert.equal(fiscalYear('2027-02-28').from, '2026-03-01');
+  assert.equal(fiscalYear('2027-03-01').from, '2027-03-01');
+  assert.equal(fiscalYear('2028-01-10').to, '2028-02-29'); // leap year
+  const run = (employeeId: string, start: string, end: string, status: 'planned' | 'draft', kind: 'long' | 'mini' = 'long') =>
+    ({ id: employeeId + start, employeeId, person: 'P' + employeeId, team: 'T', kind, start, end, days: 10, status, types: ['Vacation'], requests: [] });
+  const people = ['1', '2', '3', '4', '5', '6'].map((id) => ({ id, displayName: 'P' + id, team: 'T' }));
+  const c = longLeaveCoverage(people, [
+    run('1', '2026-07-01', '2026-07-14', 'planned'),           // taken
+    run('2', '2027-01-04', '2027-01-15', 'planned'),           // booked, still to come
+    run('3', '2027-01-04', '2027-01-15', 'draft'),             // requested only
+    run('4', '2026-02-16', '2026-03-03', 'planned'),           // started last fiscal year: doesn't count
+    run('5', '2026-08-03', '2026-08-07', 'planned', 'mini'),  // mini leave: doesn't count
+  ], '2026-12-02');
+  assert.deepEqual(c.people.map((p) => p.state), ['taken', 'booked', 'planned', 'none', 'none', 'none']);
+  assert.deepEqual(c.counts, { taken: 1, booked: 1, planned: 1, none: 3 });
+  assert.ok(c.weekdaysLeft > 50);
 });

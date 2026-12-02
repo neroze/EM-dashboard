@@ -1,5 +1,5 @@
-// Settings sheet: squads (person -> squad), overlap thresholds, deep link,
-// weekly digest, sync log, sign out.
+// Settings sheet, grouped by configuration type (side nav): teams & squads,
+// leave rules, integrations, notifications, boards, sync log.
 import { useEffect, useRef, useState } from 'react';
 import { api, type JiraStatus, type Settings } from '../api.ts';
 import { fmtAgo } from '../format.ts';
@@ -9,6 +9,22 @@ import { Select } from '../components/Select.tsx';
 import { setBoardEnabled, useBoardEnabled } from '../state/boards.ts';
 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/** settings by configuration type; the draft is shared, so Save covers every group */
+const GROUPS = [
+  { id: 'people', label: 'Teams & squads', hint: 'Teams, colours and squad overrides' },
+  { id: 'leave', label: 'Leave rules', hint: 'Overlap alerts and the long-leave policy' },
+  { id: 'integrations', label: 'Integrations', hint: 'BambooHR and Jira connections' },
+  { id: 'notifications', label: 'Notifications', hint: 'The weekly digest to Slack or email' },
+  { id: 'boards', label: 'Boards', hint: 'Optional boards, per Mac' },
+  { id: 'sync', label: 'Sync log', hint: 'Recent BambooHR syncs' },
+] as const;
+type GroupId = typeof GROUPS[number]['id'];
+const GROUP_KEY = 'leave-radar.settings.group';
+const readGroup = (): GroupId => {
+  try { const g = localStorage.getItem(GROUP_KEY); if (GROUPS.some((x) => x.id === g)) return g as GroupId; } catch { /* storage off */ }
+  return 'people';
+};
 
 export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => void; onSignedOut: () => void; teams: { id: string; name: string; color: string }[] }) {
   const [names, setNames] = useState<Record<string, string>>(() => Object.fromEntries(teams.map((t) => [t.id, t.name])));
@@ -21,6 +37,8 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
   const [log, setLog] = useState<Awaited<ReturnType<typeof api.getSyncLog>>>([]);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
+  const [group, setGroupState] = useState<GroupId>(readGroup);
+  const setGroup = (g: GroupId) => { setGroupState(g); try { localStorage.setItem(GROUP_KEY, g); } catch { /* storage off */ } };
 
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -36,7 +54,8 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
   if (!s || !draft) return null;
   // every squad name once: the teams, then extra squads
   const allSquadNames = [...teams.map((t) => t.name), ...draft.squads.filter((q) => !teams.some((t) => t.name.toLowerCase() === q.toLowerCase()))];
-  const upd = (patch: Partial<Settings>) => setDraft({ ...draft, ...patch });
+  const upd = (patch: Partial<Settings>) => { setDraft({ ...draft, ...patch }); setMsg(''); };
+  const dirty = !!webhook || JSON.stringify(draft) !== JSON.stringify(s);
 
   const save = async () => {
     setErr(''); setMsg('');
@@ -44,6 +63,7 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
       const next = await api.saveSettings({
         defaultThreshold: draft.defaultThreshold, thresholds: draft.thresholds, linkTemplate: draft.linkTemplate,
         hoursPerDay: draft.hoursPerDay, squads: draft.squads, squadMap: draft.squadMap, digest: draft.digest,
+        longLeavePolicy: draft.longLeavePolicy,
         ...(webhook ? { slackWebhook: webhook } : {}),
       });
       setS(next); setDraft(next); setWebhook('');
@@ -72,12 +92,24 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
         <header className="sheet-head">
           <h2>Settings</h2>
           <div className="spacer" />
+          {dirty && !msg && !err && <span className="muted small">Unsaved changes</span>}
           {msg && <span className="ok-text small">{msg}</span>}
           {err && <span className="error small">{err}</span>}
-          <button type="button" className="primary" onClick={save}>Save</button>
+          <button type="button" className="primary" onClick={save} disabled={!dirty}>Save</button>
           <button type="button" onClick={onClose}>Close</button>
         </header>
 
+        <div className="set-body">
+        <nav className="set-nav" role="tablist" aria-label="Settings groups" aria-orientation="vertical">
+          {GROUPS.map((g) => (
+            <button key={g.id} type="button" role="tab" aria-selected={group === g.id} title={g.hint}
+              className={'set-tab' + (group === g.id ? ' on' : '')} onClick={() => setGroup(g.id)}>{g.label}</button>
+          ))}
+        </nav>
+        <div className="set-panel" role="tabpanel" aria-label={GROUPS.find((g) => g.id === group)!.label}>
+        <p className="muted small set-hint">{GROUPS.find((g) => g.id === group)!.hint}</p>
+
+        {group === 'people' && <>
         <section>
           <h3>Teams</h3>
           <p className="muted small">Each team has its own BambooHR API key (its owner’s reporting line). Choose which teams to view from the title at the top; you can also rename a team by clicking its name there. Other settings on this page apply to every team.</p>
@@ -135,9 +167,11 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
           ))}
           {!draft.people.length && <div className="muted small">People appear here after the first sync.</div>}
         </section>
+        </>}
 
-        <BoardsSection />
+        {group === 'boards' && <BoardsSection />}
 
+        {group === 'leave' && <>
         <section>
           <h3>Overlap alerts</h3>
           <div className="row wrap">
@@ -160,6 +194,54 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
         </section>
 
         <section>
+          <h3>Long-leave policy <span className="muted small">— how many people of a team may take a long leave (10+ working days) per quarter</span></h3>
+          {(() => {
+            const pol = draft.longLeavePolicy;
+            const setPol = (patch: Partial<typeof pol>) => upd({ longLeavePolicy: { ...pol, ...patch } });
+            const auto = (team: string) => {
+              const h = draft.teamHeadcount[team] ?? 0;
+              return h > 0 ? Math.max(1, Math.floor(h / pol.peoplePerSlot)) : 0;
+            };
+            return (
+              <>
+                <div className="row wrap">
+                  <label><input type="checkbox" checked={pol.enabled} onChange={(e) => setPol({ enabled: e.target.checked })} /> Apply the policy</label>
+                  <label>1 long leave per
+                    <input type="number" min={1} max={100} className="num" disabled={!pol.enabled} value={pol.peoplePerSlot}
+                      onChange={(e) => setPol({ peoplePerSlot: Math.max(1, Math.min(100, Math.round(+e.target.value) || 1)) })} /> people per quarter
+                  </label>
+                  <label>hold back
+                    <input type="number" min={1} max={60} className="num" disabled={!pol.enabled} value={pol.slotDays}
+                      onChange={(e) => setPol({ slotDays: Math.max(1, Math.min(60, Math.round(+e.target.value) || 1)) })} /> working days per slot not yet booked
+                  </label>
+                </div>
+                <div className="row wrap">
+                  {allSquadNames.filter((q) => (draft.teamHeadcount[q] ?? 0) > 0 || pol.teamSlots[q] !== undefined).map((q) => (
+                    <label key={q} title={`${draft.teamHeadcount[q] ?? 0} people → ${auto(q)} by the ratio. Type a number to override it for this team; clear it to use the ratio.`}>
+                      <TeamTag name={q} />
+                      <input type="number" min={0} max={99} className="num" disabled={!pol.enabled} placeholder={String(auto(q))}
+                        value={pol.teamSlots[q] ?? ''}
+                        onChange={(e) => {
+                          const t = { ...pol.teamSlots };
+                          if (e.target.value === '') delete t[q]; else t[q] = Math.max(0, Math.min(99, Math.round(+e.target.value)));
+                          setPol({ teamSlots: t });
+                        }} /> per quarter <span className="muted small">({draft.teamHeadcount[q] ?? 0} people)</span>
+                    </label>
+                  ))}
+                </div>
+                <p className="muted small">
+                  A long leave counts in the quarter it starts. On the Capacity board each slot not yet taken by approved leave holds back
+                  its days, so the projection plans for leave people are allowed but haven’t booked; approving a draft that would go over
+                  the policy asks first. Work from home, sick and substitute leave never count.
+                </p>
+              </>
+            );
+          })()}
+        </section>
+        </>}
+
+        {group === 'integrations' && <>
+        <section>
           <h3>BambooHR</h3>
           <label className="block">Deep link template <span className="muted small">— {'{domain}'}, {'{employeeId}'}, {'{requestId}'} (verify the path in your tenant)</span>
             <input value={draft.linkTemplate} onChange={(e) => upd({ linkTemplate: e.target.value })} />
@@ -170,8 +252,9 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
         </section>
 
         <JiraSection />
+        </>}
 
-        <section>
+        {group === 'notifications' && <section>
           <h3>Weekly digest</h3>
           <p className="muted small">Next two weeks of leave, drafts waiting and low-capacity days — posted to Slack via an incoming webhook (kept in the Keychain), or opened as an email draft.</p>
           <div className="row wrap">
@@ -203,9 +286,9 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
             {digest && <button type="button" onClick={() => { tiny.clipboard.write({ text: digest.text }); setMsg('Copied.'); }}>Copy</button>}
           </div>
           {digest && <pre className="digest">{digest.text}</pre>}
-        </section>
+        </section>}
 
-        <section>
+        {group === 'sync' && <section>
           <h3>Sync log</h3>
           <table className="list compact">
             <thead><tr><th>When</th><th>Result</th><th className="num">Records</th><th className="num">Duration</th></tr></thead>
@@ -216,8 +299,11 @@ export function SettingsSheet({ onClose, onSignedOut, teams }: { onClose: () => 
               ))}
             </tbody>
           </table>
-        </section>
+          {!log.length && <div className="muted small">No syncs yet.</div>}
+        </section>}
 
+        </div>
+        </div>
       </div>
     </div>
   );

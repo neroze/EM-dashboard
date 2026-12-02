@@ -2066,3 +2066,46 @@ button.sd-alert:hover, button.sd-alert:focus-visible { background: color-mix(in 
   .tq-row:not(.tq-h) .tq-q { flex-direction: row; gap: 5px; justify-content: flex-start; align-items: baseline; }
   .tq-ql { display: inline; }
 }
+
+/* long-leave team policy: held days in the capacity bars, the per-team badge */
+.cap-split .reserve, .sw-cap.reserve {
+  background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--muted) 55%, transparent) 0 2px, color-mix(in srgb, var(--muted) 18%, transparent) 2px 5px);
+}
+.reserve-text { color: var(--text); }
+.q-policy { margin-top: 4px; }
+.pol-badge {
+  display: inline-flex; align-items: center; gap: 3px; margin-top: 2px; padding: 0 7px; border-radius: 999px;
+  font-size: 10.5px; line-height: 17px; font-weight: 600; white-space: nowrap;
+  color: var(--muted); background: var(--panel-2); border: 1px solid var(--line-2);
+}
+.pol-badge .pol-d { font-weight: 500; }
+.pol-badge.full { color: var(--planned); border-color: color-mix(in srgb, var(--planned-bg) 45%, var(--line-2)); }
+.pol-badge.warn { color: var(--draft); border-color: color-mix(in srgb, var(--draft-bg) 55%, var(--line-2)); background: color-mix(in srgb, var(--draft-bg) 10%, var(--panel)); }
+.pol-badge.over { color: var(--band-red, #c0392b); border-color: color-mix(in srgb, var(--band-red, #c0392b) 50%, var(--line-2)); background: color-mix(in srgb, var(--band-red, #c0392b) 9%, var(--panel)); }
+
+/* Settings: grouped by configuration type, side nav + panel */
+.set-body { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 18px; padding-top: 10px; }
+.set-nav { display: flex; flex-direction: column; gap: 2px; position: sticky; top: 58px; align-self: start; }
+.set-tab { text-align: left; background: none; border: 0; border-radius: 6px; padding: 6px 10px; color: var(--muted); font: inherit; cursor: pointer; }
+.set-tab:hover { background: var(--panel-2); color: inherit; }
+.set-tab.on { background: var(--panel-2); color: inherit; font-weight: 600; }
+.set-panel { min-width: 0; }
+.set-panel .set-hint { margin: 0 0 2px; }
+.set-panel section:last-child { border-bottom: 0; }
+@media (max-width: 640px) {
+  .set-body { grid-template-columns: 1fr; gap: 8px; }
+  .set-nav { position: static; flex-direction: row; flex-wrap: wrap; }
+}
+
+/* load shown as days over / spare, with the work vs free days underneath */
+.util { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.util-sub { white-space: normal; max-width: 220px; font-variant-numeric: tabular-nums; }
+
+/* Long leave tab: who hasn't had long leave this fiscal year (highlighted) */
+.dash-sec.ll-fy { --tint: var(--warn-bg); --ink: var(--warn); }
+.ll-fy-w { border-color: color-mix(in srgb, var(--warn) 45%, var(--border, transparent)); box-shadow: inset 3px 0 0 var(--warn); }
+.ll-fy-none .w-count { color: var(--warn); }
+.ll-fy-late { color: var(--warn); background: var(--warn-bg); }
+.ll-fy-wait { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--border, rgba(127,127,127,.3)); display: flex; flex-direction: column; gap: 4px; }
+.sd-name.nolong i, .sd-row.nolong .sd-dot { background: var(--warn); }
+.sd-name.nolong { background: var(--warn-bg); border-radius: 9px; padding-inline: 6px; }

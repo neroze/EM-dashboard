@@ -33,5 +33,8 @@ export const MONTH_PRESETS: { id: string; label: string; range: (today: string) 
   { id: 'next12', label: 'Next 12 months', range: (t) => ({ from: ym(t), to: shiftMonth(ym(t), 11) }) },
   { id: 'quarter', label: 'This quarter', range: (t) => { const q = Math.floor((+t.slice(5, 7) - 1) / 3) * 3; const f = `${t.slice(0, 4)}-${String(q + 1).padStart(2, '0')}`; return { from: f, to: shiftMonth(f, 2) }; } },
   { id: 'year', label: 'This year', range: (t) => ({ from: `${t.slice(0, 4)}-01`, to: `${t.slice(0, 4)}-12` }) },
+  // fiscal year: March → end of February (backend/domain/longleave.ts FY_START_MONTH)
+  { id: 'fiscal', label: 'This fiscal year (Mar–Feb)', range: (t) => { const y = +t.slice(0, 4) - (+t.slice(5, 7) < 3 ? 1 : 0); return { from: `${y}-03`, to: `${y + 1}-02` }; } },
+  { id: 'lastfiscal', label: 'Last fiscal year', range: (t) => { const y = +t.slice(0, 4) - (+t.slice(5, 7) < 3 ? 1 : 0) - 1; return { from: `${y}-03`, to: `${y + 1}-02` }; } },
   { id: 'nextyear', label: 'Next year', range: (t) => ({ from: `${+t.slice(0, 4) + 1}-01`, to: `${+t.slice(0, 4) + 1}-12` }) },
 ];

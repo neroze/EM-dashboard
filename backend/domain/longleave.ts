@@ -110,3 +110,59 @@ export function longLeaveYear(year: number, t: string, runs: LeaveRun[], dataFro
     mini: inYear.filter((r) => r.kind === 'mini'),
   };
 }
+
+// ---- long leave per fiscal year (March → end of February) ---------------------
+
+/** the fiscal year starts on the 1st of this month (3 = March → end of February) */
+export const FY_START_MONTH = 3;
+
+export interface FiscalYear { from: string; to: string; label: string }
+/** the fiscal year containing `t` */
+export function fiscalYear(t: string, startMonth = FY_START_MONTH): FiscalYear {
+  const y = Number(t.slice(0, 4)), m = Number(t.slice(5, 7));
+  const start = m >= startMonth ? y : y - 1;
+  const from = `${start}-${String(startMonth).padStart(2, '0')}-01`;
+  const to = addDays(addMonths(from, 12), -1);
+  const mon = (d: string) => ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(d.slice(5, 7)) - 1];
+  return { from, to, label: `${mon(from)} ${from.slice(0, 4)} – ${mon(to)} ${to.slice(0, 4)}` };
+}
+
+/**
+ * where each person stands on long leave this fiscal year:
+ *  taken   — an approved long leave has started (or finished) in the year
+ *  booked  — an approved long leave is still to come in the year
+ *  planned — only a requested (draft) one
+ *  none    — no long leave touching the year at all
+ * A run counts for the year it starts in, so one crossing 1 March belongs to the earlier year.
+ */
+export type CoverageState = 'taken' | 'booked' | 'planned' | 'none';
+export interface CoveragePerson {
+  employeeId: string; person: string; team: string; state: CoverageState;
+  run: { start: string; end: string; days: number } | null; // the run behind the state
+}
+export interface LongLeaveCoverage {
+  fy: FiscalYear; today: string;
+  /** working days left in the year from today (weekdays; holidays not removed) */
+  weekdaysLeft: number;
+  people: CoveragePerson[];
+  counts: Record<CoverageState, number>;
+}
+export function longLeaveCoverage(people: { id: string; displayName: string; team: string }[], runs: LeaveRun[], t: string, fy = fiscalYear(t)): LongLeaveCoverage {
+  const mine = new Map<string, LeaveRun[]>();
+  for (const r of runs) {
+    if (r.kind !== 'long' || r.start < fy.from || r.start > fy.to) continue;
+    const l = mine.get(r.employeeId); if (l) l.push(r); else mine.set(r.employeeId, [r]);
+  }
+  const counts: Record<CoverageState, number> = { taken: 0, booked: 0, planned: 0, none: 0 };
+  const list = people.map((p): CoveragePerson => {
+    const rs = (mine.get(p.id) ?? []).sort((a, b) => a.start.localeCompare(b.start));
+    const approved = rs.filter((r) => r.status !== 'draft');
+    const pick = approved.find((r) => r.start <= t) ?? approved[0] ?? rs[0] ?? null;
+    const state: CoverageState = !pick ? 'none' : pick.status === 'draft' ? 'planned' : pick.start <= t ? 'taken' : 'booked';
+    counts[state]++;
+    return { employeeId: p.id, person: p.displayName, team: p.team, state, run: pick && { start: pick.start, end: pick.end, days: pick.days } };
+  });
+  let weekdaysLeft = 0;
+  for (let d = t; d <= fy.to; d = addDays(d, 1)) if (!isWeekend(d)) weekdaysLeft++;
+  return { fy, today: t, weekdaysLeft, people: list, counts };
+}
