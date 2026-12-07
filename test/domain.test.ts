@@ -906,7 +906,7 @@ test('schedulable: available, capped at 8 d a sprint, scaled for the part left',
 });
 
 // ---- release readiness (Requirements Baseline v1) ----
-import { artifactOf, buildsOf, catOf, inferPlanningDay, releaseView, RELEASE_EPIC_KEY, type ReleaseTask } from '../backend/domain/release.ts';
+import { artifactOf, buildsOf, catOf, inferPlanningDay, releaseView, RELEASE_EPIC_KEY, quarterOf, releaseEpicJql, type ReleaseTask } from '../backend/domain/release.ts';
 import { mapReleaseTask } from '../backend/jira/releaseMappers.ts';
 
 const rt = (o: Partial<ReleaseTask> & { key: string; summary: string }): ReleaseTask => ({
@@ -994,7 +994,10 @@ test('release: metrics over the epic children', () => {
   assert.equal(v.scopeAdded.tasks, 1);
   assert.equal(v.scopeAdded.hours, 1);
   assert.equal(v.builds.triggered, 4);
-  assert.deepEqual(v.builds.rows.map((r) => [r.build, r.tasks, r.done]), [[2, 1, 1], [3, 1, 0], [4, 1, 0]]);
+  // LP-3 and LP-4 have no tag: they count as Build-1 and are still listed as untagged
+  assert.deepEqual(v.builds.rows.map((r) => [r.build, r.tasks, r.done]), [[1, 2, 0], [2, 1, 1], [3, 1, 0], [4, 1, 0]]);
+  assert.deepEqual(v.builds.untagged, ['LP-3', 'LP-4']);
+  assert.deepEqual(v.tasks.map((t) => t.buildDefault), [false, false, true, true]);
   assert.deepEqual(v.overdue.map((t) => t.key), ['LP-2']); // LP-1 is Done, LP-4 has no due date
   assert.equal(v.release.date, '2026-12-01');
   assert.equal(v.release.daysTo, 14);
@@ -1003,7 +1006,8 @@ test('release: metrics over the epic children', () => {
   assert.equal(art.Patch.state, 'inprogress');
   assert.equal(art.Patch.latestBuild, 4);
   assert.equal(art.Plugins.state, 'notstarted');
-  assert.equal(art.Plugins.latestBuild, null);
+  assert.equal(art.Plugins.latestBuild, 1);    // untagged → Build-1
+  assert.equal(art.ISO.latestBuild, null);       // no tasks, no build
   assert.equal(art.ISO.state, 'none');
   assert.deepEqual(v.gaps.otherFixVersion, ['LP-3']);
   assert.deepEqual(v.gaps.noFixVersion, ['LP-4']);
@@ -1221,9 +1225,9 @@ test('jiraTime: epoch ms (number or digits) → ISO, ISO kept, junk dropped', ()
 });
 
 // ---- release schedule (Confluence) — the pure part; parsing is checked in a DOM ----
-import { byProduct, columnOf, monthTotals, monthWindow, statusTone, upcoming, type ScheduleRow } from '../src/releaseSchedule.ts';
+import { byProduct, columnOf, monthTotals, monthWindow, projectOf, releaseJiraLink, statusTone, versionForms, upcoming, type ScheduleRow } from '../src/releaseSchedule.ts';
 const sr = (o: Partial<ScheduleRow> & { product: string; release_date: string }, i = 1): ScheduleRow =>
-  ({ row: i, sprint: '', deployment: 'Cloud', version: '1.0', status: '', ...o });
+  ({ row: i, sprint: '', deployment: 'Cloud', version: '1.0', status: '', jira: [], ...o });
 test('release schedule: header columns by text', () => {
   assert.equal(columnOf('Product'), 'product');
   assert.equal(columnOf('​Release date (planned)'), 'date');
@@ -1235,11 +1239,12 @@ test('release schedule: header columns by text', () => {
   assert.equal(columnOf('Remarks'), null);
 });
 test('release schedule: window rolls over the year', () => {
-  assert.deepEqual(monthWindow(new Date(2026, 10, 30)), { this: '2026-11', next: '2026-12' });
-  assert.deepEqual(monthWindow(new Date(2026, 11, 31)), { this: '2026-12', next: '2027-01' });
+  assert.deepEqual(monthWindow(new Date(2026, 10, 30)), { last: '2026-10', this: '2026-11', next: '2026-12' });
+  assert.deepEqual(monthWindow(new Date(2026, 11, 31)), { last: '2026-11', this: '2026-12', next: '2027-01' });
+  assert.deepEqual(monthWindow(new Date(2027, 0, 15)), { last: '2026-12', this: '2027-01', next: '2027-02' });
 });
 test('release schedule: upcoming = this + next month, de-duplicated, blanks filled, by date then product', () => {
-  const win = { this: '2026-11', next: '2026-12' };
+  const win = { last: '2026-10', this: '2026-11', next: '2026-12' };
   const rows = [
     sr({ product: 'Fleet', release_date: '2026-12-04' }, 1),
     sr({ product: 'AC', release_date: '2026-12-04', status: 'IN PROGRESS', sprint: 'S5' }, 2),
@@ -1259,6 +1264,23 @@ test('release schedule: upcoming = this + next month, de-duplicated, blanks fill
   ]);
   assert.deepEqual(monthTotals([], win).map((t) => t.releases), [0, 0]);
   assert.deepEqual(byProduct(up).map((g) => g.product), ['Logpoint', 'AC', 'Fleet']);
+});
+test('release schedule: last + this month', () => {
+  const win = { last: '2026-11', this: '2026-12', next: '2027-01' };
+  const rows = [
+    sr({ product: 'Logpoint', release_date: '2026-11-20', status: 'released' }, 1),
+    sr({ product: 'Fleet', release_date: '2026-11-28' }, 2),             // last month, never marked released
+    sr({ product: 'AC', release_date: '2026-12-10' }, 3),
+    sr({ product: 'LPSM', release_date: '2027-01-05' }, 4),            // next month: not in this view
+    sr({ product: 'Old', release_date: '2026-10-30' }, 5),             // two months back: not in any view
+  ];
+  const up = upcoming(rows, win, ['last', 'this']);
+  assert.deepEqual(up.map((r) => `${r.product}|${r.which}`), ['Logpoint|last', 'Fleet|last', 'AC|this']);
+  assert.deepEqual(monthTotals(up, win, ['this', 'last']), [               // calendar order whatever the order asked
+    { which: 'last', month: '2026-11', releases: 2, shipped: 1, to_ship: 1 },
+    { which: 'this', month: '2026-12', releases: 1, shipped: 0, to_ship: 1 },
+  ]);
+  assert.deepEqual(upcoming(rows, win, ['last', 'this', 'next']).map((r) => r.product), ['Logpoint', 'Fleet', 'AC', 'LPSM']);
 });
 test('release schedule: status tones', () => {
   assert.equal(statusTone('Released'), 'ok');
@@ -1445,4 +1467,63 @@ test('long leave: substitute leave next to annual leave counts toward it', async
      ...work('2027-02-01', '2027-02-12', 'b')], () => false);
   assert.deepEqual(runs.map((r) => [r.kind, r.start, r.end, r.days, r.types]),
     [['long', '2027-01-04', '2027-01-15', 10, ['Annual Leave', 'Substitute Leave']], ['long', '2027-02-01', '2027-02-12', 10, ['Annual Leave']]]);
+});
+
+test('release: a release with no build tags at all is on Build-1', () => {
+  const v = releaseView(relEpic, [rt({ key: 'LP-7', summary: 'Patch Installation on AMI', cat: 'done' }), rt({ key: 'LP-8', summary: 'OVA sanity', cat: 'todo' })], '2026-11-17');
+  assert.equal(v.builds.triggered, 1);
+  assert.deepEqual(v.builds.rows.map((r) => [r.build, r.tasks, r.done]), [[1, 2, 1]]);
+  assert.deepEqual(v.builds.untagged, ['LP-7', 'LP-8']);
+  assert.equal(v.artifacts.find((a) => a.artifact === 'AMI')!.latestBuild, 1);
+});
+
+test('release: epic list is this quarter, any product project, never user text', () => {
+  const q = releaseEpicJql('COS', '2026-12-04');
+  assert.equal(q, 'project = COS AND issuetype = Epic AND (summary ~ "Release*" OR summary ~ "Activit*")'
+    + ' AND ((duedate >= "2026-10-01" AND duedate <= "2026-12-31") OR created >= "2026-10-01" OR statusCategory = "In Progress")'
+    + ' ORDER BY created DESC'); // run as-is against Jira on 2026-12-04: lists COS-3961
+  assert.doesNotMatch(q, /OfQuarter/);                                    // Jira Cloud has no startOfQuarter()
+  assert.throws(() => releaseEpicJql('COS OR 1=1', '2026-12-04'));
+  assert.throws(() => releaseEpicJql('COS', '2026-12-04" OR "'));
+});
+test('release: quarter bounds', () => {
+  assert.deepEqual(quarterOf('2026-01-01'), { from: '2026-01-01', to: '2026-03-31' });
+  assert.deepEqual(quarterOf('2026-05-15'), { from: '2026-04-01', to: '2026-06-30' });
+  assert.deepEqual(quarterOf('2026-09-30'), { from: '2026-07-01', to: '2026-09-30' });
+  assert.deepEqual(quarterOf('2026-12-31'), { from: '2026-10-01', to: '2026-12-31' });
+});
+
+test('release schedule: product → Jira project, whole words, plugins never', () => {
+  const P = [{ name: 'Logpoint', project: 'LP' }, { name: 'Fleet', project: 'COM' }, { name: 'LPSM', project: 'LSPM' }, { name: 'AC', project: 'COS' }];
+  assert.equal(projectOf('Logpoint', P), 'LP');
+  assert.equal(projectOf('Logpoint SIEM', P), 'LP');
+  assert.equal(projectOf('fleet', P), 'COM');
+  assert.equal(projectOf('AC', P), 'COS');
+  assert.equal(projectOf('Federated investigations', P), null); // "ac" inside a word is not AC
+  assert.equal(projectOf('Plugins / Logpoint Threat Intel', P), null);
+  assert.equal(projectOf('COS', P), 'COS');
+});
+test('release schedule: Jira link = the row\'s own issue, else a search for its release epic', () => {
+  const P = [{ name: 'Logpoint', project: 'LP' }];
+  assert.deepEqual(releaseJiraLink({ product: 'Logpoint', version: '7.11.3', jira: ['LP-9', 'LP-10'] }, 'x.atlassian.net', P),
+    { url: 'https://x.atlassian.net/browse/LP-9', key: 'LP-9', jql: null });
+  const a = releaseJiraLink({ product: 'Logpoint', version: '7.11.3', jira: [] }, 'x.atlassian.net', P);
+  assert.equal(a.jql, 'project = LP AND issuetype = Epic AND (summary ~ "\\"7.11.3\\"" OR summary ~ "\\"v7.11.3\\"") ORDER BY created DESC');
+  assert.equal(a.url, 'https://x.atlassian.net/issues/?jql=' + encodeURIComponent(a.jql!));
+  const b = releaseJiraLink({ product: 'Plugins / Unix', version: '5.1 "beta"', jira: [] }, 'x.atlassian.net', P);
+  assert.equal(b.jql, 'issuetype = Epic AND summary ~ "\\"Unix\\"" AND (summary ~ "\\"5.1  beta\\"") ORDER BY created DESC');
+});
+test('release schedule: version forms an epic summary may use', () => {
+  assert.deepEqual(versionForms('1.15.0'), ['1.15.0', 'v1.15.0', '1.15', 'v1.15']);
+  assert.deepEqual(versionForms('v1.15'), ['1.15', 'v1.15']);
+  assert.deepEqual(versionForms('7.11.3'), ['7.11.3', 'v7.11.3']);
+  assert.deepEqual(versionForms('8.0.0.0'), ['8.0.0.0', 'v8.0.0.0']);   // never down to a bare "8"
+  assert.deepEqual(versionForms('2'), ['2', 'v2']);
+  assert.deepEqual(versionForms('2026 Q4'), ['2026 Q4']);
+});
+test('release schedule: a duplicate row lends its Jira key to the one kept', () => {
+  const win = { last: '2026-11', this: '2026-12', next: '2027-01' };
+  const up = upcoming([sr({ product: 'Fleet', release_date: '2026-12-04', version: '2.3' }, 1), sr({ product: 'fleet', release_date: '2026-12-04', version: '2.3', jira: ['COM-4242'] }, 2)], win);
+  assert.equal(up.length, 1);
+  assert.deepEqual(up[0].jira, ['COM-4242']);
 });

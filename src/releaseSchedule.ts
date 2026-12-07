@@ -8,14 +8,19 @@
 //  - struck-through content (s / del / strike / line-through) is removed first
 //  - rows without a product or version (vacation markers) are skipped
 //  - release date = the LAST date chip (time[datetime]) left in the cell
-//  - upcoming = this month + next (viewer's clock), de-duplicated across quarter tables
+//  - in view = this month + next by default, or last month too (viewer's clock), de-duplicated across quarter tables
 
 export interface ScheduleRow {
   row: number; product: string; sprint: string; deployment: string; version: string;
   release_date: string; // YYYY-MM-DD, '' when none
   status: string;
+  /** Jira issue keys linked anywhere in the row (Jira macros, /browse/ links), page order */
+  jira: string[];
 }
-export type Which = 'this' | 'next';
+export type Which = 'last' | 'this' | 'next';
+export type MonthWin = Record<Which, string>;
+/** the months the view shows by default */
+export const DEFAULT_MONTHS: Which[] = ['this', 'next'];
 export interface UpcomingRow extends ScheduleRow { which: Which; month: string /* YYYY-MM */ }
 export interface MonthTotal { which: Which; month: string; releases: number; shipped: number; to_ship: number }
 
@@ -69,14 +74,18 @@ export function parseSchedule(html: string, parser: { parseFromString(s: string,
     for (const r of g.slice(h + 1)) {
       const at = (k: Col) => (cols[k] === undefined ? undefined : r[cols[k]!]);
       const text = (k: Col) => clean(at(k)?.textContent);
-      const product = text('product'), version = text('version');
+      const cells = [...new Set(r.filter(Boolean))];
+      const jira = jiraKeysIn(cells);
+      // a Jira macro in a cell renders its key as text: read the cell without it
+      const bare = (k: Col) => jira.reduce((t, key) => t.replace(new RegExp(`\\b${key}\\b`, 'gi'), ' '), text(k)).replace(/\s+/g, ' ').trim();
+      const product = bare('product'), version = bare('version');
       // a full-width note row ("Vacation …") spans product and version: not a release
       if (!product || !version || at('product') === at('version')) continue;
       const chips = Array.from(at('date')?.querySelectorAll('time[datetime]') ?? []);
       const last = chips.length ? chips[chips.length - 1].getAttribute('datetime') ?? '' : '';
       rows.push({
         row: rows.length + 1, product, version,
-        sprint: text('sprint'), deployment: text('deployment'), status: text('status'),
+        sprint: bare('sprint'), deployment: bare('deployment'), status: bare('status'), jira,
         release_date: /^\d{4}-\d{2}-\d{2}/.test(last) ? last.slice(0, 10) : '',
       });
     }
@@ -84,25 +93,71 @@ export function parseSchedule(html: string, parser: { parseFromString(s: string,
   return rows;
 }
 
-/** YYYY-MM of this month and the next, from a local clock */
-export function monthWindow(now = new Date()): Record<Which, string> {
-  const ym = (y: number, m: number) => `${y}-${String(m + 1).padStart(2, '0')}`;
-  const y = now.getFullYear(), m = now.getMonth();
-  return { this: ym(y, m), next: m === 11 ? ym(y + 1, 0) : ym(y, m + 1) };
+const KEY = /^[A-Z][A-Z0-9_]{1,9}-\d{1,7}$/;
+/** Jira keys in some cells: the Jira issue macro's data-jira-key, then any …/browse/KEY link */
+function jiraKeysIn(cells: Element[]): string[] {
+  const out = new Set<string>();
+  for (const c of cells) {
+    c.querySelectorAll('[data-jira-key]').forEach((x) => { const k = (x.getAttribute('data-jira-key') ?? '').trim().toUpperCase(); if (KEY.test(k)) out.add(k); });
+    c.querySelectorAll('a[href*="/browse/"]').forEach((x) => { const m = /\/browse\/([A-Za-z][A-Za-z0-9_]{1,9}-\d{1,7})(?![\w-])/.exec(x.getAttribute('href') ?? ''); if (m) out.add(m[1].toUpperCase()); });
+  }
+  return [...out];
 }
 
-/** releases this month and next: de-duplicated, labelled, blanks filled, by date then product */
-export function upcoming(rows: ScheduleRow[], win: Record<Which, string>): UpcomingRow[] {
-  const seen = new Set<string>();
+/** the Jira project of a product as the page names it ("Logpoint", "Fleet 2", "AC"): whole-word match on a product line's name */
+export function projectOf(product: string, products: { name: string; project: string }[]): string | null {
+  if (isPlugin(product)) return null; // "Plugins / Logpoint …" is a plugin, not the product line
+  const p = product.toLowerCase();
+  for (const x of products) {
+    const n = x.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(^|[^a-z0-9])${n}([^a-z0-9]|$)`).test(p) || p === x.project.toLowerCase()) return x.project;
+  }
+  return null;
+}
+
+/** how an epic summary may write a version: Jira's search keeps "v1.15" as one word, so "1.15" never finds it.
+ *  "1.15.0" → 1.15.0, v1.15.0, 1.15, v1.15 (trailing ".0"s dropped); "v2.3" → v2.3, 2.3 */
+export function versionForms(version: string): string[] {
+  const bare = version.trim().replace(/^v(?=\d)/i, '');
+  if (!/^\d+(\.\d+)*$/.test(bare)) return [version.trim()];
+  const short = bare.replace(/(\.0)+$/, '');
+  return [...new Set([bare, 'v' + bare, ...(short.includes('.') ? [short, 'v' + short] : [])])];
+}
+
+/** where a schedule row opens in Jira: its own linked issue, else a search for the release epic
+ *  (an Epic whose summary names the version, in the product's project; across projects by name when unknown) */
+export function releaseJiraLink(r: Pick<ScheduleRow, 'product' | 'version' | 'jira'>, site: string, products: { name: string; project: string }[]): { url: string; key: string | null; jql: string | null } {
+  if (r.jira.length) return { url: `https://${site}/browse/${r.jira[0]}`, key: r.jira[0], jql: null };
+  const q = (s: string) => `"\\"${s.replace(/["\\]/g, ' ').trim()}\\""`;
+  const proj = projectOf(r.product, products);
+  const ver = `(${versionForms(r.version).map((v) => `summary ~ ${q(v)}`).join(' OR ')})`;
+  const jql = proj
+    ? `project = ${proj} AND issuetype = Epic AND ${ver} ORDER BY created DESC`
+    : `issuetype = Epic AND summary ~ ${q(isPlugin(r.product) ? pluginName(r.product) : r.product)} AND ${ver} ORDER BY created DESC`;
+  return { url: `https://${site}/issues/?jql=${encodeURIComponent(jql)}`, key: null, jql };
+}
+
+/** YYYY-MM of last month, this month and the next, from a local clock */
+export function monthWindow(now = new Date()): MonthWin {
+  const ym = (y: number, m: number) => { const d = new Date(y, m, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+  const y = now.getFullYear(), m = now.getMonth();
+  return { last: ym(y, m - 1), this: ym(y, m), next: ym(y, m + 1) };
+}
+
+/** releases in the given months (this + next by default): de-duplicated, labelled, blanks filled, by date then product */
+export function upcoming(rows: ScheduleRow[], win: MonthWin, months: Which[] = DEFAULT_MONTHS): UpcomingRow[] {
+  const seen = new Map<string, UpcomingRow>();
   const out: UpcomingRow[] = [];
   for (const r of rows) {
     const month = r.release_date.slice(0, 7);
-    const which: Which | null = month === win.this ? 'this' : month === win.next ? 'next' : null;
+    const which = months.find((w) => win[w] === month) ?? null;
     if (!which) continue;
     const key = [r.product, r.deployment, r.version, r.release_date].join('|').toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ ...r, which, month, sprint: r.sprint || 'No sprint set', status: r.status || 'Scheduled' });
+    const kept = seen.get(key);
+    if (kept) { kept.jira = [...new Set([...kept.jira, ...r.jira])]; continue; } // a copy in another table may carry the Jira link
+    const row = { ...r, which, month, sprint: r.sprint || 'No sprint set', status: r.status || 'Scheduled' };
+    seen.set(key, row);
+    out.push(row);
   }
   return out.sort((a, b) => a.release_date.localeCompare(b.release_date) || a.product.localeCompare(b.product));
 }
@@ -117,24 +172,26 @@ export type SprintRelease = ScheduleRow & { daysAway: number };
 /** releases dated inside [from, to] (a sprint can cross a month, so this reads every row,
  *  not only the two-month window): same de-duplication and blanks as upcoming, by date then product */
 export function releasesBetween(rows: ScheduleRow[], from: string, to: string, today: string): SprintRelease[] {
-  const seen = new Set<string>();
+  const seen = new Map<string, SprintRelease>();
   const out: SprintRelease[] = [];
   const day = (d: string) => Date.parse(d + 'T00:00:00Z');
   for (const r of rows) {
     if (!r.release_date || r.release_date < from || r.release_date > to) continue;
     const key = [r.product, r.deployment, r.version, r.release_date].join('|').toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ ...r, sprint: r.sprint || 'No sprint set', status: r.status || 'Scheduled', daysAway: Math.round((day(r.release_date) - day(today)) / 864e5) });
+    const kept = seen.get(key);
+    if (kept) { kept.jira = [...new Set([...kept.jira, ...r.jira])]; continue; }
+    const row = { ...r, sprint: r.sprint || 'No sprint set', status: r.status || 'Scheduled', daysAway: Math.round((day(r.release_date) - day(today)) / 864e5) };
+    seen.set(key, row);
+    out.push(row);
   }
   return out.sort((a, b) => a.release_date.localeCompare(b.release_date) || a.product.localeCompare(b.product));
 }
 
 export const isShipped = (status: string) => status.toLowerCase().includes('released');
 
-/** always two rows, this and next, even when a month is empty */
-export function monthTotals(up: UpcomingRow[], win: Record<Which, string>): MonthTotal[] {
-  return (['this', 'next'] as Which[]).map((which) => {
+/** one row per month in view, in calendar order, even when a month is empty */
+export function monthTotals(up: UpcomingRow[], win: MonthWin, months: Which[] = DEFAULT_MONTHS): MonthTotal[] {
+  return (['last', 'this', 'next'] as Which[]).filter((w) => months.includes(w)).map((which) => {
     const m = up.filter((r) => r.which === which);
     const shipped = m.filter((r) => isShipped(r.status)).length;
     return { which, month: win[which], releases: m.length, shipped, to_ship: m.length - shipped };

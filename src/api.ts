@@ -73,7 +73,7 @@ export const api = {
   /** a team member's Jira account by hand (id, profile link or JQL); re-pulls the team's sprint tickets */
   linkJiraAccount: (employeeId: string, account: string) => call<{ ok: boolean; accountId: string; tickets: number; warning: string | null }>('linkJiraAccount', { employeeId, account }),
   reportUiError: (view: string, message: string, stack: string) => call<{ ok: boolean }>('reportUiError', { view, message, stack }),
-  getReleaseSchedule: () => call<{ jiraSite: string | null; page: { id: string; title: string; html: string; version: number | null; url: string } | null; fetchedAt: string }>('getReleaseSchedule'),
+  getReleaseSchedule: () => call<{ jiraSite: string | null; products: RelProduct[]; page: { id: string; title: string; html: string; version: number | null; url: string } | null; fetchedAt: string }>('getReleaseSchedule'),
   getReleaseEpics: (product: string) => call<{ products: RelProduct[]; product: string; jiraSite: string | null; epics: RelEpic[] }>('getReleaseEpics', { product }),
   getRelease: (epic: string) => call<ReleaseData>('getRelease', { epic }),
   setReleasePlanningDate: (epic: string, date: string | null) => call<{ ok: boolean }>('setReleasePlanningDate', { epic, date }),
@@ -271,7 +271,7 @@ export interface RelTask {
   assigneeId: string | null; assigneeName: string | null;
   created: string | null; dueDate: string | null; resolved: string | null;
   origSec: number | null; remSec: number | null; spentSec: number | null;
-  fixVersions: RelFixVersion[]; artifact: string; builds: number[];
+  fixVersions: RelFixVersion[]; artifact: string; builds: number[]; buildDefault: boolean;
 }
 export type RelGap = 'noFixVersion' | 'otherFixVersion' | 'noBuildTag' | 'noDueDate' | 'noEstimate' | 'noAssignee';
 export interface ReleaseData {

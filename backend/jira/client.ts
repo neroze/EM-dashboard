@@ -5,7 +5,8 @@ import { EPIC_FIELDS, mapEpic, mapTicket, nameWords, sameName, TICKET_FIELDS, ty
 import type { ProjectEpic, Ticket } from '../domain/projectHealth.ts';
 import { mapOutside, mapReleaseEpic, mapReleaseTask, OUTSIDE_FIELDS, RELEASE_EPIC_FIELDS, RELEASE_TASK_FIELDS } from './releaseMappers.ts';
 import { jiraTime, type SprintChange } from '../domain/sprintScope.ts';
-import { RELEASE_EPIC_KEY, RELEASE_PRODUCTS, RELEASE_EPIC_LIMIT, RELEASE_TASK_LIMIT, type OutsideTicket, type ReleaseEpic, type ReleaseTask } from '../domain/release.ts';
+import { RELEASE_EPIC_KEY, RELEASE_PRODUCTS, releaseEpicJql, RELEASE_EPIC_LIMIT, RELEASE_TASK_LIMIT, type OutsideTicket, type ReleaseEpic, type ReleaseTask } from '../domain/release.ts';
+import { today } from '../domain/dates.ts';
 
 export class JiraError extends Error {
   status: number;
@@ -197,10 +198,10 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       return { id, title: String(r?.title ?? ''), html, version: typeof r?.version?.number === 'number' ? r.version.number : null, url: `https://${site}/wiki${webui}` };
     },
 
-    /** the 30 newest release epics in one product line's project (a RELEASE_PRODUCTS key, never user text) */
+    /** this quarter's release epics (newest 30) in one product line's project (a RELEASE_PRODUCTS key, never user text) */
     async releaseEpics(project: string): Promise<ReleaseEpic[]> {
       if (!RELEASE_PRODUCTS.some((p) => p.project === project)) throw new JiraError(`${project} is not a release product's project.`, 400);
-      const { issues } = await page(`project = ${project} AND issuetype = Epic AND summary ~ "Release" AND summary ~ "Activit*" ORDER BY created DESC`, RELEASE_EPIC_FIELDS, RELEASE_EPIC_LIMIT);
+      const { issues } = await page(releaseEpicJql(project, today()), RELEASE_EPIC_FIELDS, RELEASE_EPIC_LIMIT);
       return issues.map(mapReleaseEpic).filter((e): e is ReleaseEpic => !!e);
     },
 

@@ -103,7 +103,7 @@ export function PeopleView({ version }: { version: number }) {
   const [err, setErr] = useState('');
   const [from, setFrom] = useState<string | null>(null); // null = the active sprint
   const [project, setProject] = useState(ALL);
-  const [open, setOpen] = useState<Record<string, boolean>>({}); // person → epic rows shown (folded by default)
+  const [open, setOpen] = useState<Record<string, boolean>>({}); // the one person whose epic rows are shown (folded by default)
   const [overOnly, setOverOnly] = useState(false);
   const [reload, setReload] = useState(0);
   const [trend, setTrend] = useState<Record<string, boolean>>({}); // person → trend chart shown
@@ -169,7 +169,7 @@ export function PeopleView({ version }: { version: number }) {
     .filter((r) => !overOnly || shown.some((s) => r.cells[s.i].tickets > 0 && bandOf(r.cells[s.i].load) === 'red'));
   const overNow = activeIdx < 0 ? 0 : rows.filter((r) => r.cells[activeIdx].tickets > 0 && bandOf(r.cells[activeIdx].load) === 'red').length;
   const multi = rows.filter((r) => r.p.epics.filter((k) => !keep || keep.has(k)).length > 1).length;
-  const allOpen = rows.length > 0 && rows.every((r) => open[r.p.id]);
+  const anyOpen = rows.some((r) => open[r.p.id]);
   const hasBacklog = rows.some((r) => r.backlog.length > 0);
   // the whole team, grouped by team (app-wide team order), people A–Z within
   const groups = groupByTeam(rows, (r) => r.p.team, teamOrder);
@@ -233,7 +233,7 @@ export function PeopleView({ version }: { version: number }) {
           options={all.map((s) => ({ value: s.name, label: `${sprintName(s.name)} · ${fmtShort(s.startDate)}` }))} />
         {fromIdx !== 0 && <button type="button" className="link small" onClick={() => setFrom(all[0].name)}>Back to {sprintName(all[0].name)}</button>}
         <label className="small inline-check" data-nocopy><input type="checkbox" checked={overOnly} onChange={(e) => setOverOnly(e.target.checked)} /> Only over capacity</label>
-        <button type="button" className="link small" onClick={() => setOpen(Object.fromEntries(rows.map((r) => [r.p.id, !allOpen])))}>{allOpen ? 'Collapse all' : 'Show all epics'}</button>
+        {anyOpen && <button type="button" className="link small" onClick={() => setOpen({})}>Collapse</button>}
         <CopyButton title="Copy as a bullet list: each person → sprint (working, available, leave, days in Jira, load) → epic" />
       </div>
       {note && <div className="banner" data-nocopy>{note} <button type="button" className="link small" onClick={() => setNote('')}>Dismiss</button></div>}
@@ -298,7 +298,11 @@ export function PeopleView({ version }: { version: number }) {
               const projects = new Set(mine.flatMap((k) => epicOf.get(k)?.projects.map((x) => x.id) ?? []));
               return (
                 <Fragment key={p.id}>
-                  <tr className="alloc-person" onClick={() => setOpen({ ...open, [p.id]: !isOpen })} aria-expanded={isOpen}>
+                  <tr className="alloc-person" id={'person-' + p.id} onClick={() => {
+                    // one person open at a time; keep the clicked row in view as the one above folds
+                    setOpen(isOpen ? {} : { [p.id]: true });
+                    if (!isOpen) requestAnimationFrame(() => document.getElementById('person-' + p.id)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+                  }} aria-expanded={isOpen}>
                     <td>
                       {isOpen ? '▾' : '▸'} <b>{p.name}</b>
                       <div className="muted small">{mine.length ? `${mine.length} ${mine.length === 1 ? 'epic' : 'epics'}${projects.size > 1 ? ` · ${projects.size} projects` : ''}` : (data.sprintWork?.missing ?? []).includes(p.id) ? '' : 'no tickets in Jira sprints'}</div>

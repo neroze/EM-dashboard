@@ -23,6 +23,27 @@ export const releaseProduct = (id: unknown): ReleaseProduct => RELEASE_PRODUCTS.
 /** an epic key in one of the products' projects (also guards every JQL the key is spliced into) */
 export const RELEASE_EPIC_KEY = new RegExp(`^(${RELEASE_PRODUCTS.map((p) => p.project).join('|')})-\\d{1,7}$`);
 export const RELEASE_TASK_LIMIT = 100;
+
+/** first and last day of the calendar quarter holding `today` (YYYY-MM-DD) */
+export function quarterOf(today: string): { from: string; to: string } {
+  const y = Number(today.slice(0, 4)), q = Math.floor((Number(today.slice(5, 7)) - 1) / 3);
+  const last = new Date(Date.UTC(y, q * 3 + 3, 0)).getUTCDate();
+  const mm = (m: number) => String(m).padStart(2, '0');
+  return { from: `${y}-${mm(q * 3 + 1)}-01`, to: `${y}-${mm(q * 3 + 3)}-${mm(last)}` };
+}
+
+/** the release epics of THIS quarter in one product line's project. An Epic named for a release
+ *  ("Release …", "… Activity / Activities") that is due this quarter, was created this quarter, or
+ *  is still in progress (started earlier, not done yet). `project` must be a RELEASE_PRODUCTS key.
+ *  Quarter bounds are literal dates: Jira Cloud has no startOfQuarter() / endOfQuarter(). */
+export function releaseEpicJql(project: string, today: string): string {
+  if (!RELEASE_PRODUCTS.some((p) => p.project === project)) throw new Error(`${project} is not a release product's project.`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(today)) throw new Error('today must be YYYY-MM-DD.');
+  const { from, to } = quarterOf(today);
+  return `project = ${project} AND issuetype = Epic AND (summary ~ "Release*" OR summary ~ "Activit*")`
+    + ` AND ((duedate >= "${from}" AND duedate <= "${to}") OR created >= "${from}" OR statusCategory = "In Progress")`
+    + ` ORDER BY created DESC`;
+}
 export const RELEASE_EPIC_LIMIT = 30;
 export const HOURS_PER_DAY = 6;
 
@@ -60,6 +81,9 @@ export function artifactOf(summary: string): Artifact {
   for (const [a, re] of RULES) if (re.test(summary)) return a;
   return OTHER;
 }
+
+/** a task with no [Build-N] tag counts as this build (it ran on the first build) */
+export const DEFAULT_BUILD = 1;
 
 /** "[Build-3]" → [3]; "[Build-3, 4, 5]" → [3, 4, 5]; none → [] */
 export function buildsOf(summary: string): number[] {
@@ -119,11 +143,15 @@ export interface ReleaseView {
   artifacts: ArtifactRow[];
   assignees: AssigneeRow[];
   gaps: Record<Gap, string[]>;
-  tasks: (ReleaseTask & { artifact: Artifact; builds: number[] })[];
+  /** builds: the summary's [Build-N] tags, else [DEFAULT_BUILD] with buildDefault set */
+  tasks: (ReleaseTask & { artifact: Artifact; builds: number[]; buildDefault: boolean })[];
 }
 
 export function releaseView(epic: ReleaseEpic, raw: ReleaseTask[], today: string, opts: { incomplete?: boolean; planningDate?: string | null } = {}): ReleaseView {
-  const tasks = raw.map((t) => ({ ...t, artifact: artifactOf(t.summary), builds: buildsOf(t.summary) }));
+  const tasks = raw.map((t) => {
+    const tagged = buildsOf(t.summary);
+    return { ...t, artifact: artifactOf(t.summary), builds: tagged.length ? tagged : [DEFAULT_BUILD], buildDefault: !tagged.length };
+  });
   const counts = count(tasks);
   const open = tasks.filter((t) => t.cat !== 'done');
   const sum = (ts: typeof tasks, f: (t: ReleaseTask) => number | null) => ts.reduce((a, t) => a + (f(t) ?? 0), 0);
@@ -178,7 +206,7 @@ export function releaseView(epic: ReleaseEpic, raw: ReleaseTask[], today: string
   const gaps: Record<Gap, string[]> = {
     noFixVersion: tasks.filter((t) => !t.fixVersions.length).map((t) => t.key),
     otherFixVersion: relName ? tasks.filter((t) => t.fixVersions.length && t.fixVersions[0].name !== relName).map((t) => t.key) : [],
-    noBuildTag: tasks.filter((t) => !t.builds.length).map((t) => t.key),
+    noBuildTag: tasks.filter((t) => t.buildDefault).map((t) => t.key),
     noDueDate: tasks.filter((t) => !t.dueDate).map((t) => t.key),
     noEstimate: tasks.filter((t) => t.origSec === null).map((t) => t.key),
     noAssignee: tasks.filter((t) => !t.assigneeId).map((t) => t.key),

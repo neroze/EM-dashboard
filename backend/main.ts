@@ -194,6 +194,15 @@ async function settings(app: TinyApp) {
   };
 }
 
+/** a Jira call's failure as the board shows it: Jira's own message, a network failure as "Could not reach Jira",
+ *  and anything else (a bug on our side) with its real message, never disguised as a network problem */
+function jiraFailure(e: unknown): string {
+  if (e instanceof JiraError) return e.message;
+  const m = e instanceof Error ? e.message : String(e);
+  console.error('jira call failed:', e);
+  return e instanceof TypeError && /fetch|network/i.test(m) ? 'Could not reach Jira.' : `Could not load from Jira: ${m}`;
+}
+
 export const api: Record<string, TinyApiHandler> = {
   // ---- setup / status / sync ----------------------------------------------
   setup: async ({ companyDomain, apiKey, teamName, color }: { companyDomain: string; apiKey: string; teamName?: string; color?: string }, app) => {
@@ -400,8 +409,8 @@ export const api: Record<string, TinyApiHandler> = {
   /** the Guardsix Release Schedule Confluence page, live (nothing cached); the page parses it */
   getReleaseSchedule: async (_: unknown, app) => {
     const j = await getJira(app);
-    if (!j) return { jiraSite: null, page: null, fetchedAt: new Date().toISOString() };
-    try { return { jiraSite: j.site, page: await createJira(j.site, j.email, j.token, 60_000).confluencePage(RELEASE_SCHEDULE_PAGE), fetchedAt: new Date().toISOString() }; }
+    if (!j) return { jiraSite: null, products: RELEASE_PRODUCTS, page: null, fetchedAt: new Date().toISOString() };
+    try { return { jiraSite: j.site, products: RELEASE_PRODUCTS, page: await createJira(j.site, j.email, j.token, 60_000).confluencePage(RELEASE_SCHEDULE_PAGE), fetchedAt: new Date().toISOString() }; }
     catch (e) { throw new Error(e instanceof JiraError ? e.message : 'Could not reach Confluence.'); }
   },
   // ---- release readiness (live from Jira on every call; nothing cached) ---------
@@ -411,7 +420,7 @@ export const api: Record<string, TinyApiHandler> = {
     const j = await getJira(app);
     if (!j) return { ...base, jiraSite: null, epics: [] };
     try { return { ...base, jiraSite: j.site, epics: await createJira(j.site, j.email, j.token).releaseEpics(p.project) }; }
-    catch (e) { throw new Error(e instanceof JiraError ? e.message : 'Could not reach Jira.'); }
+    catch (e) { throw new Error(jiraFailure(e)); }
   },
   getRelease: async ({ epic }: { epic: string }, app) => {
     await whenReady();
@@ -426,7 +435,7 @@ export const api: Record<string, TinyApiHandler> = {
       const v = view.release.version;
       const outside = v ? await jira.outsideEpic(v.id, key) : { tickets: [], incomplete: false };
       return { jiraSite: j.site, fetchedAt: new Date().toISOString(), ...view, outside: { version: v?.name ?? null, ...outside, counts: outsideCounts(outside.tickets) } };
-    } catch (e) { throw new Error(e instanceof JiraError ? e.message : 'Could not reach Jira.'); }
+    } catch (e) { throw new Error(jiraFailure(e)); }
   },
   setReleasePlanningDate: async ({ epic, date }: { epic: string; date: string | null }) => {
     await whenReady();
@@ -475,7 +484,7 @@ export const api: Record<string, TinyApiHandler> = {
     if (!/^[^@\s]+@[^@\s]+$/.test(em)) throw new Error('Enter the email of your Atlassian account.');
     if (tk.length < 10) throw new Error('That does not look like a Jira API token.');
     try { await createJira(s, em, tk).myself(); }
-    catch (e) { throw new Error(e instanceof JiraError ? e.message : 'Could not reach Jira.'); }
+    catch (e) { throw new Error(jiraFailure(e)); }
     await setJira(app, { site: s, email: em, token: tk });
     return { configured: true, site: s, email: em };
   },

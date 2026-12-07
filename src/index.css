@@ -2132,3 +2132,50 @@ button.sd-alert:hover, button.sd-alert:focus-visible { background: color-mix(in 
 .alloc-grid tr.alloc-group > td { background: color-mix(in srgb, var(--accent) 6%, var(--panel)); padding-top: 5px; padding-bottom: 5px; border-top: 1px solid var(--line); }
 .alloc-grid tr.alloc-group > td:first-child { padding-left: 14px; }
 .alloc-grid tr.alloc-epic > td:first-child { padding-left: 26px; }
+
+/* ---- comfortable density: People board + Projects board ---------------- */
+/* People board grid */
+.alloc-grid { line-height: 1.5; }
+.alloc-grid th, .alloc-grid td { padding: 10px 14px; }
+.alloc-grid td { min-width: 170px; }
+.alloc-grid td:first-child { min-width: 210px; max-width: 290px; }
+.alloc-grid td .small + .small, .alloc-grid td div + div { margin-top: 2px; }
+.alloc-grid tr.alloc-person > td { padding-top: 14px; padding-bottom: 14px; }
+.alloc-grid tr.alloc-team > td { padding-top: 16px; padding-bottom: 10px; }
+.alloc-grid tr.alloc-group > td { padding-top: 9px; padding-bottom: 9px; }
+.alloc-grid tr.alloc-group > td:first-child { padding-left: 20px; }
+.alloc-grid tr.alloc-epic > td { padding-top: 8px; padding-bottom: 8px; }
+.alloc-grid tr.alloc-epic > td:first-child { padding-left: 34px; }
+.alloc-epic-name { max-width: 250px; }
+.alloc-bar { margin: 6px 0 5px; }
+.alloc-projects > td { padding: 14px 18px 18px 34px; }
+.pp-head { margin-bottom: 10px; }
+.pp-grid { gap: 14px; }
+.pp-proj { padding: 12px 14px; border-radius: 10px; }
+.pp-proj-head { margin-bottom: 8px; gap: 6px 10px; }
+.pp-tickets td { padding: 6px 6px; line-height: 1.45; }
+.pp-line { gap: 6px; margin-top: 5px; }
+.pp-chip { padding: 1px 9px; }
+
+/* Projects board: cards and what's inside them */
+.project-card { margin-bottom: 16px; }
+.project-card-head { padding: 14px 18px; row-gap: 10px; }
+.project-card-foot { padding: 8px 18px 9px 48px; }
+.project-card-body { padding: 10px 20px 20px; line-height: 1.5; }
+.project-card-body h3.sec { margin-top: 22px; margin-bottom: 10px; }
+.project-card-body table.list th, .project-card-body table.list td { padding: 9px 12px; }
+.project-card-body table.list.sub th, .project-card-body table.list.sub td { padding: 6px 10px; }
+.project-card-body .ov-mini td { padding: 6px 6px; }
+.project-card-body .leave-cell .small { margin-top: 2px; }
+/* People board: a gap between people (the page background shows through) */
+.alloc-grid tr.alloc-person > td { border-top: 10px solid var(--bg); }
+.alloc-grid tr.alloc-team + tr.alloc-person > td { border-top-width: 0; }
+.alloc-grid tr.alloc-person[aria-expanded="true"] > td { background: color-mix(in srgb, var(--accent) 5%, var(--panel)); }
+.alloc-grid tr.alloc-group > td:first-child, .alloc-grid tr.alloc-epic > td:first-child, .alloc-projects > td { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 35%, transparent); }
+
+.rel-key { gap: 4px; margin: 0; }
+.rel-key input { width: 110px; }
+
+.rs-jira { white-space: nowrap; }
+.rs-jira-ico { opacity: 0; font-size: 11px; transition: opacity .12s; }
+.rs-table tr:hover .rs-jira-ico, .rs-jira:focus-visible .rs-jira-ico { opacity: .7; }

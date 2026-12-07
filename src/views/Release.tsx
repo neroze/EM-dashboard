@@ -32,7 +32,7 @@ const CAT_ORDER: RelCat[] = ['inprogress', 'scheduled', 'todo', 'done'];
 const catLine = (c: RelCounts, sep = ', ') => [`${c.done} done`, `${c.inprogress} in progress`, ...(c.scheduled ? [`${c.scheduled} scheduled`] : []), `${c.todo} to do`].join(sep);
 const STATE = { complete: 'Complete', inprogress: 'In progress', notstarted: 'Not started', none: 'No tasks' } as const;
 const GAPS: { id: RelGap; label: string; conv: number; effect: string }[] = [
-  { id: 'noBuildTag', label: 'No [Build-N] tag', conv: 3, effect: 'Builds, tasks by build, artifact latest build' },
+  { id: 'noBuildTag', label: 'No [Build-N] tag', conv: 3, effect: 'Counted as Build-1 in builds, tasks by build, artifact latest build' },
   { id: 'noEstimate', label: 'No original estimate', conv: 6, effect: 'Overall estimate, scope added hours' },
   { id: 'noDueDate', label: 'No due date', conv: 8, effect: 'Never counted as overdue' },
   { id: 'noAssignee', label: 'No assignee', conv: 9, effect: 'Shows as Unassigned' },
@@ -136,10 +136,10 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
       r.epics = sortEpics(r.epics);
       setProducts(r.products); setSite(r.jiraSite); setEpics(r.epics);
       if (!r.jiraSite) { setErr('Connect Jira in Settings to see release readiness.'); return; }
-      // keep the current epic only while it is in this product's list (a refresh); none picked = the release schedule
-      setEpic((cur) => (cur && r.epics.some((e) => e.key === cur) ? cur : null));
       const proj = r.products.find((p) => p.id === r.product)?.project ?? '';
-      if (!r.epics.length) setErr(`No release epics in ${proj}: an Epic whose summary contains “Release” and “Activity” or “Activities”.`);
+      // keep the current epic on a refresh while it belongs to this product (it may have been opened by key); none = the schedule
+      setEpic((cur) => (cur && (r.epics.some((e) => e.key === cur) || cur.startsWith(proj + '-')) ? cur : null));
+      if (!r.epics.length) setErr(`No release epics in ${proj} this quarter: an Epic named “Release …” or “… Activities” that is due or was created this quarter, or is in progress. Open one by key instead.`);
     } catch (e: any) { if (n === epicSeq.current) { setEpics([]); setErr(String(e?.message ?? e)); } }
   }, []);
 
@@ -167,6 +167,15 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
     synced.current = version;
     void loadEpics(product); if (epic) void load(epic);
   }, [version]); // eslint-disable-line react-hooks/exhaustive-deps
+  // open any release epic by key (one the quarter list misses): it must be in this product's project
+  const [keyIn, setKeyIn] = useState('');
+  const proj = products.find((p) => p.id === product)?.project ?? '';
+  const keyOk = new RegExp(`^${proj}-\\d{1,7}$`).test(keyIn.trim().toUpperCase());
+  const openKey = () => {
+    const k = keyIn.trim().toUpperCase();
+    if (!proj || !new RegExp(`^${proj}-\\d{1,7}$`).test(k)) { setErr(`An epic key in ${proj || 'this product'} looks like ${proj || 'LP'}-1234.`); return; }
+    setErr(''); setKeyIn(''); setTf(NO_FILTER); setBurnOff(new Set()); setEpic(k);
+  };
   const setPlanning = async (date: string | null) => {
     if (!epic) return;
     try { await api.setReleasePlanningDate(epic, date); await load(epic); } catch (e: any) { setErr(String(e?.message ?? e)); }
@@ -179,9 +188,16 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
         options={(products.length ? products : [{ id: product, name: product, project: '' }]).map((p) => ({ value: p.id, label: <span>{p.name} {p.project && <span className="muted small">{p.project}</span>}</span> }))} />
       <span className="small muted">Release</span>
       {epics === null ? <span className="muted small">Loading…</span> : <Select<string> className="rel-pick" value={epic ?? ''} onChange={(k) => { if (!k) { seq.current++; setData(null); setLoading(false); setErr(''); } setEpic(k || null); setTf(NO_FILTER); setBurnOff(new Set()); }} minWidth={320} title="Pick a release epic"
-        display={(() => { const e = epics.find((x) => x.key === epic); return e ? <span>{e.summary} <span className="muted small">{e.key}</span></span> : <span>Release schedule <span className="muted small">this &amp; next month</span></span>; })()}
+        display={(() => { const e = epics.find((x) => x.key === epic); return e ? <span>{e.summary} <span className="muted small">{e.key}</span></span>
+          : epic ? <span>{data?.epic.key === epic ? data.epic.summary : epic} <span className="muted small">{epic} · opened by key</span></span>
+          : <span>Release schedule <span className="muted small">this &amp; next month</span></span>; })()}
         options={[{ value: '', label: <span><b>Release schedule</b> <span className="muted small">all products · this &amp; next month (Confluence)</span></span> },
-          ...epics.map((e) => ({ value: e.key, label: <EpicOption e={e} />, group: 'Release epics' }))]} />}
+          ...epics.map((e) => ({ value: e.key, label: <EpicOption e={e} />, group: 'Release epics · this quarter' })),
+          ...(epic && !epics.some((e) => e.key === epic) ? [{ value: epic, label: <span>{data?.epic.key === epic ? data.epic.summary : epic} <span className="muted small">{epic}</span></span>, group: 'Opened by key' }] : [])]} />}
+      <form className="row rel-key" onSubmit={(e) => { e.preventDefault(); openKey(); }} title={`Open any ${proj || ''} release epic by its key, e.g. one outside this quarter`}>
+        <input className="narrow-input" placeholder={`${proj || 'LP'}-1234`} value={keyIn} onChange={(e) => setKeyIn(e.target.value)} aria-label="Release epic key" spellCheck={false} />
+        <button type="submit" disabled={!keyOk}>Open</button>
+      </form>
       {epic && <button type="button" className="link small" onClick={() => { seq.current++; setData(null); setLoading(false); setErr(''); setEpic(null); }} title="Back to the release schedule">← Schedule</button>}
       {data && <span className="muted small"><JiraKey k={data.epic.key} site={site} /> · {data.epic.status}</span>}
       <div className="spacer" />
@@ -283,7 +299,7 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
                   {a.counts.total > 0 ? <>
                     <Stack c={a.counts} />
                     <div className="small">{a.counts.done}/{a.counts.total} done{a.counts.inprogress ? ` · ${a.counts.inprogress} in progress` : ''}{a.counts.scheduled ? ` · ${a.counts.scheduled} scheduled` : ''}</div>
-                    <div className="small muted">{a.latestBuild === null ? 'No build tag' : `Latest build: Build-${a.latestBuild}`}</div>
+                    <div className="small muted">{a.latestBuild === null ? 'No build yet' : `Latest build: Build-${a.latestBuild}`}</div>
                   </> : <div className="small muted">none yet</div>}
                 </div>
               ))}
@@ -291,7 +307,7 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
           </Section>
         ) },
         { key: 'builds', span: 1, node: (
-          <Section title="Builds triggered" note="highest [Build-N] in a summary">
+          <Section title="Builds triggered" note="highest [Build-N] in a summary; no tag counts as Build-1">
             <div className="rel-big"><b>{d.builds.triggered ?? '—'}</b> {d.builds.triggered !== null && <span className="muted">builds</span>}</div>
             {d.builds.rows.length > 0 ? (
               <div className="rel-scroll"><table className="ov-mini rel-tbl">
@@ -304,7 +320,7 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
                 </tbody>
               </table></div>
             ) : <p className="muted small">No task carries a [Build-N] tag.</p>}
-            {d.builds.untagged.length > 0 && <p className="muted small">{d.builds.untagged.length} without a build tag: <Keys keys={d.builds.untagged} site={site} max={6} /></p>}
+            {d.builds.untagged.length > 0 && <p className="muted small">{d.builds.untagged.length} without a build tag, counted as Build-1: <Keys keys={d.builds.untagged} site={site} max={6} /></p>}
           </Section>
         ) },
         { key: 'scope', span: 4, node: (
@@ -493,7 +509,7 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
                     </tr>
                     {open && rows.map((t) => (
                       <tr key={t.key}><td><JiraKey k={t.key} site={site} /></td><td className="rel-sum" title={t.summary}>{t.summary}</td>
-                        <td className="small">{t.artifact}</td><td className="small">{t.builds.length ? t.builds.join(', ') : <span className="muted">—</span>}</td>
+                        <td className="small">{t.artifact}</td><td className="small">{t.buildDefault ? <span className="muted" title="No [Build-N] tag in the summary: counted as Build-1">1</span> : t.builds.join(', ')}</td>
                         <td className="small">{t.assigneeName ?? <span className="muted">Unassigned</span>}</td>
                         <td className={'small' + (t.cat !== 'done' && t.dueDate && t.dueDate < d.today ? ' warn-text' : '')}>{t.dueDate ? fmtShort(t.dueDate) : <span className="muted">—</span>}</td>
                         <td className="num small">{t.origSec === null ? <span className="muted">—</span> : `${n1(t.origSec / 3600)} h`}</td>
