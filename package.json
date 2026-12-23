@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build --base=./",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --no-warnings --test test/domain.test.ts test/talent.test.ts",
+    "test": "node --experimental-strip-types --no-warnings --test test/domain.test.ts test/talent.test.ts test/quarterPlan.test.ts test/tableSort.test.ts test/burnGroups.test.ts test/bugHeatmap.test.ts test/sprintReport.test.ts",
     "typecheck": "tsc -p backend --noEmit && tsc -b"
   },
   "dependencies": {

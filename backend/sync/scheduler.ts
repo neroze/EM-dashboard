@@ -156,6 +156,10 @@ async function syncTeam(team: T.Team, client: BambooClient, demo: boolean, full:
       start: from, end: to, status: 'approved,requested,denied,canceled,superceded',
     });
     const scoped = new Map(repo.teamMembers(team.id).map((e) => [e.id, e.location]));
+    // the key owner's own leave too (My Leaves); they stay out of the team views
+    repo.setKeyOwner(team.id, teamSetting<string | null>(team.id, 'myEmployeeId', null));
+    const owner = repo.keyOwner(team.id);
+    if (owner && !scoped.has(owner.id)) scoped.set(owner.id, owner.location);
     const hol = holidayIndex(repo.holidays(from, to));
     const hoursPerDay = repo.getSetting('hoursPerDay', 8);
     const rows: LeaveRequestRow[] = [];

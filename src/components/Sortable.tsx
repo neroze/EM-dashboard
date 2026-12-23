@@ -365,10 +365,14 @@ export function Sortable({ id, items, className, label = 'widget', grid = false,
         const it = byKey.get(k)!;
         const p = pos.get(k);
         const span = grid ? spanOf(k) : 1;
+        // on the grid's outer edges the resize handles stay inside the widget (in the gap elsewhere):
+        // sticking out there would make the page scroll sideways / a little further down
+        const edgeR = !!p && p.left + p.width >= width - 1;
+        const edgeB = !!p && p.top + (units ? hOf(k) : (heights[k] ?? 0)) >= gridH - 1;
         return (
           <div key={k} data-key={k}
             ref={(el) => { if (el) els.current.set(k, el); else els.current.delete(k); }}
-            className={'sort-item' + (it.className ? ' ' + it.className : '') + (dragKey === k ? ' dragging' : '') + (dragKey && dragKey !== k ? ' drop-ok' : '') + (resizing?.key === k ? ' resizing' : '')}
+            className={'sort-item' + (it.className ? ' ' + it.className : '') + (dragKey === k ? ' dragging' : '') + (dragKey && dragKey !== k ? ' drop-ok' : '') + (resizing?.key === k ? ' resizing' : '') + (edgeR ? ' edge-r' : '') + (edgeB ? ' edge-b' : '')}
             style={grid && p ? { position: 'absolute', left: p.left, top: p.top, width: p.width, ...(units ? { height: hOf(k) } : {}) } : undefined}
             draggable={armed === k}
             onDragStart={(e) => {

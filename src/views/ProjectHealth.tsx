@@ -2,7 +2,7 @@
 // the team's real availability (BambooHR leave). Everyone works at 100%;
 // estimates are 6-hour days. Shows only "days of leave" per person — never
 // the leave type.
-import { Fragment, useEffect, useLayoutEffect, useState, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { holdPosition, restorePosition } from '../scrollAnchor.ts';
 import { api, type BandName, type Finish, type ForecastReport, type LeaveDate, type ProjectHealth, type ProjectInput, type ProjectsData, type ScopeRow, type ScopeSource, type SprintScopeData, type ReportEpicRow } from '../api.ts';
 import { fmtAgo, fmtRange, fmtShort, leaveRanges, sprintName } from '../format.ts';
@@ -20,7 +20,7 @@ const STATUS = { green: 'On track', amber: 'At risk', red: 'Off track' } as cons
 const ICON = { green: '●', amber: '▲', red: '■' } as const;
 const open = (url: string) => { if (url) void tiny.app.shell.open(url).catch(() => {}); };
 
-const OPEN_KEY = PROJECT_OPEN_KEY; // per-viewer: the one expanded project (accordion)
+const OPEN_KEY = PROJECT_OPEN_KEY; // set by another board to open one project's side panel
 const RANK = { red: 0, amber: 1, green: 2 } as const;
 /** off track first, then at risk, then by deadline */
 const byUrgency = (a: ProjectHealth, b: ProjectHealth) =>
@@ -87,16 +87,15 @@ function Bar({ label, value, sub, tone }: { label: string; value: number; sub: s
 
 export function ProjectHealthView({ version, onRed }: { version: number; onRed?: (n: number) => void }) {
   const [data, setData] = useState<ProjectsData | null>(null);
-  // undefined = never chosen (first visit), null = all closed, else the open project's id.
-  // Older versions stored { id: open } for several cards: keep the first open one.
-  const [openId, setOpenId] = useState<string | null | undefined>(() => {
+  // the project shown in the side panel: none until one is clicked, or the one
+  // another board asked for (the Overview's "open in Projects") — read once, then cleared
+  const [openId, setOpenId] = useState<string | null>(() => {
     try {
-      const v = JSON.parse(localStorage.getItem(OPEN_KEY) ?? '"__unset"');
-      if (v === '__unset') return undefined;
-      if (v && typeof v === 'object') return Object.keys(v).find((k) => v[k]) ?? null;
+      const v = JSON.parse(localStorage.getItem(OPEN_KEY) ?? 'null');
       return typeof v === 'string' ? v : null;
-    } catch { return undefined; }
+    } catch { return null; }
   });
+  useEffect(() => { try { localStorage.removeItem(OPEN_KEY); } catch { /* storage off */ } }, []);
   const [edit, setEdit] = useState<ProjectInput | null>(null);
   const [err, setErr] = useState('');
 
@@ -109,16 +108,13 @@ export function ProjectHealthView({ version, onRed }: { version: number; onRed?:
   useLayoutEffect(() => { restorePosition(); }, [data]);
 
   if (!data) return <div className="empty">{err || 'Loading…'}</div>;
-  // one card open at a time. First visit: the most urgent project open; afterwards whatever the viewer left
   const sorted = [...data.projects].sort(byUrgency);
-  const current = openId === undefined ? sorted[0]?.id ?? null : openId;
+  const current = openId && data.projects.some((x) => x.id === openId) ? openId : null;
   const isOpen = (id: string) => current === id;
-  const openOnly = (id: string | null) => {
-    setOpenId(id);
-    try { localStorage.setItem(OPEN_KEY, JSON.stringify(id)); } catch { /* private window: not remembered */ }
-    // the card above may have just folded: bring the opened card's header into view
-    if (id) requestAnimationFrame(() => document.getElementById('project-' + id)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
-  };
+  const openOnly = (id: string | null) => setOpenId(id);
+  const editOf = (p: ProjectHealth): ProjectInput => ({ id: p.id, key: p.key, name: p.ownName, track: p.track, tracked: p.tracked, issueType: p.issueType, startDate: p.startDate, deadline: p.deadline,
+    excludedEpics: p.linkedEpics.filter((e) => e.excluded).map((e) => e.key), linkedEpics: p.linkedEpics });
+  const shownP = current ? data.projects.find((x) => x.id === current)! : null;
   const offTrack = data.projects.filter((x) => x.health?.status === 'red').length;
   const jiraUrl = (key: string) => (data.jiraSite ? `https://${data.jiraSite}/browse/${encodeURIComponent(key)}` : '');
 
@@ -145,9 +141,6 @@ export function ProjectHealthView({ version, onRed }: { version: number; onRed?:
       <div className="row wrap">
         <span className="small"><b>{data.projects.length}</b> {data.projects.length === 1 ? 'project' : 'projects'}
           {offTrack > 0 && <span className="warn-text"> · {offTrack} off track</span>}</span>
-        {current && data.projects.length > 1 && (
-          <button type="button" className="link small" onClick={() => openOnly(null)}>Collapse</button>
-        )}
         <div className="spacer" />
         {!data.jiraSite && <span className="muted small">Connect Jira in Settings first</span>}
         <button type="button" className="primary" onClick={() => setEdit(newProject())}>Add project</button>
@@ -159,10 +152,14 @@ export function ProjectHealthView({ version, onRed }: { version: number; onRed?:
       ) : sorted.map((p) => (
         <ProjectPanel key={p.id} p={p} people={data.people} jiraUrl={jiraUrl}
           isOpen={isOpen(p.id)} onToggle={() => openOnly(isOpen(p.id) ? null : p.id)}
-          onEdit={() => setEdit({ id: p.id, key: p.key, name: p.ownName, track: p.track, tracked: p.tracked, issueType: p.issueType, startDate: p.startDate, deadline: p.deadline,
-            excludedEpics: p.linkedEpics.filter((e) => e.excluded).map((e) => e.key), linkedEpics: p.linkedEpics })}
+          onEdit={() => setEdit(editOf(p))}
           onRemove={() => remove(p)} onRefresh={() => refresh(p.id)} onChanged={load} />
       ))}
+
+      {shownP && (
+        <ProjectDrawer p={shownP} people={data.people} jiraUrl={jiraUrl} onClose={() => openOnly(null)}
+          onEdit={() => setEdit(editOf(shownP))} onRemove={() => remove(shownP)} onRefresh={() => refresh(shownP.id)} onChanged={load} />
+      )}
 
       {edit && <ProjectEditor value={edit} onCancel={() => setEdit(null)} onSave={async (v) => {
         const r = await saveProjectInput(v);
@@ -197,8 +194,8 @@ function ProjectPanel(props: {
   const stop = (fn: () => void) => (e: MouseEvent) => { e.stopPropagation(); fn(); };
   return (
     <section id={'project-' + p.id} className={'project-card' + (h ? ' status-' + h.status : ' status-none') + (isOpen ? ' open' : '')} data-copy>
-      <header className="project-card-head" onClick={onToggle} aria-expanded={isOpen}>
-        <span className="caret" aria-hidden="true">{isOpen ? '▾' : '▸'}</span>
+      <header className="project-card-head" onClick={onToggle} aria-expanded={isOpen} title="Open the project’s details">
+        <span className="caret" aria-hidden="true">›</span>
         <div className="pc-title">
           <h3>{p.name}</h3>
           <div className="muted small">
@@ -218,12 +215,6 @@ function ProjectPanel(props: {
         ) : <div className="pc-summary muted small">{p.error ?? 'No Jira data yet'}</div>}
         {h ? <CardBurn p={p} /> : <div className="pc-burn" />}
       </header>
-      {isOpen && (
-        <div className="project-card-body">
-          {p.error && <div className="banner">{p.error}</div>}
-          {h ? <ProjectBody {...props} /> : <div className="empty">No Jira data yet — refresh once Jira is connected.</div>}
-        </div>
-      )}
       <footer className="project-card-foot" data-nocopy>
         <span className="muted small" title={p.fetchedAt ? new Date(p.fetchedAt).toLocaleString() : undefined}>{p.fetchedAt ? `Synced from Jira ${fmtAgo(p.fetchedAt)}` : 'Not synced from Jira yet'}</span>
         <div className="pc-actions">
@@ -234,6 +225,55 @@ function ProjectPanel(props: {
         </div>
       </footer>
     </section>
+  );
+}
+
+/** a project's details in a panel on the right (60% of the window); Esc or a
+ *  click outside closes it */
+function ProjectDrawer(props: {
+  p: ProjectHealth; people: ProjectsData['people']; jiraUrl: (k: string) => string; onClose: () => void;
+  onEdit: () => void; onRemove: () => void; onRefresh: () => void; onChanged: () => void;
+}) {
+  const { p, jiraUrl, onClose, onEdit, onRemove, onRefresh } = props;
+  const h = p.health;
+  const body = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      // the project editor sits on top: Esc closes that first
+      if (e.key === 'Escape' && !document.querySelector('.sheet-backdrop')) onClose();
+    };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [onClose]);
+  useEffect(() => { body.current?.scrollTo({ top: 0 }); }, [p.id]); // another project: start at the top
+  return (
+    <div className="qp-drawer-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <aside ref={body} className={'qp-drawer project-drawer status-' + (h?.status ?? 'none')} role="dialog" aria-label={`${p.name} details`} data-copy>
+        <div className="qp-drawer-head project-drawer-head">
+          <div className="pd-title">
+            <h2>{p.name}</h2>
+            <div className="muted small">
+              <button type="button" className="link small" data-copy-keep onClick={() => open(jiraUrl(p.key))}>{p.key} ↗</button>
+              {p.ideaStatus && <> · {p.ideaStatus}</>} · <span className="nowrap">{fmtRange(p.startDate, p.deadline)}{windowSprints(p) && <> ({windowSprints(p)})</>}</span>
+              {h && <> · {h.epics.length} epics · {h.totals.open} open tickets</>}
+            </div>
+          </div>
+          {h && <Status b={h.status} />}
+          <div className="pc-actions" data-nocopy>
+            <span className="muted small" title={p.fetchedAt ? new Date(p.fetchedAt).toLocaleString() : undefined}>{p.fetchedAt ? `Synced ${fmtAgo(p.fetchedAt)}` : 'Not synced yet'}</span>
+            <button type="button" className="link small" onClick={onRefresh}>Refresh</button>
+            <button type="button" className="link small" onClick={onEdit}>Edit</button>
+            <button type="button" className="link small" onClick={onRemove}>Remove</button>
+            <CopyButton />
+          </div>
+          <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close project details" title="Close (Esc)">×</button>
+        </div>
+        <div className="project-card-body project-drawer-body">
+          {p.error && <div className="banner">{p.error}</div>}
+          {h ? <ProjectBody {...props} /> : <div className="empty">No Jira data yet — refresh once Jira is connected.</div>}
+        </div>
+      </aside>
+    </div>
   );
 }
 
@@ -804,7 +844,7 @@ function TasksByType({ h, jiraUrl }: { h: NonNullable<ProjectHealth['health']>; 
   const est = (t: (typeof h.tickets)[number]) => (t.done ? (t.originalDays ?? 0) : (t.remainingDays ?? t.originalDays ?? 0));
   const sum = (ts: typeof h.tickets, f: (t: (typeof h.tickets)[number]) => number) => ts.reduce((a, t) => a + f(t), 0);
   return (
-    <Section title="Tasks" note={`${h.tickets.length} under ${h.epics[0].key}, by type · ${groups.map(([k, ts]) => `${ts.length} ${k.toLowerCase()}`).join(' · ')}`}>
+    <Section title="Tasks" note={`${h.tickets.length} under ${h.epics[0].key}, by type · ${groups.map(([k, ts]) => `${ts.length} ${k.toLowerCase()}`).join(' · ')}`} initiallyOpen={false}>
       <table className="list cap project-table">
         <thead><tr><th>Ticket</th><th>Status</th><th>Assignee</th><th>Sprint</th><th className="num">Original (d)</th><th className="num">Done (d)</th><th className="num">Remaining (d)</th><th>Forecast done</th></tr></thead>
         <tbody>

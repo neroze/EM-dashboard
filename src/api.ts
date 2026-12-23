@@ -3,6 +3,7 @@
 import type {
   CalendarData, CapacityPeriod, Dashboard, LongLeaveCoverage, LongLeaveYear, YearSummary, Filters, LeaveRecord, Lookups, OverlapDay, SavedView, Sort, Status, Summary, UiFilters,
 } from './types.ts';
+import type { HeatCell, HeatQuery, HeatRow, HeatView, IssueRow, ProjectStatus as BugProjectStatus, Registry } from '../backend/domain/bugHeatmap.ts';
 import type { CopyTable, Layout, Level, Ratings, RosterPerson, TalentEmployee, WeightTable, Weights } from '../backend/domain/talent.ts';
 
 const call = <T>(method: string, params?: unknown): Promise<T> => tiny.api.call(method, params);
@@ -21,7 +22,18 @@ export function toFilters(f: UiFilters): Filters {
   };
 }
 
+export type { HeatCell, HeatQuery, HeatRow, HeatView, IssueRow, Registry, BugProjectStatus };
+export interface BugHeatmapData { jiraSite: string | null; syncing: boolean; projects: BugProjectStatus[]; registry: Registry; view: HeatView }
+export interface BugReconcile { project: string; year: number; jql: string; jira: number; local: number; incomplete: boolean; missing: string[]; extra: string[]; missingCount: number; extraCount: number }
+
 export const api = {
+  getBugHeatmap: (q: HeatQuery) => call<BugHeatmapData>('getBugHeatmap', q),
+  getBugRegistry: () => call<{ text: string; registry: Registry }>('getBugRegistry'),
+  saveBugRegistry: (text: string) => call<{ registry: Registry }>('saveBugRegistry', { text }),
+  discoverBugProjects: () => call<{ at: string; projects: { key: string; name: string }[]; error: string | null; statuses: BugProjectStatus[] }>('discoverBugProjects'),
+  syncBugHeatmap: (projects?: string[], full = false) => call<{ ok: boolean }>('syncBugHeatmap', { projects, full }),
+  reconcileBugHeatmap: (project: string, year: number) => call<BugReconcile>('reconcileBugHeatmap', { project, year }),
+  exportBugHeatmap: (query: HeatQuery, format: 'csv' | 'xlsx', path: string) => call<{ path: string; rows: number }>('exportBugHeatmap', { query, format, path }),
   setup: (companyDomain: string, apiKey: string, teamName?: string, color?: string) => call<{ ok: boolean; myEmployeeId: string }>('setup', { companyDomain, apiKey, teamName, color }),
   setupDemo: (teamName?: string, color?: string) => call<Status>('setupDemo', { teamName, color }),
   setTeamColor: (id: string, color: string) => call<Status>('setTeamColor', { id, color }),
@@ -34,11 +46,12 @@ export const api = {
   syncNow: () => call<Status>('syncNow'),
   getSyncLog: () => call<{ at: string; ok: number; records: number; error: string | null; durationMs: number }[]>('getSyncLog'),
   getLeave: (f: UiFilters, sort?: Sort) => call<LeaveRecord[]>('getLeave', { filters: toFilters(f), sort }),
+  getDrafts: (f: UiFilters, sort?: Sort) => call<LeaveRecord[]>('getDrafts', { filters: toFilters(f), sort }),
   getCalendar: (f: UiFilters) => call<CalendarData>('getCalendar', { filters: toFilters(f) }),
   getCapacity: (f: UiFilters, sprintId?: string | null, byMonth = false) => call<CapacityPeriod[]>('getCapacity', { filters: toFilters(f), sprintId, byMonth }),
   getOverlaps: (f: UiFilters, threshold?: number) => call<OverlapDay[]>('getOverlaps', { filters: toFilters(f), threshold }),
-  getDashboard: (f: UiFilters) => call<Dashboard>('getDashboard', { filters: toFilters(f) }),
-  getYearSummary: (f: UiFilters, year: number) => call<YearSummary>('getYearSummary', { filters: toFilters(f), year }),
+  getDashboard: (f: UiFilters, mine = false) => call<Dashboard>('getDashboard', { filters: toFilters(f), mine }),
+  getYearSummary: (f: UiFilters, year: number, mine = false) => call<YearSummary>('getYearSummary', { filters: toFilters(f), year, mine }),
   getLongLeave: (f: UiFilters, year: number) => call<LongLeaveYear>('getLongLeave', { filters: toFilters(f), year }),
   getLongLeaveCoverage: (f: UiFilters) => call<LongLeaveCoverage>('getLongLeaveCoverage', { filters: toFilters(f) }),
   approveRequest: (id: string) => call<{ ok: boolean }>('approveRequest', { id }),
@@ -73,9 +86,11 @@ export const api = {
   /** a team member's Jira account by hand (id, profile link or JQL); re-pulls the team's sprint tickets */
   linkJiraAccount: (employeeId: string, account: string) => call<{ ok: boolean; accountId: string; tickets: number; warning: string | null }>('linkJiraAccount', { employeeId, account }),
   reportUiError: (view: string, message: string, stack: string) => call<{ ok: boolean }>('reportUiError', { view, message, stack }),
-  getReleaseSchedule: () => call<{ jiraSite: string | null; page: { id: string; title: string; html: string; version: number | null; url: string } | null; fetchedAt: string }>('getReleaseSchedule'),
+  getReleaseSchedule: () => call<{ jiraSite: string | null; products: RelProduct[]; page: { id: string; title: string; html: string; version: number | null; url: string } | null; fetchedAt: string }>('getReleaseSchedule'),
   getReleaseEpics: (product: string) => call<{ products: RelProduct[]; product: string; jiraSite: string | null; epics: RelEpic[] }>('getReleaseEpics', { product }),
   getRelease: (epic: string) => call<ReleaseData>('getRelease', { epic }),
+  getReleaseBugs: () => call<{ jiraSite: string | null; fetchedAt: string; bugs: RelBugs | null }>('getReleaseBugs', {}),
+  getReleaseBurn: () => call<{ jiraSite: string | null; fetchedAt: string; burn: RelBurn | null }>('getReleaseBurn', {}),
   setReleasePlanningDate: (epic: string, date: string | null) => call<{ ok: boolean }>('setReleasePlanningDate', { epic, date }),
   getJiraStatus: () => call<JiraStatus>('getJiraStatus'),
   setJira: (site: string, email: string, token: string) => call<JiraStatus>('setJira', { site, email, token }),
@@ -261,9 +276,30 @@ export interface ProjectInput {
 
 // ---- release readiness (mirrors backend/domain/release.ts) ----
 export type RelCat = 'todo' | 'scheduled' | 'inprogress' | 'done';
+export interface RelBugCount { total: number; customer: number; snyk: number; internal: number; open: number; customerOpen: number }
+export interface RelBugLine extends RelBugCount { product: string; project: string; jql: string; components: (RelBugCount & { name: string; jql: string })[]; error: string | null; incomplete: boolean }
+export interface RelBugSprint { id: string; name: string; start: string | null; state: string }
+export interface RelCustomerBug { key: string; product: string; project: string; kind?: 'customer' | 'snyk' | 'internal'; cat: 'todo' | 'scheduled' | 'inprogress' | 'done'; components: string[]; sprint: RelBugSprint | null; zendesk: number; created: string | null }
+export interface RelBugs { quarter: { from: string; to: string }; lines: RelBugLine[]; total: RelBugCount; filters: { customer: string; snyk: string; internal: string; open: string }; rows: RelCustomerBug[] }
+export interface RelBurnMeasure { tasks: number; done: number; estimateH: number; loggedH: number; remainingH: number; burnedH: number; estimateD: number; loggedD: number; remainingD: number; burnedD: number; burnPct: number | null }
+export interface RelBurnRow extends RelBurnMeasure { key: string; summary: string; status: string; cat: RelCat; product: string; project: string; created: string | null; dueDate: string | null }
+export interface RelBurn {
+  quarter: { from: string; to: string };
+  rows: RelBurnRow[];
+  total: RelBurnMeasure & { releases: number };
+  products: { product: string; project: string; releases: number; burnedH: number; burnedD: number }[];
+  /** per team, by each task's assignee; 'No assignee' / 'Outside your teams' are buckets, not teams */
+  teams?: RelTeamBurn[];
+  /** per assignee (display name only), most burned first; "No assignee" last */
+  assignees?: RelAssigneeBurn[];
+  incomplete: boolean;
+}
+export interface RelTeamBurnRelease { key: string; summary: string; product: string; project: string; tasks: number; done: number; burnedD: number; estimateD: number; remainingD: number; burnPct: number | null }
+export interface RelAssigneeBurn { name: string; team: string; tasks: number; done: number; burnedD: number; estimateD: number; remainingD: number; loggedD: number; burnPct: number | null; releases: (RelTeamBurnRelease & { loggedD: number })[] }
+export interface RelTeamBurn { team: string; tasks: number; done: number; burnedH: number; burnedD: number; estimateD: number; remainingD: number; loggedD: number; burnPct: number | null; releases: RelTeamBurnRelease[] }
 export interface RelCounts { total: number; done: number; inprogress: number; scheduled: number; todo: number }
 /** a product line with a release board: its Jira project holds the release epics */
-export interface RelProduct { id: string; name: string; project: string }
+export interface RelProduct { id: string; name: string; project: string; aliases?: readonly string[] }
 export interface RelEpic { key: string; summary: string; status: string; cat: RelCat; created: string | null; dueDate: string | null }
 export interface RelFixVersion { id: string; name: string; releaseDate: string | null; released: boolean }
 export interface RelTask {
@@ -271,13 +307,15 @@ export interface RelTask {
   assigneeId: string | null; assigneeName: string | null;
   created: string | null; dueDate: string | null; resolved: string | null;
   origSec: number | null; remSec: number | null; spentSec: number | null;
-  fixVersions: RelFixVersion[]; artifact: string; builds: number[];
+  fixVersions: RelFixVersion[]; artifact: string; builds: number[]; buildDefault: boolean;
+  /** capacity burned: logged, or the estimate used up when more (h) */ burnedH: number;
 }
 export type RelGap = 'noFixVersion' | 'otherFixVersion' | 'noBuildTag' | 'noDueDate' | 'noEstimate' | 'noAssignee';
 export interface ReleaseData {
   jiraSite: string; fetchedAt: string; epic: RelEpic; today: string; incomplete: boolean;
   counts: RelCounts; pctDone: number | null;
   hours: { estimate: number; remaining: number; logged: number; withoutEstimate: number };
+  burn: { hours: number; days: number; pct: number | null; people: number };
   days: { estimate: number; remaining: number; duration: number; remainingDuration: number; durationBy: string | null; remainingBy: string | null };
   planning: { day: string | null; inferred: string | null; manual: string | null };
   scopeAdded: { tasks: number; hours: number; days: number; rows: { key: string; summary: string; created: string; estimateH: number | null; cat: RelCat }[] };
@@ -285,7 +323,7 @@ export interface ReleaseData {
   overdue: { key: string; summary: string; dueDate: string; daysLate: number; assigneeName: string | null; cat: RelCat }[];
   release: { date: string | null; version: RelFixVersion | null; daysTo: number | null };
   artifacts: { artifact: string; counts: RelCounts; state: 'complete' | 'inprogress' | 'notstarted' | 'none'; latestBuild: number | null; keys: string[] }[];
-  assignees: (RelCounts & { name: string; accountId: string | null; estimateH: number; remainingH: number; estimateD: number; remainingD: number; loggedH: number; loggedD: number })[];
+  assignees: (RelCounts & { name: string; accountId: string | null; estimateH: number; remainingH: number; estimateD: number; remainingD: number; loggedH: number; loggedD: number; burnedH: number; burnedD: number })[];
   gaps: Record<RelGap, string[]>;
   tasks: RelTask[];
   outside: { version: string | null; incomplete: boolean; counts: RelCounts; tickets: { key: string; summary: string; status: string; cat: RelCat; type: string; assigneeName: string | null }[] };
@@ -308,3 +346,47 @@ export interface ResourceUsage {
 export type { SprintScope, ScopeRow, ScopeGroup, ScopeSource } from '../backend/domain/sprintScope.ts';
 import type { SprintScope as _SprintScope } from '../backend/domain/sprintScope.ts';
 export type SprintScopeData = _SprintScope & { sprints: string[]; today: string };
+
+// ---- quarter plan --------------------------------------------------------------
+export type {
+  EstimateChange, FitEpic, FitMember, FitSprint, Flag as PlanFlag, PersonFit, PersonSprint, PlanSettings, PlanSprint, ProjectFit, QuarterView, Risk,
+} from '../backend/domain/quarterPlan.ts';
+import type { PlanSettings as _PlanSettings, QuarterView as _QuarterView } from '../backend/domain/quarterPlan.ts';
+export type QuarterPlanData = _QuarterView & {
+  jiraSite: string | null;
+  quarters: { id: string; projects: number; planned: boolean }[];
+  refreshing: boolean;
+  /** the quarter running today, and the one being planned (the default) */
+  current: string; next: string;
+  roster: { id: string; name: string; team: string }[];
+};
+export const planApi = {
+  get: (quarter?: string) => call<QuarterPlanData>('getQuarterPlan', { quarter }),
+  saveSettings: (s: Partial<_PlanSettings>) => call<_PlanSettings>('saveQuarterSettings', s),
+  saveProject: (p: { id?: string; quarter?: string; name: string }) => call<{ id: string }>('saveQuarterProject', p),
+  deleteProject: (id: string) => call<{ ok: boolean }>('deleteQuarterProject', { id }),
+  linkEpic: (projectId: string, key: string) => call<{ ok: boolean; warning: string | null }>('linkQuarterEpic', { projectId, key }),
+  unlinkEpic: (projectId: string, key: string) => call<{ ok: boolean }>('unlinkQuarterEpic', { projectId, key }),
+  setManual: (key: string, days: number | null) => call<{ ok: boolean }>('setManualEstimate', { key, days }),
+  setProjectEstimate: (projectId: string, days: number | null) => call<{ ok: boolean }>('setProjectEstimate', { projectId, days }),
+  setMember: (projectId: string, personId: string, pct: number | null) => call<{ ok: boolean }>('setQuarterMember', { projectId, personId, pct }),
+  refresh: (quarter?: string) => call<{ errors: string[] }>('refreshQuarterPlan', { quarter }),
+  markSeen: (id: string) => call<{ ok: boolean }>('markEstimateChangeSeen', { id }),
+};
+
+// ---- WebApplication sprint report ----------------------------------------------
+export type {
+  Cell as SrCell, DueGroup, DueSummary, DueTicket, MetricRow as SrMetric, ScopeId as SrScope, SprintBurn, SprintHistory, SprintReport, SprintRow,
+} from '../backend/domain/sprintReport.ts';
+import type { PersonSprintDetail as _PersonSprint, SprintHistory as _SprintHistory, SprintReport as _SprintReport, SprintRow as _SprintRow } from '../backend/domain/sprintReport.ts';
+export type { PersonSprintDetail } from '../backend/domain/sprintReport.ts';
+export type SprintTeam = 'soc' | 'dp' | 'abrd' | 'fleet' | 'edr';
+export interface SprintMappingData { jiraSite: string | null; sprints: _SprintRow[]; pageUrl: string; prompt: string; today: string; error: string | null }
+export const sprintApi = {
+  mapping: () => call<SprintMappingData>('getSprintMapping'),
+  history: (sprint: string, team: SprintTeam = 'soc') => call<_SprintHistory>('getSprintHistory', { sprint, team }),
+  report: (sprint: string, team: SprintTeam = 'soc') => call<{ jiraSite: string; fetchedAt: string; report: _SprintReport }>('getSprintReport', { sprint, team }),
+  /** the person lookup: Jira users by name, then one person's sprint details (any team, any project) */
+  findPeople: (query: string) => call<{ accountId: string; name: string }[]>('findSprintPeople', { query }),
+  person: (accountId: string, name: string) => call<{ jiraSite: string; person: _PersonSprint }>('getPersonSprint', { accountId, name }),
+};

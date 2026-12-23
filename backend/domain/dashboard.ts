@@ -31,7 +31,7 @@ export interface Ranked {
 }
 /** one working day of the month: distinct people away, days by type */
 export interface DailyPoint { day: string; people: number; byType: Record<string, number> }
-export interface DashSection { today: DashPeriod; week: DashPeriod; nextWeek: DashPeriod; month: DashPeriod; sameDay: SameDay[]; ranking: Ranked[]; daily: DailyPoint[] }
+export interface DashSection { today: DashPeriod; tomorrow: DashPeriod; week: DashPeriod; nextWeek: DashPeriod; month: DashPeriod; sameDay: SameDay[]; ranking: Ranked[]; daily: DailyPoint[] }
 export type SprintRole = 'previous' | 'current' | 'next' | 'upcoming';
 export interface SprintPerson {
   employeeId: string; person: string; team: string;
@@ -51,6 +51,7 @@ export interface SprintDef { name: string; startDate: string; endDate: string }
 
 export interface Dashboard {
   today: string;
+  tomorrow: string;
   week: { from: string; to: string };
   nextWeek: { from: string; to: string };
   month: { from: string; to: string };
@@ -169,6 +170,7 @@ export function dashRanges(t: string) {
   const monthFrom = t.slice(0, 8) + '01';
   const thisMon = addDays(nextMon, -7);
   return {
+    tomorrow: addDays(t, 1),
     week: { from: thisMon, to: addDays(thisMon, 6) },
     nextWeek: { from: nextMon, to: addDays(nextMon, 6) },
     month: { from: monthFrom, to: addDays(addMonths(monthFrom, 1), -1) },
@@ -243,6 +245,7 @@ function section(t: string, r: ReturnType<typeof dashRanges>, recs: DashRecord[]
   return {
     daily,
     today: period(t, t, byId, mine, ['planned', 'draft', 'denied']),
+    tomorrow: period(r.tomorrow, r.tomorrow, byId, mine, ['planned', 'draft', 'denied']),
     week: period(r.week.from, r.week.to, byId, mine, ['planned', 'draft']),
     nextWeek: period(r.nextWeek.from, r.nextWeek.to, byId, mine, ['planned', 'draft']),
     month: period(r.month.from, r.month.to, byId, mine, ['planned', 'draft']),

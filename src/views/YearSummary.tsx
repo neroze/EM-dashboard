@@ -14,7 +14,7 @@ import { useListMode } from '../state/listMode.ts';
 import { TeamTag } from '../components/TeamColor.tsx';
 import { useTeamGroups } from '../teamColors.ts';
 
-type Q = 1 | 2 | 3 | 4;
+export type Q = 1 | 2 | 3 | 4;
 type Metric = 'days' | 'requests';
 const QS: Q[] = [1, 2, 3, 4];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -24,18 +24,30 @@ const SERIES = [
 ];
 const n2 = (n: number) => +n.toFixed(2);
 
-export function YearSection({ filters, version, color }: { filters: UiFilters; version: number; color: (type: string) => string }) {
+/** the current calendar quarter, 1–4 */
+export const currentQuarter = (d = new Date()): Q => (Math.floor(d.getMonth() / 3) + 1) as Q;
+
+export function YearSection({ filters, version, color, title = 'Quarter summary', quarters: initial = QS, layoutId = 'dash.year', mine = false }: {
+  filters: UiFilters; version: number; color: (type: string) => string;
+  title?: string;
+  /** quarters selected to start with (default: all four) */
+  quarters?: Q[];
+  /** saved widget order key — give each instance on one page its own */
+  layoutId?: string;
+  /** only the API key owner's own leave (My Leaves) */
+  mine?: boolean;
+}) {
   const [year, setYear] = useState(() => new Date().getFullYear());
-  const [sel, setSel] = useState<Set<Q>>(() => new Set(QS));
+  const [sel, setSel] = useState<Set<Q>>(() => new Set(initial));
   const [metric, setMetric] = useState<Metric>('days');
   const [data, setData] = useState<YearSummary | null>(null);
   const who = JSON.stringify([filters.teams, filters.people, filters.locations]);
 
   useEffect(() => {
     let live = true;
-    void api.getYearSummary(filters, year).then((d) => { if (live) setData(d); });
+    void api.getYearSummary(filters, year, mine).then((d) => { if (live) setData(d); });
     return () => { live = false; };
-  }, [year, who, version]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [year, mine ? '' : who, version, mine]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const nowYear = Number((data?.today ?? '').slice(0, 4)) || year;
   const firstYear = Math.min(nowYear, Number((data?.dataFrom ?? '').slice(0, 4)) || nowYear);
@@ -74,7 +86,7 @@ export function YearSection({ filters, version, color }: { filters: UiFilters; v
     <section className="dash-sec year">
       <div className="dash-sec-head">
         <span className="dash-chip">▦</span>
-        <h2>Quarter summary</h2>
+        <h2>{title}</h2>
         <Select title="Year" value={year} onChange={setYear} options={years.map((y) => ({ value: y, label: String(y) }))} />
         <div className="seg" role="group" aria-label="Quarters">
           {QS.map((q) => (
@@ -86,10 +98,10 @@ export function YearSection({ filters, version, color }: { filters: UiFilters; v
       </div>
 
       {!data ? <div className="widget"><div className="w-empty">Loading…</div></div> : (
-        <Sortable grid units maxCols={4} minCol={290} id="dash.year" className="year-grid" items={[
+        <Sortable grid units maxCols={4} minCol={290} id={layoutId} className="year-grid" items={[
           { key: 'totals', span: 2, node: (
           <div className="widget" data-copy>
-            <div className="w-head"><span className="w-title">Selected quarters by team</span><span className="w-range">{selLabel} {year}</span><CopyButton /></div>
+            <div className="w-head"><span className="w-title">{mine ? 'Selected quarters' : 'Selected quarters by team'}</span><span className="w-range">{selLabel} {year}</span><CopyButton /></div>
             <TeamQuarters quarters={quarters} sel={sel} leave={leave} wfh={wfh} />
           </div>
           ) },
@@ -111,12 +123,12 @@ export function YearSection({ filters, version, color }: { filters: UiFilters; v
             <LineChart months={data.months} metric={metric} sel={sel} year={year} today={data.today} />
           </div>
           ) },
-          { key: 'leavePeople', node: (
+          // one person on My Leaves: a per-person breakdown says nothing new
+          ...(mine ? [] : [{ key: 'leavePeople', node: (
           <PersonWidget title="Leave by person" range={selLabel} t={leave} color={SERIES[0].color} empty="Nobody took leave in the selected quarters." />
-          ) },
-          { key: 'wfhPeople', node: (
+          ) }, { key: 'wfhPeople', node: (
           <PersonWidget title="Work from home by person" range={selLabel} t={wfh} color={SERIES[1].color} empty="Nobody worked from home in the selected quarters." />
-          ) },
+          ) }]),
           { key: 'types', node: (
           <div className="widget" data-copy>
             <div className="w-head"><span className="w-title">Leave by type</span><span className="w-range">{selLabel}</span><CopyButton /></div>

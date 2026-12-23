@@ -30,6 +30,8 @@ const TypeColors = createContext<(type: string) => string>(() => 'var(--c-other)
 type OpenClash = (list: WfhConflict[], e: React.MouseEvent, heading?: string) => void;
 const ClashOpen = createContext<OpenClash>(() => {});
 const useColor = () => useContext(TypeColors);
+/** false on My Leaves: nobody approves their own request */
+const CanApprove = createContext(true);
 const n2 = (n: number) => +n.toFixed(2);
 
 export function DashboardView({ data, typeOrder, filters, version }: {
@@ -37,6 +39,32 @@ export function DashboardView({ data, typeOrder, filters, version }: {
   filters: UiFilters;
   version: number;
   typeOrder: string[];
+}) {
+  return (
+    <DashFrame data={data} typeOrder={typeOrder}>
+      {(data, color) => (
+        <Sortable id="dash.sections" label="section" className="dash-sections" items={[
+          { key: 'leave', node: <Section title="Leave" kind="leave" s={data.leave} d={data} /> },
+          { key: 'sprint', node: <SprintSection sprints={data.sprints} /> },
+          { key: 'wfh', node: <Section title="Work from home" kind="wfh" s={data.wfh} d={data} note={wfhNote(data)} /> },
+          { key: 'year', node: <YearSection filters={filters} version={version} color={color} /> },
+        ]} />
+      )}
+    </DashFrame>
+  );
+}
+
+export const wfhNote = (d: Dashboard) =>
+  d.wfhTypes.length ? d.wfhTypes.join(', ') : 'No work-from-home type found — book WFH in BambooHR as a time-off type named like “Work From Home” or “WFH”.';
+
+/** what every dashboard-style board shares: one colour per leave type, the
+ *  WFH-clash popover + alert, and the Auto layout / Reset layout bar */
+export function DashFrame({ data, typeOrder, children, approve = true }: {
+  data: Dashboard | null;
+  typeOrder: string[];
+  /** show ✓ Approve on drafts (off for your own leave) */
+  approve?: boolean;
+  children: (data: Dashboard, color: (type: string) => string) => React.ReactNode;
 }) {
   const [clashPop, setClashPop] = useState<{ list: WfhConflict[]; heading?: string; x: number; y: number } | null>(null);
   const color = useMemo(() => {
@@ -48,6 +76,7 @@ export function DashboardView({ data, typeOrder, filters, version }: {
   if (!data) return <div className="empty">Loading…</div>;
   const openClash: OpenClash = (list, e, heading) => setClashPop({ list, heading, x: e.clientX, y: e.clientY });
   return (
+    <CanApprove.Provider value={approve}>
     <ClashOpen.Provider value={openClash}>
     {clashPop && <ClashPopover {...clashPop} today={data.today} onClose={() => setClashPop(null)} />}
     <TypeColors.Provider value={color}>
@@ -61,16 +90,11 @@ export function DashboardView({ data, typeOrder, filters, version }: {
           <button type="button" className="link small" onClick={resetLayouts} title="Put every section and widget back in its default order">Reset layout</button>
         </div>
         {upcomingClashes(data.wfhConflicts, data.today).length > 0 && <WfhConflictAlert list={upcomingClashes(data.wfhConflicts, data.today)} today={data.today} />}
-        <Sortable id="dash.sections" label="section" className="dash-sections" items={[
-          { key: 'leave', node: <Section title="Leave" kind="leave" s={data.leave} d={data} /> },
-          { key: 'sprint', node: <SprintSection sprints={data.sprints} /> },
-          { key: 'wfh', node: <Section title="Work from home" kind="wfh" s={data.wfh} d={data}
-            note={data.wfhTypes.length ? data.wfhTypes.join(', ') : 'No work-from-home type found — book WFH in BambooHR as a time-off type named like “Work From Home” or “WFH”.'} /> },
-          { key: 'year', node: <YearSection filters={filters} version={version} color={color} /> },
-        ]} />
+        {children(data, color)}
       </div>
     </TypeColors.Provider>
     </ClashOpen.Provider>
+    </CanApprove.Provider>
   );
 }
 
@@ -173,8 +197,9 @@ function groupByType(items: DashItem[]) {
   return [...g].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
 }
 
-function PeriodWidget({ title, range, p, statuses, clash }: { title: string; range: string; p: DashPeriod; statuses: AppStatus[]; clash: ClashFn }) {
+export function PeriodWidget({ title, range, p, statuses, clash }: { title: string; range: string; p: DashPeriod; statuses: AppStatus[]; clash: ClashFn }) {
   const color = useColor();
+  const canApprove = useContext(CanApprove);
   const openClash = useContext(ClashOpen);
   const [only, setOnly] = useState<AppStatus | null>(null);
   const [mode, setMode] = useListMode('period:' + title);
@@ -205,7 +230,7 @@ function PeriodWidget({ title, range, p, statuses, clash }: { title: string; ran
         detail: <><span className="sd-type"><i className="type-sq" style={{ '--tc': color(i.typeName) } as React.CSSProperties} />{i.typeName}</span>
           <span className="sd-when">{fmtShort(i.startDate)}{i.endDate !== i.startDate ? `–${fmtShort(i.endDate)}` : ''}</span></>,
         actions: <>
-          {i.status === 'draft' && <button type="button" className="approve icon" title="Approve in BambooHR" aria-label={`Approve ${i.person}’s leave`} onClick={() => approveLeave(i)}>✓</button>}
+          {i.status === 'draft' && canApprove && <button type="button" className="approve icon" title="Approve in BambooHR" aria-label={`Approve ${i.person}’s leave`} onClick={() => approveLeave(i)}>✓</button>}
           {i.url && <button type="button" className="link small" title="Open in BambooHR" onClick={() => openInBamboo(i.url!)}>↗</button>}
         </>,
       }))} />
@@ -466,12 +491,12 @@ function WfhConflictAlert({ list, today }: { list: WfhConflict[]; today: string 
 
 /** an item's clash inside a widget's window: the short hover text, and the
  *  clashes (days trimmed to the window) the popover explains */
-interface Clash { text: string; list: WfhConflict[] }
-type ClashFn = (i: DashItem, from: string, to: string) => Clash | undefined;
+export interface Clash { text: string; list: WfhConflict[] }
+export type ClashFn = (i: DashItem, from: string, to: string) => Clash | undefined;
 
 /** leave items: "WFH already approved on …"; WFH items: "leave … on …".
  *  Only the clash days inside the widget's own window count. */
-function clashLookup(d: Dashboard, kind: 'leave' | 'wfh'): ClashFn {
+export function clashLookup(d: Dashboard, kind: 'leave' | 'wfh'): ClashFn {
   const by = new Map<string, WfhConflict[]>();
   for (const c of d.wfhConflicts ?? []) {
     const k = kind === 'leave' ? c.leaveId : c.wfhId;
@@ -561,8 +586,9 @@ function ClashPopover({ list, heading, x, y, today, onClose }: { list: WfhConfli
 }
 
 /** this week (Mon–Sun), split at today: already passed vs today and coming */
-function WeekWidget({ title, p, today, clash }: { title: string; p: DashPeriod; today: string; clash: ClashFn }) {
+export function WeekWidget({ title, p, today, clash }: { title: string; p: DashPeriod; today: string; clash: ClashFn }) {
   const color = useColor();
+  const canApprove = useContext(CanApprove);
   const openClash = useContext(ClashOpen);
   const [mode, setMode] = useListMode('week:' + title);
   const live = p.items.filter((i) => i.status !== 'denied');
@@ -574,7 +600,7 @@ function WeekWidget({ title, p, today, clash }: { title: string; p: DashPeriod; 
     detail: <><span className="sd-type"><i className="type-sq" style={{ '--tc': color(i.typeName) } as React.CSSProperties} />{i.typeName}</span>
       <span className="sd-when">{fmtShort(i.startDate)}{i.endDate !== i.startDate ? `–${fmtShort(i.endDate)}` : ''}{i.startDate < today && i.endDate >= today ? ' · ongoing' : ''}</span></>,
     actions: <>
-      {i.status === 'draft' && <button type="button" className="approve icon" title="Approve in BambooHR" aria-label={`Approve ${i.person}’s leave`} onClick={() => approveLeave(i)}>✓</button>}
+      {i.status === 'draft' && canApprove && <button type="button" className="approve icon" title="Approve in BambooHR" aria-label={`Approve ${i.person}’s leave`} onClick={() => approveLeave(i)}>✓</button>}
       {i.url && <button type="button" className="link small" title="Open in BambooHR" onClick={() => openInBamboo(i.url!)}>↗</button>}
     </>,
   });
