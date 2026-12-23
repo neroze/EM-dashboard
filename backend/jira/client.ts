@@ -53,7 +53,8 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       if (!res.ok) {
         const hint = res.status === 401 ? ' — check the email and API token'
           : res.status === 403 ? ' — your Jira account lacks access'
-          : res.status === 404 ? ' — not found (check the key and site)' : '';
+          : res.status === 404 ? ' — not found (check the key and site)'
+          : res.status === 410 ? ' — Atlassian has retired this API endpoint' : '';
         throw new JiraError(`Jira ${res.status} on ${path.split('?')[0]}${hint}`, res.status);
       }
       let text: string;
@@ -234,7 +235,8 @@ export function createJira(site: string, email: string, token: string, timeoutMs
     async confluencePage(id: string): Promise<{ id: string; title: string; html: string; version: number | null; url: string }> {
       if (!/^\d{1,15}$/.test(id)) throw new JiraError('A Confluence page id is digits only.', 400);
       let r: any;
-      try { r = await request('GET', `https://${site}/wiki/rest/api/content/${id}?expand=body.view,version`); }
+      // v2 pages API: the v1 /wiki/rest/api/content endpoint is retired on Atlassian Cloud (410 Gone)
+      try { r = await request('GET', `https://${site}/wiki/api/v2/pages/${id}?body-format=view`); }
       catch (e) {
         if (e instanceof JiraError && (e.status === 401 || e.status === 403 || e.status === 404))
           throw new JiraError(`Confluence ${e.status}: the Jira account in Settings cannot read page ${id}${e.status === 401 ? ' (check the email and API token)' : ' (it needs view access to the page)'}.`, e.status);
