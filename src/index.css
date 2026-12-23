@@ -260,6 +260,7 @@ table.list { width: 100%; border-collapse: collapse; background: var(--panel); b
 .list.compact td, .list.compact th { padding: 3px 8px; }
 .list-foot { padding: 6px 2px; }
 .list-mode { gap: 10px; align-items: center; padding: 4px 2px 8px; flex-wrap: wrap; }
+.list-mode .list-copy { height: 24px; line-height: 22px; font-size: 12px; border-color: var(--line); } /* always visible: the list's only action */
 .cap-period h3 { margin: 14px 0 6px; font-size: 14px; }
 .cap-team { cursor: pointer; }
 .cap-team:hover { background: var(--panel-2); }
