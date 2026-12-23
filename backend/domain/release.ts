@@ -11,14 +11,23 @@
 /** Confluence: "Guardsix Release Schedule", the release board's landing view (read live) */
 export const RELEASE_SCHEDULE_PAGE = '4799267521';
 
+export interface ReleaseProduct {
+  id: string; name: string; project: string;
+  /** other names the Confluence schedule uses for this line's products (matched as whole words; the longest match wins) */
+  aliases: readonly string[];
+}
 /** the product lines with a release board, each one Jira project; the first is the default */
-export const RELEASE_PRODUCTS = [
-  { id: 'logpoint', name: 'Logpoint', project: 'LP' },
-  { id: 'fleet', name: 'Fleet', project: 'COM' },
-  { id: 'lpsm', name: 'LPSM', project: 'LSPM' },
-  { id: 'ac', name: 'AC', project: 'COS' },
-] as const;
-export type ReleaseProduct = (typeof RELEASE_PRODUCTS)[number];
+export const RELEASE_PRODUCTS: readonly ReleaseProduct[] = [
+  { id: 'logpoint', name: 'Logpoint', project: 'LP', aliases: [] },
+  { id: 'fleet', name: 'Fleet', project: 'COM', aliases: [] },
+  { id: 'lpsm', name: 'LPSM', project: 'LSPM', aliases: [] },
+  { id: 'ac', name: 'AC', project: 'COS', aliases: [] },
+  // EndPoint Detection and Response: the agents. Release epics read "Release Activity of LPA Centralized v6.4.0";
+  // the schedule writes "LPA (Centralized)", "Logpoint Agent (Standalone)", "AgentX" (once "AgenX")
+  { id: 'edr', name: 'EDR', project: 'EDR', aliases: ['Logpoint Agent', 'LPA', 'AgentX', 'AgenX'] },
+];
+/** "LP-12345 (or COM-, LSPM-, …)": for messages about a bad epic key */
+export const EPIC_KEY_HINT = `A release epic key looks like ${RELEASE_PRODUCTS[0].project}-12345 (or ${RELEASE_PRODUCTS.slice(1).map((p) => p.project + '-').join(', ')}).`;
 export const releaseProduct = (id: unknown): ReleaseProduct => RELEASE_PRODUCTS.find((p) => p.id === id) ?? RELEASE_PRODUCTS[0];
 /** an epic key in one of the products' projects (also guards every JQL the key is spliced into) */
 export const RELEASE_EPIC_KEY = new RegExp(`^(${RELEASE_PRODUCTS.map((p) => p.project).join('|')})-\\d{1,7}$`);
@@ -126,13 +135,16 @@ const count = (ts: { cat: Cat }[]): Counts => ({
 export type BuildState = 'complete' | 'inprogress' | 'notstarted' | 'none';
 export interface ArtifactRow { artifact: Artifact; counts: Counts; state: BuildState; latestBuild: number | null; keys: string[] }
 export interface BuildRow { build: number; tasks: number; done: number; artifacts: Artifact[]; keys: string[] }
-export interface AssigneeRow extends Counts { name: string; accountId: string | null; estimateH: number; remainingH: number; estimateD: number; remainingD: number; loggedH: number; loggedD: number }
+export interface AssigneeRow extends Counts { name: string; accountId: string | null; estimateH: number; remainingH: number; estimateD: number; remainingD: number; loggedH: number; loggedD: number;
+  /** capacity burned (burnedSec): logged, or the estimate used up when more */ burnedH: number; burnedD: number }
 export type Gap = 'noFixVersion' | 'otherFixVersion' | 'noBuildTag' | 'noDueDate' | 'noEstimate' | 'noAssignee';
 
 export interface ReleaseView {
   epic: ReleaseEpic; today: string; incomplete: boolean;
   counts: Counts; pctDone: number | null;
   hours: { estimate: number; remaining: number; logged: number; withoutEstimate: number };
+  /** capacity burned on the release (burnedSec summed over its tasks); pct = burned ÷ estimate */
+  burn: { hours: number; days: number; pct: number | null; people: number };
   /** decision 3: 1 d = 6 h; duration = the most-loaded assignee's load */
   days: { estimate: number; remaining: number; duration: number; remainingDuration: number; durationBy: string | null; remainingBy: string | null };
   planning: { day: string | null; inferred: string | null; manual: string | null };
@@ -144,18 +156,19 @@ export interface ReleaseView {
   assignees: AssigneeRow[];
   gaps: Record<Gap, string[]>;
   /** builds: the summary's [Build-N] tags, else [DEFAULT_BUILD] with buildDefault set */
-  tasks: (ReleaseTask & { artifact: Artifact; builds: number[]; buildDefault: boolean })[];
+  tasks: (ReleaseTask & { artifact: Artifact; builds: number[]; buildDefault: boolean; burnedH: number })[];
 }
 
 export function releaseView(epic: ReleaseEpic, raw: ReleaseTask[], today: string, opts: { incomplete?: boolean; planningDate?: string | null } = {}): ReleaseView {
   const tasks = raw.map((t) => {
     const tagged = buildsOf(t.summary);
-    return { ...t, artifact: artifactOf(t.summary), builds: tagged.length ? tagged : [DEFAULT_BUILD], buildDefault: !tagged.length };
+    return { ...t, artifact: artifactOf(t.summary), builds: tagged.length ? tagged : [DEFAULT_BUILD], buildDefault: !tagged.length, burnedH: h1(burnedSec(t)) };
   });
   const counts = count(tasks);
   const open = tasks.filter((t) => t.cat !== 'done');
   const sum = (ts: typeof tasks, f: (t: ReleaseTask) => number | null) => ts.reduce((a, t) => a + (f(t) ?? 0), 0);
   const estSec = sum(tasks, (t) => t.origSec), remSec = sum(open, (t) => t.remSec), spentSec = sum(tasks, (t) => t.spentSec);
+  const burnSec = tasks.reduce((a, t) => a + burnedSec(t), 0);
 
   // planning day: hand-picked (decision 4), else inferred
   const inferred = inferPlanningDay(tasks);
@@ -191,14 +204,15 @@ export function releaseView(epic: ReleaseEpic, raw: ReleaseTask[], today: string
   const people = new Map<string, AssigneeRow>();
   for (const t of tasks) {
     const id = t.assigneeId ?? '';
-    const r = people.get(id) ?? { name: t.assigneeName ?? (id ? id : 'Unassigned'), accountId: t.assigneeId, total: 0, done: 0, inprogress: 0, scheduled: 0, todo: 0, estimateH: 0, remainingH: 0, estimateD: 0, remainingD: 0, loggedH: 0, loggedD: 0 };
+    const r = people.get(id) ?? { name: t.assigneeName ?? (id ? id : 'Unassigned'), accountId: t.assigneeId, total: 0, done: 0, inprogress: 0, scheduled: 0, todo: 0, estimateH: 0, remainingH: 0, estimateD: 0, remainingD: 0, loggedH: 0, loggedD: 0, burnedH: 0, burnedD: 0 };
     r.total++; r[t.cat]++;
     r.estimateH += (t.origSec ?? 0) / 3600;
     r.loggedH += (t.spentSec ?? 0) / 3600;
+    r.burnedH += burnedSec(t) / 3600;
     if (t.cat !== 'done') r.remainingH += (t.remSec ?? 0) / 3600;
     people.set(id, r);
   }
-  const assignees = [...people.values()].map((r) => ({ ...r, estimateH: Math.round(r.estimateH * 10) / 10, remainingH: Math.round(r.remainingH * 10) / 10, estimateD: d1(r.estimateH), remainingD: d1(r.remainingH), loggedH: Math.round(r.loggedH * 10) / 10, loggedD: d1(r.loggedH) }))
+  const assignees = [...people.values()].map((r) => ({ ...r, estimateH: Math.round(r.estimateH * 10) / 10, remainingH: Math.round(r.remainingH * 10) / 10, estimateD: d1(r.estimateH), remainingD: d1(r.remainingH), loggedH: Math.round(r.loggedH * 10) / 10, loggedD: d1(r.loggedH), burnedH: Math.round(r.burnedH * 10) / 10, burnedD: d1(r.burnedH) }))
     .sort((a, b) => (a.accountId ? 0 : 1) - (b.accountId ? 0 : 1) || b.total - a.total || a.name.localeCompare(b.name));
   const top = (f: (r: AssigneeRow) => number) => assignees.reduce<AssigneeRow | null>((m, r) => (f(r) > (m ? f(m) : 0) ? r : m), null);
   const durTop = top((r) => r.estimateH), remTop = top((r) => r.remainingH);
@@ -216,6 +230,7 @@ export function releaseView(epic: ReleaseEpic, raw: ReleaseTask[], today: string
     epic, today, incomplete: !!opts.incomplete,
     counts, pctDone: counts.total ? Math.round((counts.done / counts.total) * 100) : null,
     hours: { estimate: h1(estSec), remaining: h1(remSec), logged: h1(spentSec), withoutEstimate: gaps.noEstimate.length },
+    burn: { hours: h1(burnSec), days: d1(burnSec / 3600), pct: estSec > 0 ? Math.round((burnSec / estSec) * 100) : null, people: assignees.filter((a) => a.accountId && a.burnedH > 0).length },
     days: {
       estimate: d1(estSec / 3600), remaining: d1(remSec / 3600),
       duration: durTop?.estimateD ?? 0, remainingDuration: remTop?.remainingD ?? 0,
@@ -235,5 +250,193 @@ export function releaseView(epic: ReleaseEpic, raw: ReleaseTask[], today: string
   };
 }
 
+/** one child task's share of a release's capacity (the quarter burn reads only these fields) */
+export interface BurnTask {
+  parent: string; cat: Cat; origSec: number | null; remSec: number | null; spentSec: number | null;
+  /** the Jira assignee (matched to a person, then their team, by the caller) */
+  assignee?: { accountId: string; name: string | null; email: string | null } | null;
+  /** the assignee's team (squad), or NO_ASSIGNEE / OTHER_TEAMS */
+  team?: string | null;
+  /** the assignee's display name (the matched person's name, else Jira's); null = unassigned. Never an email or account id. */
+  person?: string | null;
+}
+export const NO_ASSIGNEE = 'No assignee';
+/** assigned to someone who is not a person in the selected teams */
+export const OTHER_TEAMS = 'Outside your teams';
+export interface TeamBurnRelease { key: string; summary: string; product: string; project: string; tasks: number; done: number; burnedD: number; estimateD: number; remainingD: number; burnPct: number | null }
+export interface TeamBurn { team: string; tasks: number; done: number; burnedH: number; burnedD: number; estimateD: number; remainingD: number; loggedD: number; burnPct: number | null; releases: TeamBurnRelease[] }
+/** one assignee's share of the quarter's release capacity, per release (so a widget can keep to one product line or team) */
+export interface AssigneeBurn { name: string; team: string; tasks: number; done: number; burnedD: number; estimateD: number; remainingD: number; loggedD: number; burnPct: number | null; releases: (TeamBurnRelease & { loggedD: number })[] }
+export interface BurnRow {
+  key: string; summary: string; status: string; cat: Cat; product: string; project: string; created: string | null; dueDate: string | null;
+  tasks: number; done: number; estimateH: number; loggedH: number; remainingH: number; burnedH: number;
+  estimateD: number; loggedD: number; remainingD: number; burnedD: number;
+  /** burned ÷ estimate, % (null without an estimate) */ burnPct: number | null;
+}
+export interface QuarterBurn {
+  quarter: { from: string; to: string };
+  rows: BurnRow[];
+  total: Omit<BurnRow, 'key' | 'summary' | 'status' | 'cat' | 'product' | 'project' | 'created' | 'dueDate'> & { releases: number };
+  products: { product: string; project: string; releases: number; burnedH: number; burnedD: number }[];
+  /** per team (by each task's assignee), most burned first; NO_ASSIGNEE and OTHER_TEAMS last */
+  teams: TeamBurn[];
+  /** per assignee, most burned first; NO_ASSIGNEE last */
+  assignees: AssigneeBurn[];
+  incomplete: boolean;
+}
+
+/** capacity one task has burned: the larger of the time logged on it and the estimate it has used up
+ *  (done = its whole estimate, open = estimate − remaining). Teams that close tasks without logging work
+ *  still burn their estimate; a task logged past its estimate burns what was logged. */
+export function burnedSec(t: Pick<BurnTask, 'cat' | 'origSec' | 'remSec' | 'spentSec'>): number {
+  const est = t.origSec ?? 0, spent = t.spentSec ?? 0;
+  const used = t.cat === 'done' ? est : Math.max(0, est - (t.remSec ?? est));
+  return Math.max(spent, used);
+}
+
+/** capacity burned on each of the quarter's release epics, from their children, like the release view:
+ *  estimate = original estimates, remaining = open tasks' remaining, logged = time spent, burned = burnedSec; days at 6 h */
+export function quarterBurn(epics: (ReleaseEpic & { product: string; project: string })[], tasks: BurnTask[], quarter: { from: string; to: string }, incomplete = false): QuarterBurn {
+  const by = new Map<string, BurnTask[]>();
+  for (const t of tasks) by.set(t.parent, [...(by.get(t.parent) ?? []), t]);
+  const h = (sec: number) => Math.round((sec / 3600) * 10) / 10;
+  const measure = (ts: BurnTask[]) => {
+    const est = ts.reduce((a, t) => a + (t.origSec ?? 0), 0), spent = ts.reduce((a, t) => a + (t.spentSec ?? 0), 0);
+    const rem = ts.filter((t) => t.cat !== 'done').reduce((a, t) => a + (t.remSec ?? 0), 0);
+    const burned = ts.reduce((a, t) => a + burnedSec(t), 0);
+    return {
+      tasks: ts.length, done: ts.filter((t) => t.cat === 'done').length,
+      estimateH: h(est), loggedH: h(spent), remainingH: h(rem), burnedH: h(burned),
+      estimateD: d1(est / 3600), loggedD: d1(spent / 3600), remainingD: d1(rem / 3600), burnedD: d1(burned / 3600),
+      burnPct: est > 0 ? Math.round((burned / est) * 100) : null,
+    };
+  };
+  const seen = new Set<string>();
+  const rows: BurnRow[] = epics.filter((e) => !seen.has(e.key) && seen.add(e.key)).map((e) => ({
+    key: e.key, summary: e.summary, status: e.status, cat: e.cat, product: e.product, project: e.project, created: e.created, dueDate: e.dueDate,
+    ...measure(by.get(e.key) ?? []),
+  })).sort((a, b) => b.burnedH - a.burnedH || a.key.localeCompare(b.key));
+  const all = rows.flatMap((r) => by.get(r.key) ?? []);
+  const products = [...new Map(rows.map((r) => [r.project, r.product])).entries()].map(([project, product]) => {
+    const mine = rows.filter((r) => r.project === project);
+    const burned = mine.flatMap((r) => by.get(r.key) ?? []).reduce((a, t) => a + burnedSec(t), 0);
+    return { product, project, releases: mine.length, burnedH: h(burned), burnedD: d1(burned / 3600) };
+  }).sort((a, b) => b.burnedH - a.burnedH);
+  const last = (t: string) => (t === NO_ASSIGNEE || t === OTHER_TEAMS ? 1 : 0);
+  const byTeam = new Map<string, BurnTask[]>();
+  for (const t of all) { const k = t.team || NO_ASSIGNEE; byTeam.set(k, [...(byTeam.get(k) ?? []), t]); }
+  const teams: TeamBurn[] = [...byTeam.entries()].map(([team, ts]) => {
+    const m = measure(ts);
+    const releases = rows.map((r) => ({ r, mine: ts.filter((t) => t.parent === r.key) })).filter((x) => x.mine.length)
+      .map(({ r, mine }) => { const x = measure(mine); return { key: r.key, summary: r.summary, product: r.product, project: r.project, tasks: x.tasks, done: x.done, burnedD: x.burnedD, estimateD: x.estimateD, remainingD: x.remainingD, burnPct: x.burnPct }; })
+      .sort((a, b) => b.burnedD - a.burnedD || a.key.localeCompare(b.key));
+    return { team, tasks: m.tasks, done: m.done, burnedH: m.burnedH, burnedD: m.burnedD, estimateD: m.estimateD, remainingD: m.remainingD, loggedD: m.loggedD, burnPct: m.burnPct, releases };
+  }).sort((a, b) => last(a.team) - last(b.team) || b.burnedH - a.burnedH || a.team.localeCompare(b.team));
+  // per assignee, the same measures, each split by release
+  const byPerson = new Map<string, BurnTask[]>();
+  for (const t of all) { const k = t.person || NO_ASSIGNEE; byPerson.set(k, [...(byPerson.get(k) ?? []), t]); }
+  const assignees: AssigneeBurn[] = [...byPerson.entries()].map(([name, ts]) => {
+    const m = measure(ts);
+    // a person's team: the one most of their tasks counted for
+    const tc = new Map<string, number>(); for (const t of ts) { const k = t.team || NO_ASSIGNEE; tc.set(k, (tc.get(k) ?? 0) + 1); }
+    const team = [...tc.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] ?? NO_ASSIGNEE;
+    const releases = rows.map((r) => ({ r, mine: ts.filter((t) => t.parent === r.key) })).filter((x) => x.mine.length)
+      .map(({ r, mine }) => { const x = measure(mine); return { key: r.key, summary: r.summary, product: r.product, project: r.project, tasks: x.tasks, done: x.done, burnedD: x.burnedD, estimateD: x.estimateD, remainingD: x.remainingD, loggedD: x.loggedD, burnPct: x.burnPct }; })
+      .sort((a, b) => b.burnedD - a.burnedD || a.key.localeCompare(b.key));
+    return { name, team, tasks: m.tasks, done: m.done, burnedD: m.burnedD, estimateD: m.estimateD, remainingD: m.remainingD, loggedD: m.loggedD, burnPct: m.burnPct, releases };
+  }).sort((a, b) => Number(a.name === NO_ASSIGNEE) - Number(b.name === NO_ASSIGNEE) || b.burnedD - a.burnedD || a.name.localeCompare(b.name));
+  return { quarter, rows, total: { releases: rows.length, ...measure(all) }, products, teams, assignees, incomplete };
+}
+
 /** decision 5: fix-version tickets outside the epic, by state */
 export function outsideCounts(ts: OutsideTicket[]): Counts { return count(ts); }
+
+// ── quarter bugs: customer-reported, Snyk and internal, per product line and component ──
+
+/** "Zendesk Ticket Count" on this site: how many support tickets are linked to the issue */
+export const ZENDESK_COUNT_FIELD = 'customfield_10108';
+/** Jira Software's Sprint field (every sprint the issue has been in) */
+export const SPRINT_FIELD = 'customfield_10020';
+/** the label the Snyk integration puts on the bugs it files */
+export const SNYK_LABEL = 'snyk_reported';
+export const NO_COMPONENT = 'No component';
+export const BUG_LIMIT = 2000;
+
+export type BugKind = 'customer' | 'snyk' | 'internal';
+export interface BugSprint { id: string; name: string; start: string | null; state: string }
+export interface QuarterBug {
+  key: string; cat: Cat; components: { id: string | null; name: string }[]; labels: string[]; zendesk: number;
+  /** YYYY-MM-DD */
+  created?: string | null;
+  /** the latest sprint it was in (a bug carried over sits in several); null when never sprinted */
+  sprint?: BugSprint | null;
+}
+/** one bug of the quarter, for the widgets that filter and group them client-side (by sprint, product, component) */
+export interface BugRow { key: string; product: string; project: string; kind: BugKind; cat: Cat; components: string[]; sprint: BugSprint | null; zendesk: number; created: string | null }
+
+/** Snyk-filed bugs are their own group; otherwise a linked Zendesk ticket makes it customer-reported; the rest are internal.
+ *  (Snyk is checked first so the groups never overlap; on Q4 2026 no Snyk bug had a Zendesk ticket anyway.) */
+export function bugKind(b: Pick<QuarterBug, 'labels' | 'zendesk'>): BugKind {
+  if (b.labels.includes(SNYK_LABEL)) return 'snyk';
+  return b.zendesk > 0 ? 'customer' : 'internal';
+}
+
+/** bugs created in the quarter that `today` falls in */
+export function quarterBugJql(project: string, today: string): string {
+  if (!RELEASE_PRODUCTS.some((p) => p.project === project)) throw new Error(`${project} is not a release product's project.`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(today)) throw new Error('today must be YYYY-MM-DD.');
+  const { from, to } = quarterOf(today);
+  return `project = ${project} AND issuetype = Bug AND created >= "${from}" AND created <= "${to} 23:59" ORDER BY key ASC`;
+}
+
+/** the same split as bugKind and the open count, as JQL clauses, so every count opens its bugs in Jira
+ *  (verified on Q4 2026, LP/COM/COS: customer 53 + Snyk 79 + internal 69 = all 201 bugs) */
+const NOT_SNYK = `(labels is EMPTY OR labels != ${SNYK_LABEL})`;
+const ZD = `cf[${ZENDESK_COUNT_FIELD.replace('customfield_', '')}]`;
+export const BUG_JQL = {
+  customer: `${NOT_SNYK} AND ${ZD} > 0`,
+  snyk: `labels = ${SNYK_LABEL}`,
+  internal: `${NOT_SNYK} AND (${ZD} is EMPTY OR ${ZD} = 0)`,
+  open: 'statusCategory != Done',
+} as const;
+const componentJql = (id: string | null) => (id && /^\d{1,12}$/.test(id) ? `component = ${id}` : 'component is EMPTY');
+
+export interface BugCount { total: number; customer: number; snyk: number; internal: number; open: number; customerOpen: number }
+export interface BugLine extends BugCount {
+  product: string; project: string;
+  /** this line's bugs for the quarter, without ORDER BY: add a BUG_JQL clause for a count's link */
+  jql: string;
+  /** a bug in two components counts under both, so these can add up to more than the line's total */
+  components: (BugCount & { name: string; jql: string })[];
+  error: string | null; incomplete: boolean;
+}
+export interface QuarterBugs { quarter: { from: string; to: string }; lines: BugLine[]; total: BugCount; filters: typeof BUG_JQL; rows: BugRow[] }
+
+const zero = (): BugCount => ({ total: 0, customer: 0, snyk: 0, internal: 0, open: 0, customerOpen: 0 });
+function add(c: BugCount, kind: BugKind, open: boolean) {
+  c.total++; c[kind]++;
+  if (open) { c.open++; if (kind === 'customer') c.customerOpen++; }
+}
+
+/** one line per product (in RELEASE_PRODUCTS order); components by most bugs, "No component" last */
+export function quarterBugs(lines: { product: string; project: string; bugs: QuarterBug[]; error?: string | null; incomplete?: boolean }[], quarter: { from: string; to: string }): QuarterBugs {
+  const total = zero(), rows: BugRow[] = [];
+  const out = lines.map((l) => {
+    const line = zero(), comps = new Map<string, BugCount & { id: string | null }>();
+    for (const b of l.bugs) {
+      const kind = bugKind(b), open = b.cat !== 'done';
+      add(line, kind, open); add(total, kind, open);
+      rows.push({ key: b.key, product: l.product, project: l.project, kind, cat: b.cat, components: [...new Set(b.components.map((c) => c.name))], sprint: b.sprint ?? null, zendesk: b.zendesk, created: b.created ?? null });
+      const mine = b.components.length ? b.components : [{ id: null, name: NO_COMPONENT }];
+      for (const c of new Map(mine.map((c) => [c.name, c])).values()) {
+        if (!comps.has(c.name)) comps.set(c.name, { ...zero(), id: c.id });
+        add(comps.get(c.name)!, kind, open);
+      }
+    }
+    const base = quarterBugJql(l.project, quarter.from).replace(/ ORDER BY .*$/, '');
+    const components = [...comps.entries()].map(([name, { id, ...c }]) => ({ name, ...c, jql: `${base} AND ${componentJql(id)}` }))
+      .sort((a, b) => (a.name === NO_COMPONENT ? 1 : 0) - (b.name === NO_COMPONENT ? 1 : 0) || b.total - a.total || a.name.localeCompare(b.name));
+    return { product: l.product, project: l.project, jql: base, ...line, components, error: l.error ?? null, incomplete: !!l.incomplete };
+  });
+  return { quarter, lines: out, total, filters: BUG_JQL, rows };
+}

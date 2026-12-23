@@ -24,13 +24,21 @@ const sprintsFor = (r: LeaveRecord, sprints: SprintInfo[]) =>
     .sort((a, b) => a.startDate.localeCompare(b.startDate));
 
 export function ListView({ rows, sprints = [], today }: { rows: LeaveRecord[] | null; sprints?: SprintInfo[]; today?: string }) {
-  const { sort } = useUi();
+  const { sort, listMode } = useUi();
+  const allDrafts = listMode === 'drafts';
   const teams = useTeamGroups(rows ?? [], (r) => r.team);
   if (!rows) return <div className="empty">Loading…</div>;
   const setSort = (key: SortKey) =>
     setState({ sort: { key, dir: sort.key === key && sort.dir === 'asc' ? 'desc' : 'asc' } });
   return (
     <div className="list-wrap">
+      <div className="row list-mode">
+        <div className="seg" role="group" aria-label="Which requests">
+          <button type="button" className={'chip' + (allDrafts ? '' : ' on')} aria-pressed={!allDrafts} onClick={() => setState({ listMode: 'range' })}>In date range</button>
+          <button type="button" className={'chip' + (allDrafts ? ' on' : '')} aria-pressed={allDrafts} onClick={() => setState({ listMode: 'drafts' })}>All drafts</button>
+        </div>
+        {allDrafts && <span className="muted small">Every leave and work-from-home request awaiting approval, requested up to {today ? fmtShort(today) : 'today'} — any dates. Team, people and location filters still apply.</span>}
+      </div>
       <table className="list">
         <thead>
           <tr>
@@ -81,7 +89,7 @@ export function ListView({ rows, sprints = [], today }: { rows: LeaveRecord[] | 
         </tbody>
         ))}
       </table>
-      {!rows.length && <div className="empty">No leave requests match these filters.</div>}
+      {!rows.length && <div className="empty">{allDrafts ? 'No draft requests waiting.' : 'No leave requests match these filters.'}</div>}
       <div className="list-foot muted small">{rows.length} request{rows.length === 1 ? '' : 's'} · {fmtDays(rows.reduce((a, r) => a + r.days, 0))} in total</div>
     </div>
   );

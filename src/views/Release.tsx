@@ -1,5 +1,5 @@
 // Release readiness: how ready one release is, live from Jira. A product line
-// (LP, COM, LSPM, COS) and then one "Release Activity" epic in its project are
+// (LP, COM, LSPM, COS, EDR) and then one "Release Activity" epic in its project are
 // picked at the top; every figure is
 // computed over that epic's children (backend/domain/release.ts holds the
 // definitions from the Requirements Baseline v1). Fetched on every open,
@@ -110,6 +110,83 @@ function Section({ title, note, children, className, collapsible, defaultOpen = 
 }
 
 /** `version` bumps after each Sync: the release is re-read from Jira then */
+/** capacity burned on the release, per person; a person opens to their tasks (one at a time) */
+function BurnDrawer({ d, site, onClose }: { d: ReleaseData; site: string | null; onClose: () => void }) {
+  const [open, setOpen] = useState<string | null>(null);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [onClose]);
+  const idOf = (a: { accountId: string | null }) => a.accountId ?? NOBODY;
+  const rows = [...d.assignees].sort((a, b) => b.burnedH - a.burnedH || b.total - a.total || a.name.localeCompare(b.name));
+  const max = Math.max(0.01, ...rows.map((a) => a.burnedH));
+  const share = (h: number) => (d.burn.hours > 0 ? `${Math.round((h / d.burn.hours) * 100)}%` : '—');
+  const tasksOf = (id: string) => d.tasks.filter((t) => (t.assigneeId ?? NOBODY) === id).sort((a, b) => b.burnedH - a.burnedH || a.key.localeCompare(b.key));
+  return (
+    <div className="qp-drawer-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <aside className="qp-drawer rel-burn-drawer" role="dialog" aria-label="Capacity burned by person" data-copy>
+        <div className="qp-drawer-head">
+          <div className="pd-title">
+            <h2>Capacity burned</h2>
+            <div className="muted small">{d.epic.summary} · <JiraKey k={d.epic.key} site={site} />{d.release.version && <> · {d.release.version.name}</>}</div>
+          </div>
+          <div className="spacer" />
+          <CopyButton />
+          <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close" title="Close (Esc)">×</button>
+        </div>
+        <div className="qp-drawer-stats">
+          <div><span className="muted small">Burned</span><b>{n1(d.burn.days)} d</b><span className="muted small">{n1(d.burn.hours)} h</span></div>
+          <div><span className="muted small">Estimate</span><b>{n1(d.days.estimate)} d</b><span className="muted small">{d.burn.pct === null ? 'no estimates' : `${d.burn.pct}% burned`}</span></div>
+          <div><span className="muted small">Logged</span><b>{n1(d.hours.logged / 6)} d</b><span className="muted small">{n1(d.hours.logged)} h</span></div>
+          <div><span className="muted small">Tasks done</span><b>{d.counts.done} of {d.counts.total}</b><span className="muted small">{d.burn.people} {d.burn.people === 1 ? 'person' : 'people'} burned time</span></div>
+        </div>
+        <p className="muted small">Per task, burned is the time logged, or the estimate it has used up when that is more: a done task uses its whole estimate, so work closed without logging still counts. 1 d = 6 h.</p>
+        <table className="ov-mini rel-tbl rel-burn-people">
+          <thead><tr><th>Person</th><th className="rel-burn-bar-h" /><th className="num">Burned</th><th className="num" title="Share of the release's burned capacity">Share</th><th className="num">Logged</th><th className="num">Estimate</th><th className="num">Tasks</th></tr></thead>
+          <tbody>
+            {rows.map((a) => {
+              const id = idOf(a), isOpen = open === id;
+              return [
+                <tr key={id} className={'rel-burn-p' + (isOpen ? ' open' : '')} onClick={() => setOpen(isOpen ? null : id)} tabIndex={0} aria-expanded={isOpen}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen(isOpen ? null : id); } }}>
+                  <td className={a.accountId ? '' : 'muted'}><span className="rel-caret" aria-hidden="true">{isOpen ? '▾' : '▸'}</span> {a.name}</td>
+                  <td className="rel-burn-bar-c"><div className="rel-burn-track"><span className="b-log" style={{ width: `${(a.burnedH / max) * 100}%` }} /></div></td>
+                  <td className="num"><b>{n1(a.burnedD)} d</b> <span className="muted small">{n1(a.burnedH)} h</span></td>
+                  <td className="num">{share(a.burnedH)}</td>
+                  <td className="num">{n1(a.loggedH)} h</td>
+                  <td className="num">{n1(a.estimateH)} h</td>
+                  <td className="num">{a.done}/{a.total}</td>
+                </tr>,
+                isOpen && (
+                  <tr key={id + '-tasks'} className="rel-burn-tasks"><td colSpan={7}>
+                    <table className="ov-mini rel-tbl">
+                      <thead><tr><th>Task</th><th>Summary</th><th>Status</th><th className="num">Burned</th><th className="num">Logged</th><th className="num">Estimate</th></tr></thead>
+                      <tbody>
+                        {tasksOf(id).map((t) => (
+                          <tr key={t.key}>
+                            <td><JiraKey k={t.key} site={site} /></td><td className="rel-sum" title={t.summary}>{t.summary}</td><td><Cat c={t.cat} /></td>
+                            <td className="num"><b>{n1(t.burnedH)} h</b></td>
+                            <td className="num">{t.spentSec ? `${n1(Math.round(t.spentSec / 360) / 10)} h` : <span className="muted">—</span>}</td>
+                            <td className="num">{t.origSec === null ? <span className="muted">none</span> : `${n1(Math.round(t.origSec / 360) / 10)} h`}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </td></tr>
+                ),
+              ];
+            })}
+            <tr className="rel-total"><td><b>Total</b></td><td />
+              <td className="num"><b>{n1(d.burn.days)} d</b> <span className="muted small">{n1(d.burn.hours)} h</span></td><td className="num">100%</td>
+              <td className="num">{n1(d.hours.logged)} h</td><td className="num">{n1(d.hours.estimate)} h</td><td className="num">{d.counts.done}/{d.counts.total}</td></tr>
+          </tbody>
+        </table>
+      </aside>
+    </div>
+  );
+}
+
 export function ReleaseBoard({ version = 0 }: { version?: number }) {
   const [product, setProduct] = useState<string>(readProduct);
   const [products, setProducts] = useState<RelProduct[]>([]);
@@ -124,6 +201,7 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
   // Tasks filters: empty = all
   const [tf, setTf] = useState<{ artifact: string[]; assignee: string[]; status: string[] }>(NO_FILTER);
   const [burnOff, setBurnOff] = useState<Set<string>>(() => new Set()); // capacity burned: unticked assignees (new people start ticked)
+  const [burnOpen, setBurnOpen] = useState(false); // the capacity-burned detail panel
   const toggleGroup = (c: RelCat) => setClosedGroups((s) => { const x = new Set(s); if (x.has(c)) x.delete(c); else x.add(c); return x; });
   const seq = useRef(0); // only the latest fetch may land (epic switched mid-fetch)
 
@@ -227,6 +305,7 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
     { text: `${d.epic.summary} (${d.epic.key})` },
     { text: `${d.pctDone ?? 0}% done: ${c.done} of ${c.total} tasks done, ${c.inprogress} in progress, ${c.scheduled} scheduled, ${c.todo} to do` },
     { text: `Remaining ${n1(d.hours.remaining)} h (${n1(d.days.remaining)} d) · ${d.overdue.length} overdue` },
+    { text: `Capacity burned ${n1(d.burn.days)} d (${n1(d.burn.hours)} h)${d.burn.pct === null ? '' : `, ${d.burn.pct}% of the estimate`}` },
     { text: `Release date ${relLine}` },
   ];
 
@@ -234,6 +313,7 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
     <div className="cap-wrap rel-board">
       {picker}
       {err && <div className="banner">{err}</div>}
+      {burnOpen && <BurnDrawer d={d} site={site} onClose={() => setBurnOpen(false)} />}
       {d.incomplete && <div className="banner">This epic has more than 100 children: only the first 100 are counted, so every figure below is incomplete.</div>}
 
       <div data-copy data-copy-list={copyList(headline)}>
@@ -248,6 +328,12 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
             <span className="ov-kpi-s muted" title={`1 d = 6 h · ${d.days.remainingBy ? `most-loaded: ${d.days.remainingBy}` : ''}`}>
               {n1(d.days.remaining)} d of work · ~{n1(d.days.remainingDuration)} d elapsed</span>
           </div>
+          <button type="button" className="ov-kpi rel-kpi-btn" onClick={() => setBurnOpen(true)} title="Capacity burned by each person — open the detail">
+            <span className="ov-kpi-l">Capacity burned <span className="rel-kpi-more">by person ›</span></span>
+            <span className="ov-kpi-v">{n1(d.burn.days)}<small> d</small></span>
+            <span className="ov-kpi-s muted" title="Per task: the time logged, or the estimate it has used up when that is more (a done task uses its whole estimate) · 1 d = 6 h">
+              {n1(d.burn.hours)} h{d.burn.pct !== null && <> · {d.burn.pct}% of estimate</>} · {d.burn.people} {d.burn.people === 1 ? 'person' : 'people'}</span>
+          </button>
           <div className="ov-kpi">
             <span className="ov-kpi-l">Overdue</span>
             <span className={'ov-kpi-v' + (d.overdue.length ? ' warn-text' : '')}>{d.overdue.length}</span>

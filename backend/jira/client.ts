@@ -3,9 +3,9 @@
 // response bodies — errors carry status + path only.
 import { EPIC_FIELDS, mapEpic, mapTicket, nameWords, sameName, TICKET_FIELDS, type Assignee } from './mappers.ts';
 import type { ProjectEpic, Ticket } from '../domain/projectHealth.ts';
-import { mapOutside, mapReleaseEpic, mapReleaseTask, OUTSIDE_FIELDS, RELEASE_EPIC_FIELDS, RELEASE_TASK_FIELDS } from './releaseMappers.ts';
+import { BUG_FIELDS, BURN_FIELDS, mapBurnTask, mapQuarterBug, mapOutside, mapReleaseEpic, mapReleaseTask, OUTSIDE_FIELDS, RELEASE_EPIC_FIELDS, RELEASE_TASK_FIELDS } from './releaseMappers.ts';
 import { jiraTime, type SprintChange } from '../domain/sprintScope.ts';
-import { RELEASE_EPIC_KEY, RELEASE_PRODUCTS, releaseEpicJql, RELEASE_EPIC_LIMIT, RELEASE_TASK_LIMIT, type OutsideTicket, type ReleaseEpic, type ReleaseTask } from '../domain/release.ts';
+import { BUG_LIMIT, EPIC_KEY_HINT, quarterBugJql, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, releaseEpicJql, RELEASE_EPIC_LIMIT, RELEASE_TASK_LIMIT, type BurnTask, type OutsideTicket, type QuarterBug, type ReleaseEpic, type ReleaseTask } from '../domain/release.ts';
 import { today } from '../domain/dates.ts';
 
 export class JiraError extends Error {
@@ -106,6 +106,54 @@ export function createJira(site: string, email: string, token: string, timeoutMs
     /** the token's account — used to check credentials */
     myself: () => request('GET', 'myself'),
 
+    /** every Jira project this account can browse (paged) */
+    async listProjects(): Promise<{ key: string; name: string }[]> {
+      const out: { key: string; name: string }[] = [];
+      for (let at = 0; at < 5000; at += 100) {
+        const r = await request('GET', `project/search?startAt=${at}&maxResults=100&orderBy=key`);
+        for (const p of r?.values ?? []) if (typeof p?.key === 'string') out.push({ key: p.key, name: String(p.name ?? p.key).slice(0, 120) });
+        if (r?.isLast !== false || !(r?.values ?? []).length) break;
+      }
+      return out;
+    },
+
+    /** the site's fields (custom field ids differ per site: names are resolved against this) */
+    async listFields(): Promise<{ id: string; name: string; custom: boolean; clauseNames: string[] }[]> {
+      const list: any[] = (await request('GET', 'field')) ?? [];
+      return list.filter((f) => typeof f?.id === 'string').map((f) => ({ id: f.id, name: String(f.name ?? f.id), custom: !!f.custom, clauseNames: Array.isArray(f.clauseNames) ? f.clauseNames.map(String) : [] }));
+    },
+
+    /** up to `max` raw issues for a JQL, and whether Jira had more */
+    searchPage: (jql: string, fields: string[], max: number) => page(jql, fields, max),
+
+    /** a sprint's goal and state from the Agile API (numeric id only) — null when Jira won't say */
+    async sprintGoal(id: string): Promise<{ goal: string | null; state: string | null } | null> {
+      if (!/^\d{1,9}$/.test(id)) return null;
+      try {
+        const r = await request('GET', `https://${site}/rest/agile/1.0/sprint/${id}`);
+        return { goal: typeof r?.goal === 'string' && r.goal.trim() ? r.goal.trim() : null, state: typeof r?.state === 'string' ? r.state : null };
+      } catch (e) {
+        if (e instanceof JiraError && e.status !== 0 && e.status !== 401) return null; // no board access / unknown sprint: the goal is optional
+        throw e;
+      }
+    },
+
+    /** a board's sprints from the Agile API (every state, paged): id, name, start and end as Jira has them */
+    async boardSprints(board: number): Promise<{ id: string; name: string; start: string | null; end: string | null }[]> {
+      const out: { id: string; name: string; start: string | null; end: string | null }[] = [];
+      for (let at = 0; at < 1000;) {
+        const r = await request('GET', `https://${site}/rest/agile/1.0/board/${board}/sprint?startAt=${at}&maxResults=50`);
+        const vals: any[] = Array.isArray(r?.values) ? r.values : [];
+        for (const v of vals) {
+          if (v?.id === undefined || typeof v?.name !== 'string') continue;
+          out.push({ id: String(v.id), name: v.name, start: typeof v.startDate === 'string' ? v.startDate : null, end: typeof v.endDate === 'string' ? v.endDate : null });
+        }
+        if (r?.isLast !== false || !vals.length) break;
+        at += vals.length;
+      }
+      return out;
+    },
+
     /** each ticket's Sprint-field history and created date: what sprint scope
      *  is built from. Bulk changelog (one call per 1000 issues, Sprint field
      *  only); if the site lacks it, one call per issue. */
@@ -205,9 +253,30 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       return issues.map(mapReleaseEpic).filter((e): e is ReleaseEpic => !!e);
     },
 
+    /** time fields of every child of some release epics (keys checked; 40 per query, at most `max` tasks in all) */
+    async releaseBurnTasks(epicKeys: string[], max = 3000): Promise<{ tasks: BurnTask[]; incomplete: boolean }> {
+      const keys = epicKeys.filter((k) => RELEASE_EPIC_KEY.test(k));
+      const tasks: BurnTask[] = [];
+      let incomplete = false;
+      for (let i = 0; i < keys.length; i += 40) {
+        const left = max - tasks.length;
+        if (left <= 0) { incomplete = true; break; }
+        const { issues, more } = await page(`parent in (${keys.slice(i, i + 40).join(',')}) ORDER BY key ASC`, BURN_FIELDS, left);
+        incomplete ||= more;
+        for (const raw of issues) { const t = mapBurnTask(raw); if (t) tasks.push(t); }
+      }
+      return { tasks, incomplete };
+    },
+
+    /** bugs created this quarter in one product line's project */
+    async quarterBugs(project: string, max = BUG_LIMIT): Promise<{ bugs: QuarterBug[]; incomplete: boolean }> {
+      const { issues, more } = await page(quarterBugJql(project, today()), BUG_FIELDS, max);
+      return { bugs: issues.map(mapQuarterBug).filter((b): b is QuarterBug => !!b), incomplete: more };
+    },
+
     /** the epic itself and its children (at most 100; `incomplete` when there are more) */
     async releaseTasks(epicKey: string): Promise<{ epic: ReleaseEpic; tasks: ReleaseTask[]; incomplete: boolean }> {
-      if (!RELEASE_EPIC_KEY.test(epicKey)) throw new JiraError('A release epic key looks like LP-12345 (or COM-, LSPM-, COS-).', 400);
+      if (!RELEASE_EPIC_KEY.test(epicKey)) throw new JiraError(EPIC_KEY_HINT, 400);
       const epic = mapReleaseEpic(await request('GET', `issue/${epicKey}?fields=${RELEASE_EPIC_FIELDS.join(',')}`));
       if (!epic) throw new JiraError(`Jira returned nothing for ${epicKey}.`, 404);
       const { issues, more } = await page(`parent = ${epicKey} ORDER BY key ASC`, RELEASE_TASK_FIELDS, RELEASE_TASK_LIMIT);
@@ -219,6 +288,15 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       if (!/^\d{1,12}$/.test(versionId) || !RELEASE_EPIC_KEY.test(epicKey)) return { tickets: [], incomplete: false };
       const { issues, more } = await page(`fixVersion = ${versionId} AND key != ${epicKey} AND (parent is EMPTY OR parent != ${epicKey}) ORDER BY key ASC`, OUTSIDE_FIELDS, max);
       return { tickets: issues.map(mapOutside).filter((t): t is OutsideTicket => !!t), incomplete: more };
+    },
+
+    /** people by name for a picker: active Atlassian accounts, display name and account id only */
+    async searchUsers(query: string, max = 10): Promise<{ accountId: string; name: string }[]> {
+      const q = query.trim().slice(0, 80);
+      if (q.length < 2) return [];
+      const r = await request('GET', `user/search?query=${encodeURIComponent(q)}&maxResults=${Math.min(50, max * 2)}`);
+      return (Array.isArray(r) ? r : []).filter((u: any) => u?.accountId && u.accountType === 'atlassian' && u.active !== false)
+        .slice(0, max).map((u: any) => ({ accountId: String(u.accountId), name: String(u.displayName ?? 'Unnamed') }));
     },
 
     /** a person's Jira account: by work email, else by name (Jira's email can
@@ -307,6 +385,16 @@ export function createJira(site: string, email: string, token: string, timeoutMs
         if (!epics.has(proj)) epics.set(proj, { key: proj, summary: `No epic (${proj})`, status: '', done: false, dueDate: null, estimateDays: null, quarters: [] });
       }
       return { tickets, epics: [...epics.values()], assignees: [...assignees.values()] };
+    },
+
+    /** one epic with its own original estimate (quarter planning); throws on a key that isn't an epic */
+    async epic(key: string): Promise<ProjectEpic> {
+      const raw = await request('GET', `issue/${encodeURIComponent(key)}?fields=${[...new Set([...EPIC_FIELDS, 'issuetype'])].join(',')}`);
+      const type = raw?.fields?.issuetype;
+      if (!(type?.hierarchyLevel === 1 || /epic/i.test(String(type?.name ?? '')))) throw new JiraError(`${key} is a ${type?.name ?? 'issue'}, not an epic.`, 400);
+      const e = mapEpic(raw);
+      if (!e) throw new JiraError(`Jira returned nothing for ${key}.`, 404);
+      return e;
     },
 
     /** what a project tracks, by `track`:

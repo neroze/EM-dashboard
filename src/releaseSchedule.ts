@@ -104,13 +104,18 @@ function jiraKeysIn(cells: Element[]): string[] {
   return [...out];
 }
 
-/** the Jira project of a product as the page names it ("Logpoint", "Fleet 2", "AC"): whole-word match on a product line's name */
-export function projectOf(product: string, products: { name: string; project: string }[]): string | null {
+/** the Jira project of a product as the page names it ("Logpoint", "Fleet 2", "LPA (Centralized)"): whole-word match on a
+ *  product line's name or one of its aliases; the longest name that matches wins ("Logpoint Agent" → EDR, not "Logpoint" → LP) */
+export function projectOf(product: string, products: readonly { name: string; project: string; aliases?: readonly string[] }[]): string | null {
   if (isPlugin(product)) return null; // "Plugins / Logpoint …" is a plugin, not the product line
   const p = product.toLowerCase();
-  for (const x of products) {
-    const n = x.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`(^|[^a-z0-9])${n}([^a-z0-9]|$)`).test(p) || p === x.project.toLowerCase()) return x.project;
+  const exact = products.find((x) => p.trim() === x.project.toLowerCase());
+  if (exact) return exact.project;
+  const names = products.flatMap((x) => [x.name, ...(x.aliases ?? [])].map((name) => ({ name: name.toLowerCase(), project: x.project })))
+    .sort((a, b) => b.name.length - a.name.length);
+  for (const x of names) {
+    const n = x.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(^|[^a-z0-9])${n}([^a-z0-9]|$)`).test(p)) return x.project;
   }
   return null;
 }
@@ -219,3 +224,28 @@ export function byProduct(up: UpcomingRow[]): { product: string; rows: UpcomingR
 export const isPlugin = (product: string) => /^\s*plugins?\b/i.test(product);
 /** "Plugins / Threat Intelligence" → "Threat Intelligence" (a bare "Plugins" stays as is) */
 export const pluginName = (product: string) => product.replace(/^\s*plugins?\s*[/:\-–—|]\s*/i, '').trim() || product.trim();
+
+export interface StatusCounts {
+  /** statuses present, upper-cased: to-do first, then in progress, released, cancelled */
+  statuses: string[];
+  /** one row per product (every plugin counts under "Plugins"), most releases first */
+  rows: { product: string; total: number; counts: Record<string, number> }[];
+  totals: Record<string, number>;
+}
+
+/** release counts by status, grouped by product: what a month widget shows under its count */
+export function statusByProduct(rows: { product: string; status: string }[]): StatusCounts {
+  const TONE_ORDER = { neutral: 0, warn: 1, ok: 2, bad: 3 };
+  const by = new Map<string, Record<string, number>>(), totals: Record<string, number> = {};
+  for (const r of rows) {
+    const p = isPlugin(r.product) ? 'Plugins' : r.product.trim();
+    const s = (r.status.trim() || 'Scheduled').toUpperCase();
+    const c = by.get(p) ?? {};
+    c[s] = (c[s] ?? 0) + 1; totals[s] = (totals[s] ?? 0) + 1;
+    by.set(p, c);
+  }
+  const statuses = Object.keys(totals).sort((a, b) => TONE_ORDER[statusTone(a)] - TONE_ORDER[statusTone(b)] || a.localeCompare(b));
+  const out = [...by.entries()].map(([product, counts]) => ({ product, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) }))
+    .sort((a, b) => b.total - a.total || a.product.localeCompare(b.product));
+  return { statuses, rows: out, totals };
+}

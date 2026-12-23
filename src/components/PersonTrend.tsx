@@ -83,11 +83,12 @@ export function PersonTrend({ name, sprints, cells, past = 8, ahead = 2 }: {
           </div>
         )}
       </div>
-      <table className="sr-only">
+      {/* wrapped: a <table> ignores sr-only's 1px box (see ProjectGraph) */}
+      <div className="sr-only"><table>
         <caption>{name}: per sprint, days</caption>
         <thead><tr><th>Sprint</th><th>Capacity</th><th>Planned</th><th>Burned</th></tr></thead>
         <tbody>{pts.map((p) => <tr key={p.s.name}><td>{sprintName(p.s.name)}</td><td>{n(p.c.available)}</td><td>{n(p.c.jira)}</td><td>{n(p.c.done)}</td></tr>)}</tbody>
-      </table>
+      </table></div>
       <p className="muted small trend-note">A ticket counts in the sprint it finished in (or its latest sprint); work carried over shows in the sprint it moved to. Past sprints include work outside tracked projects from the last 180 days.</p>
     </div>
   );

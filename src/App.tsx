@@ -8,6 +8,7 @@ import { applyFilters, getState, readHash, setFilters, setState, useUi, type Vie
 import type { CalendarData, CapacityPeriod, Dashboard, LeaveRecord, Lookups, SavedView, Status, Summary } from './types.ts';
 import { CalendarView } from './views/Calendar.tsx';
 import { DashboardView } from './views/Dashboard.tsx';
+import { MyLeavesView } from './views/MyLeaves.tsx';
 import { LongLeaveView } from './views/LongLeave.tsx';
 import { CapacityView } from './views/Capacity.tsx';
 import { ListView } from './views/List.tsx';
@@ -15,10 +16,13 @@ import { ResourcesPanel } from './views/Resources.tsx';
 import { SettingsSheet } from './views/Settings.tsx';
 import { SetupView } from './views/Setup.tsx';
 import { PeopleView } from './views/People.tsx';
+import { QuarterPlanView } from './views/QuarterPlan.tsx';
 import { OverviewView } from './views/Overview.tsx';
 import { ProjectHealthView } from './views/ProjectHealth.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { ReleaseBoard } from './views/Release.tsx';
+import { BugHeatmapBoard } from './views/BugHeatmap.tsx';
+import { SprintPersonBoard, SprintReportBoard } from './views/SprintReport.tsx';
 import { syncSummary } from './state/sync.ts';
 import { TalentBoard } from './views/Talent.tsx';
 import { useBoardEnabled } from './state/boards.ts';
@@ -32,15 +36,16 @@ import { monthDays, ym } from './months.ts';
 
 /** the boards, in two groups: leave (BambooHR) and projects (Jira + leave) */
 const VIEW_GROUPS: ViewGroup[] = [
-  { title: 'Leave', views: [{ id: 'dashboard', label: 'Dashboard' }, { id: 'longleave', label: 'Long leave' }, { id: 'calendar', label: 'Calendar' }, { id: 'list', label: 'List' }, { id: 'capacity', label: 'Capacity' }] },
-  { title: 'Projects', views: [{ id: 'overview', label: 'Overview' }, { id: 'projects', label: 'Projects' }, { id: 'people', label: 'People' }] },
-  { title: 'Releases', views: [{ id: 'release', label: 'Readiness' }] },
+  { title: 'Leave', views: [{ id: 'dashboard', label: 'Dashboard' }, { id: 'myleaves', label: 'My Leaves' }, { id: 'longleave', label: 'Long leave' }, { id: 'calendar', label: 'Calendar' }, { id: 'list', label: 'List' }, { id: 'capacity', label: 'Capacity' }] },
+  { title: 'Projects', views: [{ id: 'overview', label: 'Overview' }, { id: 'projects', label: 'Projects' }, { id: 'people', label: 'People' }, { id: 'quarter', label: 'Quarter plan' }] },
+  { title: 'Releases', views: [{ id: 'release', label: 'Readiness' }, { id: 'bugs', label: 'Customer bugs' }] },
+  { title: 'Sprints', views: [{ id: 'sprint', label: 'Report by team' }, { id: 'sprintperson', label: 'Report by individual' }] },
   { title: 'Talent', views: [{ id: 'talent', label: 'Talent Grid' }] },
 ];
 
 /** native menu shortcuts (⌘0–⌘9) and the longer names some boards use there */
 const VIEW_KEYS: Partial<Record<View, string>> = { dashboard: '0', calendar: '1', list: '2', capacity: '3', projects: '4', people: '5', overview: '6', release: '7', talent: '8', longleave: '9' };
-const VIEW_MENU_LABEL: Partial<Record<View, string>> = { longleave: 'Long Leave', release: 'Release Readiness' };
+const VIEW_MENU_LABEL: Partial<Record<View, string>> = { longleave: 'Long Leave', release: 'Release Readiness', quarter: 'Quarter Plan', bugs: 'Customer Bug Heatmap', sprint: 'Sprint Report by Team', sprintperson: 'Sprint Report by Individual' };
 
 export default function App() {
   const ui = useUi();
@@ -59,6 +64,7 @@ export default function App() {
   const [cap, setCap] = useState<CapacityPeriod[] | null>(null);
   const [offTrack, setOffTrack] = useState(0);
   const [dash, setDash] = useState<Dashboard | null>(null);
+  const [mine, setMine] = useState<Dashboard | null>(null); // My Leaves: the key owner's own
   const [sideCollapsed, setSideCollapsed] = useState(() => {
     try { return localStorage.getItem('sideCollapsed') === '1'; } catch { return false; }
   });
@@ -159,14 +165,15 @@ export default function App() {
     const f = ui.filters;
     const ok = () => n === seq.current;
     if (ui.view === 'dashboard') { void api.getDashboard(f).then((d) => ok() && setDash(d)); return; }
-    if (ui.view === 'longleave' || ui.view === 'projects' || ui.view === 'people' || ui.view === 'overview' || ui.view === 'release' || ui.view === 'talent') return; // these views fetch their own data
+    if (ui.view === 'myleaves') { void api.getDashboard(f, true).then((d) => ok() && setMine(d)); return; }
+    if (ui.view === 'longleave' || ui.view === 'projects' || ui.view === 'people' || ui.view === 'overview' || ui.view === 'release' || ui.view === 'talent' || ui.view === 'quarter' || ui.view === 'bugs' || ui.view === 'sprint' || ui.view === 'sprintperson') return; // these views fetch their own data
     void api.getSummary(f).then((s) => ok() && setSummary(s));
     if (ui.view === 'calendar') void api.getCalendar(f).then((d) => ok() && setCal(d));
-    if (ui.view === 'list') void api.getLeave(f, ui.sort).then((d) => ok() && setRows(d));
+    if (ui.view === 'list') void (ui.listMode === 'drafts' ? api.getDrafts(f, ui.sort) : api.getLeave(f, ui.sort)).then((d) => ok() && setRows(d));
     if (ui.view === 'capacity') {
       void api.getCapacity(f, f.preset.startsWith('sprint:') ? f.preset.slice(7) : null, f.preset === 'months').then((d) => ok() && setCap(d));
     }
-  }, [ui.filters, ui.view, ui.sort, status?.configured, lookups, dataVersion]);
+  }, [ui.filters, ui.view, ui.sort, ui.listMode, status?.configured, lookups, dataVersion]);
 
   // ---- actions ------------------------------------------------------------------
   const syncNow = useCallback(async () => {
@@ -335,7 +342,7 @@ export default function App() {
 
       <div className="body">
         <div className="content">
-          {ui.view !== 'dashboard' && ui.view !== 'longleave' && ui.view !== 'projects' && ui.view !== 'people' && ui.view !== 'overview' && ui.view !== 'release' && ui.view !== 'talent' && <SummaryCards s={summary} range={fmtRange(f.from, f.to)}
+          {ui.view !== 'dashboard' && ui.view !== 'myleaves' && ui.view !== 'longleave' && ui.view !== 'projects' && ui.view !== 'people' && ui.view !== 'overview' && ui.view !== 'release' && ui.view !== 'talent' && ui.view !== 'quarter' && ui.view !== 'bugs' && ui.view !== 'sprint' && ui.view !== 'sprintperson' && <SummaryCards s={summary} range={fmtRange(f.from, f.to)}
             rangeSlot={(ui.view === 'list' || ui.view === 'capacity') && lookups ? (
               <MonthRangePicker today={lookups.today}
                 years={[0, 1, 2].map((i) => Number(lookups.today.slice(0, 4)) - 1 + i)}
@@ -349,6 +356,8 @@ export default function App() {
             <ErrorBoundary view={ui.view}>
             {ui.view === 'dashboard' && <DashboardView data={dash} typeOrder={lookups?.types.map((t) => t.name) ?? []}
               filters={f} version={dataVersion} />}
+            {ui.view === 'myleaves' && <MyLeavesView data={mine} typeOrder={lookups?.types.map((t) => t.name) ?? []}
+              filters={f} version={dataVersion} />}
             {ui.view === 'longleave' && (
               <LongLeaveView filters={f} version={dataVersion} typeOrder={lookups?.types.map((t) => t.name) ?? []} />
             )}
@@ -357,13 +366,17 @@ export default function App() {
             {ui.view === 'capacity' && <CapacityView periods={cap} filters={f} version={dataVersion} />}
             {ui.view === 'projects' && <ProjectHealthView version={dataVersion} onRed={setOffTrack} />}
             {ui.view === 'people' && <PeopleView version={dataVersion} />}
+            {ui.view === 'quarter' && <QuarterPlanView version={dataVersion} />}
             {ui.view === 'release' && <ReleaseBoard version={dataVersion} />}
+            {ui.view === 'bugs' && <BugHeatmapBoard version={dataVersion} />}
+            {ui.view === 'sprint' && <SprintReportBoard version={dataVersion} />}
+            {ui.view === 'sprintperson' && <SprintPersonBoard />}
             {ui.view === 'talent' && talentOn && <TalentBoard version={dataVersion} />}
             {ui.view === 'overview' && <OverviewView version={dataVersion} onOpenProject={() => setState({ view: 'projects' })} />}
             </ErrorBoundary>
           </main>
         </div>
-        {lookups && ui.view !== 'projects' && ui.view !== 'people' && ui.view !== 'overview' && ui.view !== 'release' && ui.view !== 'talent' && (
+        {lookups && ui.view !== 'myleaves' && ui.view !== 'projects' && ui.view !== 'people' && ui.view !== 'overview' && ui.view !== 'release' && ui.view !== 'talent' && ui.view !== 'quarter' && ui.view !== 'bugs' && ui.view !== 'sprint' && ui.view !== 'sprintperson' && (
           <FilterBar lookups={lookups} views={views} onSaveView={saveView} onDeleteView={deleteView}
             dashboard={ui.view === 'dashboard' || ui.view === 'longleave'} collapsed={sideCollapsed} onToggle={toggleSide} />
         )}

@@ -86,13 +86,27 @@ export function leave(fIn: Partial<Filters>): LeaveRecord[] {
     }
     rows = rows.filter((r) => (byReq.get(r.id) ?? []).some((d) => flagged.has(d)));
   }
-  return rows.map((r) => ({
+  return rows.map((r) => toRecord(r, t));
+}
+
+function toRecord(r: repo.RequestQueryRow, t: string): LeaveRecord {
+  return {
     ...r,
     status: appStatus(r.bambooStatus),
     days: Math.round(r.days * 100) / 100,
     requestAgeDays: r.requestedAt ? Math.max(0, diffDays(r.requestedAt, t)) : null,
     url: linkFor(r.employeeId, r.id),
-  }));
+  };
+}
+
+/** every draft (awaiting approval) request — leave AND work from home — requested
+ *  up to today, whatever dates it covers. Only team / people / location filters apply. */
+export function drafts(fIn: Partial<Filters>): LeaveRecord[] {
+  const f = normalize(fIn);
+  const t = today();
+  return repo.requests({ ...f, from: '1900-01-01', to: '2999-12-31', statuses: ['draft'], types: [], requestedFrom: null, requestedTo: null })
+    .filter((r) => !r.requestedAt || r.requestedAt.slice(0, 10) <= t)
+    .map((r) => toRecord(r, t));
 }
 
 /** w = 1 for a work-from-home type (drawn in its own colour) */
@@ -309,8 +323,9 @@ export function summary(fIn: Partial<Filters>) {
 }
 
 /** quick dashboard: today / next week / this month, leave vs work-from-home.
- *  Fixed windows — only the squad / person / location filters apply. */
-export function dashboard(fIn: Partial<Filters>) {
+ *  Fixed windows — only the squad / person / location filters apply.
+ *  `self`: only these employees' own leave (My Leaves), filters ignored. */
+export function dashboard(fIn: Partial<Filters>, self?: string[]) {
   const f = normalize(fIn);
   const t = today();
   const r = dashRanges(t);
@@ -318,7 +333,7 @@ export function dashboard(fIn: Partial<Filters>) {
   const picked = pickSprints(t, sprints);
   let lo = minDate(minDate(r.month.from, r.week.from), t), hi = maxDate(r.month.to, r.nextWeek.to);
   for (const s of picked) { lo = minDate(lo, s.startDate); hi = maxDate(hi, s.endDate); }
-  const recs = repo.requests({ from: lo, to: hi, statuses: ['planned', 'draft', 'denied'], teams: f.teams, people: f.people, locations: f.locations })
+  const recs = repo.requests({ from: lo, to: hi, statuses: ['planned', 'draft', 'denied'], teams: f.teams, people: f.people, locations: f.locations }, self)
     .map((x) => ({
       id: x.id, employeeId: x.employeeId, person: x.person, team: x.team, status: appStatus(x.bambooStatus),
       typeName: x.typeName, startDate: x.startDate, endDate: x.endDate, url: linkFor(x.employeeId, x.id),
@@ -326,27 +341,27 @@ export function dashboard(fIn: Partial<Filters>) {
   // leave applied for on already-approved WFH days: from this week's / month's
   // start (the widgets mark past days too) to 6 weeks out
   const cFrom = minDate(r.week.from, r.month.from), cTo = addDays(t, WFH_CONFLICT_WEEKS * 7 - 1);
-  const cRecs = repo.requests({ from: cFrom, to: cTo, statuses: ['planned', 'draft'], teams: f.teams, people: f.people, locations: f.locations })
+  const cRecs = repo.requests({ from: cFrom, to: cTo, statuses: ['planned', 'draft'], teams: f.teams, people: f.people, locations: f.locations }, self)
     .map((x) => ({ id: x.id, employeeId: x.employeeId, person: x.person, team: x.team, status: appStatus(x.bambooStatus),
       typeName: x.typeName, startDate: x.startDate, endDate: x.endDate, url: linkFor(x.employeeId, x.id) }));
   return {
-    ...buildDashboard(t, recs, repo.days(lo, hi, ['approved', 'requested', 'denied']), sprints),
-    wfhConflicts: wfhConflicts(cRecs, repo.days(cFrom, cTo, ['approved', 'requested']), cFrom, cTo),
+    ...buildDashboard(t, recs, repo.days(lo, hi, ['approved', 'requested', 'denied'], self), sprints),
+    wfhConflicts: wfhConflicts(cRecs, repo.days(cFrom, cTo, ['approved', 'requested'], self), cFrom, cTo),
   };
 }
 
 /** the dashboard's quarter summary for one calendar year */
-export function year(fIn: Partial<Filters>, y: number) {
+export function year(fIn: Partial<Filters>, y: number, self?: string[]) {
   const f = normalize(fIn);
   const t = today();
   const yr = Number.isInteger(y) && y > 1990 && y < 2200 ? y : Number(t.slice(0, 4));
   const from = `${yr}-01-01`, to = `${yr}-12-31`;
-  const recs = repo.requests({ from, to, statuses: ['planned', 'draft'], teams: f.teams, people: f.people, locations: f.locations })
+  const recs = repo.requests({ from, to, statuses: ['planned', 'draft'], teams: f.teams, people: f.people, locations: f.locations }, self)
     .map((x) => ({
       id: x.id, employeeId: x.employeeId, person: x.person, team: x.team, status: appStatus(x.bambooStatus),
       typeName: x.typeName, startDate: x.startDate, endDate: x.endDate,
     }));
-  return yearSummary(yr, t, recs, repo.days(from, to, ['approved', 'requested']), repo.earliestDay());
+  return yearSummary(yr, t, recs, repo.days(from, to, ['approved', 'requested'], self), repo.earliestDay());
 }
 
 /** the Long leave tab: runs of 10+ / 5–9 consecutive working days in a year */

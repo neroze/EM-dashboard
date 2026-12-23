@@ -14,8 +14,15 @@ import { clearAll, getCredentials, getJira, getSlackWebhook, setCredentials, set
 import * as T from './teams.ts';
 import * as P from './projects.ts';
 import * as R from './releases.ts';
+import * as BH from './bugHeatmap.ts';
+import * as SR from './sprintReport.ts';
+import { SPRINT_MAPPING_URL, SPRINT_PROMPT } from './domain/sprintReport.ts';
+import type { HeatQuery } from './domain/bugHeatmap.ts';
 import * as TG from './talent.ts';
-import { outsideCounts, releaseProduct, releaseView, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, RELEASE_SCHEDULE_PAGE } from './domain/release.ts';
+import * as QP from './quarterPlans.ts';
+import { applyJiraEstimates, projectSourceChanges, isQuarter, quarterOf, quarterSprints, quarterView, shiftQuarter, sprintQuarterOf, type PlanEpic, type Risk } from './domain/quarterPlan.ts';
+import { isWfhType } from './domain/dashboard.ts';
+import { EPIC_KEY_HINT, NO_ASSIGNEE, OTHER_TEAMS, outsideCounts, quarterBugs, quarterBurn, quarterOf as releaseQuarter, releaseProduct, releaseView, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, RELEASE_SCHEDULE_PAGE } from './domain/release.ts';
 import { parseSnapshot } from './domain/forecastReport.ts';
 import { cleanPolicy } from './domain/policy.ts';
 import { createJira, JiraError } from './jira/client.ts';
@@ -33,6 +40,33 @@ const whenReady = () => ready ?? Promise.reject(new Error('backend not initialis
 
 type DigestSetting = { enabled: boolean; weekday: number; hour: number; lastSent: string | null };
 const DIGEST_DEFAULT: DigestSetting = { enabled: false, weekday: 1, hour: 9, lastSent: null };
+
+/** assignee → BambooHR person (manual link, email, name — like the People board) and leave, for the
+ *  sprint report's capacity; only a display name goes to the page */
+const teamParam = (t: unknown) => (t === 'dp' || t === 'abrd' || t === 'fleet' || t === 'edr' ? t : 'soc');
+function sprintPeople(): SR.CapacitySource {
+  const people = repo.peopleWithEmail(), links = P.links();
+  const nameOf = new Map(people.map((p) => [p.id, p.displayName]));
+  return {
+    resolve: (a) => { const id = matchPerson(a, people, links).id; return { id, name: (id && nameOf.get(id)) || a.name || 'Unnamed assignee' }; },
+    dayFor: (from, to) => Q.dayFn(from, to),
+    // working days off for one person (approved + awaiting approval); the leave type never leaves here
+    leaveDays: (id, from, to) => {
+      const isDay = Q.dayFn(from, to);
+      const by = new Map<string, { day: string; out: number; status: 'approved' | 'requested' }>();
+      for (const d of repo.days(from, to, ['approved', 'requested'])) {
+        if (d.employeeId !== id || isWfhType(d.typeName) || !isDay(id, d.day).working) continue;
+        const status = d.bambooStatus === 'approved' ? 'approved' : 'requested';
+        const k = d.day + '|' + status;
+        const r = by.get(k) ?? { day: d.day, out: 0, status };
+        r.out = Math.min(1, r.out + d.fraction);
+        by.set(k, r);
+      }
+      return [...by.values()];
+    },
+    focus: QP.settings().focus, // the Quarter Plan's focus factor (80% by default): capacity = focused days only
+  };
+}
 
 async function teamConfigured(app: TinyApp, team: string) {
   return teamSetting(team, 'demo', false) || !!(await getCredentials(app, team));
@@ -157,6 +191,11 @@ function manualSquads(list: string[], map: Record<string, string>): string[] {
   return [...new Set([...list, ...used])].filter((q) => q && !teamNames.has(q.trim().toLowerCase()));
 }
 
+/** the employees whose API keys the selected teams use — "me" */
+function keyOwnerIds(): string[] {
+  return [...new Set(T.selectedIds().map((t) => teamSetting<string | null>(t, 'myEmployeeId', null)).filter((x): x is string => !!x))];
+}
+
 /** who made a Talent Grid change: the signed-in key owner's BambooHR name, else "You" */
 function talentActor(): string {
   const me = teamSetting<string | null>(T.primaryTeam().id, 'myEmployeeId', null);
@@ -239,7 +278,7 @@ export const api: Record<string, TinyApiHandler> = {
   /** THE refresh: BambooHR leave and every Jira project, side by side */
   syncNow: async (_: unknown, app) => {
     await whenReady();
-    await Promise.all([syncNow(app, { full: true }), (async () => { if (await getJira(app)) await pullAllProjects(app); })()]);
+    await Promise.all([syncNow(app, { full: true }), (async () => { if (await getJira(app)) await Promise.all([pullAllProjects(app), QP.planProjects().length ? refreshPlan(app, null) : null]); })()]);
     return status(app);
   },
 
@@ -250,6 +289,10 @@ export const api: Record<string, TinyApiHandler> = {
     await whenReady();
     return sortRecords(Q.leave(filters), sort);
   },
+  getDrafts: async ({ filters, sort }: { filters: Partial<Filters>; sort?: Sort }) => {
+    await whenReady();
+    return sortRecords(Q.drafts(filters), sort);
+  },
   getCalendar: async ({ filters }: { filters: Partial<Filters> }) => { await whenReady(); return Q.calendar(filters); },
   getCapacity: async ({ filters, sprintId, byMonth }: { filters: Partial<Filters>; sprintId?: string | null; byMonth?: boolean }) => {
     await whenReady();
@@ -259,8 +302,11 @@ export const api: Record<string, TinyApiHandler> = {
     await whenReady();
     return Q.overlaps(filters, threshold);
   },
-  getDashboard: async ({ filters }: { filters: Partial<Filters> }) => { await whenReady(); return Q.dashboard(filters); },
-  getYearSummary: async ({ filters, year }: { filters: Partial<Filters>; year: number }) => { await whenReady(); return Q.year(filters, Number(year)); },
+  /** mine: only the API key owner's own leave (My Leaves) */
+  getDashboard: async ({ filters, mine }: { filters: Partial<Filters>; mine?: boolean }) => { await whenReady(); return Q.dashboard(filters, mine ? keyOwnerIds() : undefined); },
+  getYearSummary: async ({ filters, year, mine }: { filters: Partial<Filters>; year: number; mine?: boolean }) => {
+    await whenReady(); return Q.year(filters, Number(year), mine ? keyOwnerIds() : undefined);
+  },
   getLongLeave: async ({ filters, year }: { filters: Partial<Filters>; year: number }) => { await whenReady(); return Q.longLeave(filters, Number(year)); },
   getLongLeaveCoverage: async ({ filters }: { filters: Partial<Filters> }) => { await whenReady(); return Q.longLeaveCoverage(filters); },
   // ---- writes to BambooHR (the only ones) -----------------------------------
@@ -413,6 +459,58 @@ export const api: Record<string, TinyApiHandler> = {
     try { return { jiraSite: j.site, products: RELEASE_PRODUCTS, page: await createJira(j.site, j.email, j.token, 60_000).confluencePage(RELEASE_SCHEDULE_PAGE), fetchedAt: new Date().toISOString() }; }
     catch (e) { throw new Error(e instanceof JiraError ? e.message : 'Could not reach Confluence.'); }
   },
+  // ---- sprint report, SOC Workflow + Data Platform + ABRD + Fleet + EDR (live: the mapping page + Jira, nothing cached) ----
+  /** every team's sprints on the Sprint Mapping – Webx page (tagged soc / dp / abrd / fleet / edr), to pick from */
+  getSprintMapping: async (_: unknown, app) => {
+    const base = { pageUrl: SPRINT_MAPPING_URL, prompt: SPRINT_PROMPT, today: today() };
+    const j = await getJira(app);
+    if (!j) return { ...base, jiraSite: null, sprints: [], error: 'Connect Jira in Settings to build the sprint report.' };
+    const bad = SR.checkSite(j.site);
+    if (bad) return { ...base, jiraSite: j.site, sprints: [], error: bad };
+    try {
+      const m = await SR.sprintMapping(createJira(j.site, j.email, j.token, 60_000));
+      return { ...base, jiraSite: j.site, sprints: m.sprints, pageUrl: m.pageUrl, error: m.sprints.length ? null : 'No SOC Workflow, Data Platform, ABRD, Fleet or EDR sprints found on the Sprint Mapping page.' };
+    } catch (e) { return { ...base, jiraSite: j.site, sprints: [], error: jiraFailure(e) }; }
+  },
+  /** the report for one sprint: its exact name from the page, or "Sprint 6" (this quarter, of `team`: soc | dp | abrd | fleet | edr) */
+  getSprintReport: async ({ sprint, team }: { sprint: string; team?: string }, app) => {
+    const j = await getJira(app);
+    if (!j) throw new Error('Connect Jira in Settings to build the sprint report.');
+    const bad = SR.checkSite(j.site);
+    if (bad) throw new Error(bad);
+    const name = String(sprint ?? '').slice(0, 80);
+    await whenReady();
+    const source = sprintPeople();
+    try { return { jiraSite: j.site, fetchedAt: new Date().toISOString(), report: await SR.sprintReport(createJira(j.site, j.email, j.token, 60_000), name, source, teamParam(team)) }; }
+    catch (e) { throw new Error(e instanceof Error && !(e instanceof JiraError) && !(e instanceof TypeError) ? e.message : jiraFailure(e)); }
+  },
+  /** people for the sprint board's person lookup: Jira users matching `query` (names + account ids only) */
+  findSprintPeople: async ({ query }: { query: string }, app) => {
+    const j = await getJira(app);
+    if (!j) throw new Error('Connect Jira in Settings to look people up.');
+    try { return await createJira(j.site, j.email, j.token).searchUsers(String(query ?? '')); }
+    catch (e) { throw new Error(jiraFailure(e)); }
+  },
+  /** one person's sprint details, any team and any project (this quarter's sprints) */
+  getPersonSprint: async ({ accountId, name }: { accountId: string; name?: string }, app) => {
+    const j = await getJira(app);
+    if (!j) throw new Error('Connect Jira in Settings to look people up.');
+    const bad = SR.checkSite(j.site);
+    if (bad) throw new Error(bad);
+    await whenReady();
+    try { return { jiraSite: j.site, person: await SR.personSprintReport(createJira(j.site, j.email, j.token, 60_000), String(accountId ?? ''), String(name ?? '').slice(0, 80), sprintPeople()) }; }
+    catch (e) { throw new Error(e instanceof Error && !(e instanceof JiraError) && !(e instanceof TypeError) ? e.message : jiraFailure(e)); }
+  },
+  /** each person's burn across the team's sprints up to `sprint` (the person panel's charts; names only) */
+  getSprintHistory: async ({ sprint, team }: { sprint: string; team?: string }, app) => {
+    const j = await getJira(app);
+    if (!j) throw new Error('Connect Jira in Settings to build the sprint report.');
+    const bad = SR.checkSite(j.site);
+    if (bad) throw new Error(bad);
+    await whenReady();
+    try { return await SR.sprintHistoryReport(createJira(j.site, j.email, j.token, 60_000), String(sprint ?? '').slice(0, 80), sprintPeople(), teamParam(team)); }
+    catch (e) { throw new Error(e instanceof Error && !(e instanceof JiraError) && !(e instanceof TypeError) ? e.message : jiraFailure(e)); }
+  },
   // ---- release readiness (live from Jira on every call; nothing cached) ---------
   getReleaseEpics: async ({ product }: { product?: string } = {}, app) => {
     const p = releaseProduct(product);
@@ -422,10 +520,48 @@ export const api: Record<string, TinyApiHandler> = {
     try { return { ...base, jiraSite: j.site, epics: await createJira(j.site, j.email, j.token).releaseEpics(p.project) }; }
     catch (e) { throw new Error(jiraFailure(e)); }
   },
+  /** capacity burned on this quarter's release epics, every product line (or one); live, nothing cached */
+  getReleaseBurn: async ({ product }: { product?: string } = {}, app) => {
+    const j = await getJira(app);
+    const quarter = releaseQuarter(today());
+    if (!j) return { jiraSite: null, fetchedAt: new Date().toISOString(), burn: null };
+    const jira = createJira(j.site, j.email, j.token, 60_000);
+    const lines = product ? [releaseProduct(product)] : [...RELEASE_PRODUCTS];
+    try {
+      const epics = (await Promise.all(lines.map(async (p) => (await jira.releaseEpics(p.project)).map((e) => ({ ...e, product: p.name, project: p.project }))))).flat();
+      const { tasks, incomplete } = await jira.releaseBurnTasks(epics.map((e) => e.key));
+      // each task's team: its assignee matched to a person (manual link, email, name — like the People board), then their squad
+      const people = repo.peopleWithEmail(), links = P.links();
+      const teamOf = new Map(repo.people().map((p) => [p.id, p.team]));
+      const nameOf = new Map(people.map((p) => [p.id, p.displayName]));
+      const withTeams = tasks.map((t) => {
+        if (!t.assignee) return { ...t, assignee: null, team: NO_ASSIGNEE, person: null };
+        const id = matchPerson(t.assignee, people, links).id;
+        // only a display name goes on (for the by-assignee view): never the email or account id
+        const person = (id && nameOf.get(id)) || t.assignee.name || 'Unnamed assignee';
+        return { ...t, assignee: null, team: (id && teamOf.get(id)) || OTHER_TEAMS, person };
+      });
+      return { jiraSite: j.site, fetchedAt: new Date().toISOString(), burn: quarterBurn(epics, withTeams, quarter, incomplete) };
+    } catch (e) { throw new Error(jiraFailure(e)); }
+  },
+  getReleaseBugs: async ({ product }: { product?: string } = {}, app) => {
+    const j = await getJira(app);
+    const quarter = releaseQuarter(today());
+    if (!j) return { jiraSite: null, fetchedAt: new Date().toISOString(), bugs: null };
+    const jira = createJira(j.site, j.email, j.token, 60_000);
+    const lines = product ? [releaseProduct(product)] : [...RELEASE_PRODUCTS];
+    // one query per line, so a project this account cannot see fails alone
+    const per = await Promise.all(lines.map(async (p) => {
+      try { return { product: p.name, project: p.project, ...(await jira.quarterBugs(p.project)) }; }
+      catch (e) { return { product: p.name, project: p.project, bugs: [], error: jiraFailure(e) }; }
+    }));
+    if (per.every((l) => 'error' in l && l.error)) throw new Error((per[0] as { error: string }).error);
+    return { jiraSite: j.site, fetchedAt: new Date().toISOString(), bugs: quarterBugs(per, quarter) };
+  },
   getRelease: async ({ epic }: { epic: string }, app) => {
     await whenReady();
     const key = String(epic ?? '').trim().toUpperCase();
-    if (!RELEASE_EPIC_KEY.test(key)) throw new Error('A release epic key looks like LP-12345 (or COM-, LSPM-, COS-).');
+    if (!RELEASE_EPIC_KEY.test(key)) throw new Error(EPIC_KEY_HINT);
     const j = await getJira(app);
     if (!j) throw new Error('Connect Jira in Settings to see release readiness.');
     const jira = createJira(j.site, j.email, j.token);
@@ -437,11 +573,111 @@ export const api: Record<string, TinyApiHandler> = {
       return { jiraSite: j.site, fetchedAt: new Date().toISOString(), ...view, outside: { version: v?.name ?? null, ...outside, counts: outsideCounts(outside.tickets) } };
     } catch (e) { throw new Error(jiraFailure(e)); }
   },
+  // ---- customer-reported bug heatmap (synced to SQLite; reads never call Jira) ----
+  /** one level of the heatmap, plus every project's sync state */
+  getBugHeatmap: async (query: HeatQuery, app) => {
+    await whenReady();
+    const j = await getJira(app);
+    return { jiraSite: j?.site ?? null, syncing: BH.isSyncing(), projects: BH.statuses(), registry: BH.getRegistry(), view: BH.view(query) };
+  },
+  getBugRegistry: async () => { await whenReady(); return { text: BH.registryText(), registry: BH.getRegistry() }; },
+  saveBugRegistry: async ({ text }: { text: string }, app) => {
+    await whenReady();
+    const r = await BH.saveRegistry(String(text ?? ''));
+    void BH.syncBugs(app).catch(() => { /* recorded per project */ }); // new / changed projects fill in
+    return r;
+  },
+  /** Jira projects this account can see; also checks the registry's keys */
+  discoverBugProjects: async (_: unknown, app) => { await whenReady(); const d = await BH.discover(app); return { ...d, projects: d.projects, statuses: BH.statuses() }; },
+  /** start a sync (all enabled projects, or some); returns at once, the board hears "bugs-changed" */
+  syncBugHeatmap: async ({ projects, full }: { projects?: string[]; full?: boolean } = {}, app) => {
+    await whenReady();
+    if (!(await getJira(app))) throw new Error('Connect Jira in Settings to sync customer bugs.');
+    void BH.syncBugs(app, { projects: Array.isArray(projects) ? projects.map(String) : undefined, full: !!full }).catch(() => {});
+    return { ok: true };
+  },
+  reconcileBugHeatmap: async ({ project, year }: { project: string; year: number }, app) => {
+    await whenReady();
+    try { return await BH.reconcile(app, String(project), Number(year)); } catch (e) { throw new Error(jiraFailure(e)); }
+  },
+  exportBugHeatmap: async ({ query, format, path }: { query: HeatQuery; format: 'csv' | 'xlsx'; path: string }) => {
+    await whenReady();
+    return BH.exportView(query, format === 'xlsx' ? 'xlsx' : 'csv', path);
+  },
   setReleasePlanningDate: async ({ epic, date }: { epic: string; date: string | null }) => {
     await whenReady();
     await R.setPlanningDate(String(epic ?? '').trim().toUpperCase(), date ? String(date) : null);
     return { ok: true };
   },
+  // ---- quarter plan (<data>/quarter-plans.json; Jira epic estimates, BambooHR leave) --
+  getQuarterPlan: async ({ quarter }: { quarter?: string } = {}, app) => {
+    await whenReady();
+    const j = await getJira(app);
+    // planning is for the NEXT quarter: that's the default
+    const current = currentPlanQuarter();
+    const q = isQuarter(quarter) ? quarter : shiftQuarter(current, 1);
+    if (j) void refreshPlanStale(app, q);
+    return {
+      jiraSite: j?.site ?? null, quarters: planQuarters(q), refreshing: planRun !== null, current, next: shiftQuarter(current, 1),
+      roster: repo.people().map((p) => ({ id: p.id, name: p.displayName, team: p.team })),
+      ...planView(q),
+    };
+  },
+  saveQuarterSettings: async (s: unknown, app) => { await whenReady(); const r = await QP.saveSettings(s); app.push('data-changed'); return r; },
+  saveQuarterProject: async (input: unknown, app) => { await whenReady(); const p = await QP.saveProject(input); app.push('data-changed'); return { id: p.id }; },
+  deleteQuarterProject: async ({ id }: { id: string }, app) => { await whenReady(); const ok = await QP.deleteProject(String(id ?? '')); app.push('data-changed'); return { ok }; },
+  /** blocked when the epic is on another plan project (any quarter); fetched from Jira when connected */
+  linkQuarterEpic: async ({ projectId, key }: { projectId: string; key: string }, app) => {
+    await whenReady();
+    const k = QP.checkLink(String(projectId ?? ''), key);
+    const j = await getJira(app);
+    let epic: PlanEpic = { key: k, summary: '', status: '', done: false, jiraDays: null, manualDays: null, fetchedAt: null, error: j ? null : 'Jira not connected' };
+    if (j) {
+      try {
+        const e = await createJira(j.site, j.email, j.token).epic(k);
+        epic = { key: k, summary: e.summary, status: e.status, done: e.done, jiraDays: e.estimateDays && e.estimateDays > 0 ? e.estimateDays : null, manualDays: null, fetchedAt: new Date().toISOString(), error: null };
+      } catch (x) { throw new Error(x instanceof JiraError ? x.message : 'Could not reach Jira.'); }
+    }
+    await logged(String(projectId), () => QP.linkEpic(String(projectId), k, epic));
+    app.push('data-changed');
+    return { ok: true, warning: j ? null : 'Jira is not connected: the epic is linked without its Jira estimate. Enter a manual estimate, or connect Jira in Settings.' };
+  },
+  unlinkQuarterEpic: async ({ projectId, key }: { projectId: string; key: string }, app) => {
+    await whenReady();
+    const pid = String(projectId ?? '');
+    await logged(pid, () => QP.unlinkEpic(pid, String(key ?? '').toUpperCase()));
+    app.push('data-changed');
+    return { ok: true };
+  },
+  setManualEstimate: async ({ key, days }: { key: string; days: number | null }, app) => {
+    await whenReady();
+    const k = String(key ?? '').toUpperCase();
+    await logged(QP.projectOfEpic(k)?.id ?? '', () => QP.setManual(k, days));
+    app.push('data-changed');
+    return { ok: true };
+  },
+  /** the project's own high-level estimate: used until one of its epics has an estimate */
+  setProjectEstimate: async ({ projectId, days }: { projectId: string; days: number | null }, app) => {
+    await whenReady();
+    await QP.setProjectEstimate(String(projectId ?? ''), days);
+    app.push('data-changed');
+    return { ok: true };
+  },
+  setQuarterMember: async ({ projectId, personId, pct }: { projectId: string; personId: string; pct: number | null }, app) => {
+    await whenReady();
+    const id = String(personId ?? '');
+    const who = repo.people().find((p) => p.id === id);
+    if (!who && pct) throw new Error('That person is not in the selected teams.');
+    await QP.setMember(String(projectId ?? ''), id, who?.displayName ?? '', pct);
+    app.push('data-changed');
+    return { ok: true };
+  },
+  refreshQuarterPlan: async ({ quarter }: { quarter?: string } = {}, app) => {
+    await whenReady();
+    const errors = await refreshPlan(app, isQuarter(quarter) ? quarter : null);
+    return { errors };
+  },
+  markEstimateChangeSeen: async ({ id }: { id: string }, app) => { await whenReady(); await QP.markSeen(String(id ?? '')); app.push('data-changed'); return { ok: true }; },
   // ---- talent grid (the EM's own data, <data>/talent.json) ----------------------
   getTalent: async () => { await whenReady(); return TG.talentState(talentRoster()); },
   saveTalentEmployee: async (input: unknown) => { await whenReady(); return TG.saveEmployee(input, talentActor(), talentRoster()); },
@@ -796,6 +1032,91 @@ async function pullProject(app: TinyApp, id: string): Promise<string | null> {
   return null;
 }
 
+// ---- quarter plan ----------------------------------------------------------------
+const planCalendar = () => Q.uniqueSprints().map((s) => ({ name: s.name, startDate: s.startDate, endDate: s.endDate }));
+/** the quarter whose sprint is running today (a Q4 sprint ending in January is still Q4) */
+function currentPlanQuarter(): string {
+  const t = today();
+  const s = planCalendar().find((x) => x.startDate <= t && x.endDate >= t);
+  return (s && sprintQuarterOf(s.name)) || quarterOf(t);
+}
+/** the picker: last quarter through three ahead, every sprint-calendar quarter, and any with plans */
+function planQuarters(selected: string): { id: string; projects: number; planned: boolean }[] {
+  const now = currentPlanQuarter();
+  const ids = new Set([selected, ...[-1, 0, 1, 2, 3].map((n) => shiftQuarter(now, n)), ...QP.planProjects().map((p) => p.quarter),
+    ...planCalendar().flatMap((s) => { const q = sprintQuarterOf(s.name); return q ? [q] : []; })]);
+  const cal = planCalendar();
+  return [...ids].sort().map((id) => ({ id, projects: QP.planProjects().filter((p) => p.quarter === id).length, planned: quarterSprints(id, cal).some((s) => s.planned) }));
+}
+/** the computed quarter; `epics` overrides the stored estimates (to compare before / after) */
+function planView(q: string, epics = QP.planEpics()) {
+  const cal = planCalendar();
+  const sprints = quarterSprints(q, cal);
+  const from = sprints[0]?.startDate ?? `${q.slice(0, 4)}-01-01`, to = sprints[sprints.length - 1]?.endDate ?? from;
+  // approved + pending, never work from home; only days and "pending" leave here — never a type
+  const leave = repo.days(from, to, ['approved', 'requested']).filter((d) => !isWfhType(d.typeName))
+    .map((d) => ({ personId: d.employeeId, day: d.day, fraction: d.fraction, pending: d.bambooStatus.toLowerCase() === 'requested' }));
+  return quarterView({
+    quarter: q, settings: QP.settings(), calendar: cal, projects: QP.planProjects(), epics,
+    people: repo.people().map((p) => ({ id: p.id, name: p.displayName, team: p.team })), leave, changes: QP.changeLog(),
+  });
+}
+
+/** run a change to one project; log it if it switched the project between its
+ *  high-level estimate and its epics' estimates */
+async function logged<T>(projectId: string, f: () => Promise<T>): Promise<T> {
+  const q = QP.planProjects().find((p) => p.id === projectId)?.quarter;
+  const before = q ? planView(q).projects.filter((p) => p.id === projectId) : [];
+  const r = await f();
+  if (q) await QP.addChanges(projectSourceChanges(before, planView(q).projects, q, new Date().toISOString()));
+  return r;
+}
+
+let planRun: Promise<string[]> | null = null;
+const planTried = new Map<string, number>(); // quarter → last background refresh
+/** pull the Jira estimate of every linked epic (of one quarter, or all); logs what changed */
+function refreshPlan(app: TinyApp, quarter: string | null): Promise<string[]> {
+  if (planRun) return planRun.then(() => refreshPlan(app, quarter));
+  planRun = (async () => {
+    const j = await getJira(app);
+    if (!j) return ['Connect Jira in Settings to read epic estimates.'];
+    const jira = createJira(j.site, j.email, j.token);
+    const keys = QP.planProjects().filter((p) => !quarter || p.quarter === quarter).flatMap((p) => p.epics);
+    const fresh: Record<string, { summary: string; status: string; done: boolean; jiraDays: number | null }> = {};
+    const errors: Record<string, string> = {};
+    for (let i = 0; i < keys.length; i += 4) {
+      await Promise.all(keys.slice(i, i + 4).map(async (k) => {
+        try { const e = await jira.epic(k); fresh[k] = { summary: e.summary, status: e.status, done: e.done, jiraDays: e.estimateDays ?? null }; }
+        catch (x) { errors[k] = x instanceof JiraError ? x.message : 'Could not reach Jira.'; }
+      }));
+    }
+    const risks = (epics: Record<string, PlanEpic>) => {
+      const m = new Map<string, Risk>();
+      for (const q of new Set(QP.planProjects().map((p) => p.quarter))) for (const p of planView(q, epics).projects) m.set(p.id, p.risk);
+      return m;
+    };
+    const at = new Date().toISOString();
+    const quarters = [...new Set(QP.planProjects().filter((p) => !quarter || p.quarter === quarter).map((p) => p.quarter))];
+    const before = new Map(quarters.map((q) => [q, planView(q).projects]));
+    const r = applyJiraEstimates(QP.planEpics(), fresh, QP.projectOfEpic, risks, at);
+    await QP.applyRefresh(r.epics, r.changes, errors);
+    for (const q of quarters) await QP.addChanges(projectSourceChanges(before.get(q)!, planView(q).projects, q, at));
+    app.push('data-changed');
+    return Object.entries(errors).map(([k, m]) => `${k}: ${m}`);
+  })().finally(() => { planRun = null; });
+  return planRun;
+}
+/** on open: refresh the quarter's estimates when over an hour old */
+function refreshPlanStale(app: TinyApp, q: string) {
+  const cutoff = Date.now() - 60 * 60_000;
+  if (planRun || (planTried.get(q) ?? 0) > cutoff) return;
+  const epics = QP.planEpics();
+  const keys = QP.planProjects().filter((p) => p.quarter === q).flatMap((p) => p.epics);
+  if (!keys.some((k) => !epics[k]?.fetchedAt || Date.parse(epics[k].fetchedAt!) < cutoff)) return;
+  planTried.set(q, Date.now());
+  void refreshPlan(app, q).catch(() => {});
+}
+
 async function maybeSendDigest(app: TinyApp) {
   const d = repo.getSetting<DigestSetting>('digest', DIGEST_DEFAULT);
   if (!d.enabled || !(await getSlackWebhook(app))) return;
@@ -838,10 +1159,15 @@ export function init(app: TinyApp) {
     repo.applyScope(T.selectedIds());
     await P.loadProjects();
     await R.loadReleases();
+    await BH.loadRegistry();
     await TG.loadTalent();
+    await QP.loadPlans();
   })();
   ready.then(async () => {
     if (await isConfigured(app)) startLoop(app); // launch sync; offline = cached data stays
+    // customer bugs: incremental refresh every registry.defaults.refreshMinutes (first one at launch)
+    setInterval(() => void BH.scheduledTick(app), 60_000);
+    void BH.scheduledTick(app);
     setInterval(() => void maybeSendDigest(app), 30 * 60_000);
     void maybeSendDigest(app);
   }).catch(() => { /* surfaced through getStatus */ });

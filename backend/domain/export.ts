@@ -10,13 +10,18 @@ function safeText(v: string): string {
 }
 
 export function toCsv(rows: LeaveRecord[]): string {
+  return toTableCsv(EXPORT_COLUMNS.map((c) => c.header), rows.map((r) => EXPORT_COLUMNS.map((c) => c.get(r))));
+}
+
+/** any table as CSV (headers + rows of text / numbers) */
+export function toTableCsv(headers: string[], rows: (string | number)[][]): string {
   const esc = (v: string | number) => {
     const s = typeof v === 'number' ? String(v) : safeText(v);
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
-  const lines = [EXPORT_COLUMNS.map((c) => esc(c.header)).join(',')];
-  for (const r of rows) lines.push(EXPORT_COLUMNS.map((c) => esc(c.get(r))).join(','));
-  return '﻿' + lines.join('\r\n') + '\r\n'; // BOM: Excel opens UTF-8 names correctly
+  const lines = [headers.map(esc).join(',')];
+  for (const r of rows) lines.push(r.map(esc).join(','));
+  return '\ufeff' + lines.join('\r\n') + '\r\n'; // BOM: Excel opens UTF-8 names correctly
 }
 
 const xml = (s: string) => s.replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]!))
@@ -30,22 +35,27 @@ function colName(i: number): string {
 }
 
 export function toXlsx(rows: LeaveRecord[]): Uint8Array {
+  return toTableXlsx(EXPORT_COLUMNS.map((c) => c.header), rows.map((r) => EXPORT_COLUMNS.map((c) => c.get(r))), 'Leave');
+}
+
+/** any table as a one-sheet .xlsx (header row bold and frozen, autofilter on) */
+export function toTableXlsx(headers: string[], rows: (string | number)[][], sheet: string): Uint8Array {
   const cell = (v: string | number, ref: string, bold = false) =>
     typeof v === 'number'
       ? `<c r="${ref}"><v>${v}</v></c>`
       : `<c r="${ref}" t="inlineStr"${bold ? ' s="1"' : ''}><is><t xml:space="preserve">${xml(v)}</t></is></c>`;
   const sheetRows = [
-    `<row r="1">${EXPORT_COLUMNS.map((c, i) => cell(c.header, colName(i) + 1, true)).join('')}</row>`,
-    ...rows.map((r, n) => `<row r="${n + 2}">${EXPORT_COLUMNS.map((c, i) => cell(c.get(r), colName(i) + (n + 2))).join('')}</row>`),
+    `<row r="1">${headers.map((h, i) => cell(h, colName(i) + 1, true)).join('')}</row>`,
+    ...rows.map((r, n) => `<row r="${n + 2}">${r.map((v, i) => cell(v, colName(i) + (n + 2))).join('')}</row>`),
   ];
-  const lastRef = colName(EXPORT_COLUMNS.length - 1) + (rows.length + 1);
+  const lastRef = colName(Math.max(0, headers.length - 1)) + (rows.length + 1);
   const files: [string, string][] = [
     ['[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`],
     ['_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
     ['xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Leave" sheetId="1" r:id="rId1"/></sheets></workbook>`],
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${xml(sheet.slice(0, 31))}" sheetId="1" r:id="rId1"/></sheets></workbook>`],
     ['xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`],
     ['xl/styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

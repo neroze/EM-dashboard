@@ -19,7 +19,8 @@ const all = (sql: string, ...p: unknown[]): any[] => q(sql).all(...p);
 /** a person's squad label: the manual squad mapping if set, otherwise the
  *  name of the team (API key) they belong to — selected teams first */
 const teamOf = (t: string) => `COALESCE(${t}.team, (SELECT ti.name FROM team_member tm JOIN team_info ti ON ti.team_id = tm.team_id
-  WHERE tm.employee_id = ${t}.id ORDER BY ti.ord LIMIT 1), 'Unassigned')`;
+  WHERE tm.employee_id = ${t}.id ORDER BY ti.ord LIMIT 1), (SELECT ti.name FROM key_owner ko JOIN team_info ti ON ti.team_id = ko.team_id
+  WHERE ko.employee_id = ${t}.id ORDER BY ti.ord LIMIT 1), 'Unassigned')`;
 const run = (sql: string, ...p: unknown[]): void => { q(sql).run(...p); };
 
 export function tx<T>(fn: () => T): T {
@@ -54,7 +55,7 @@ export function close() {
 /** empty every synced table (switching between demo and a real account) */
 export function wipeCache() {
   db.exec(`DELETE FROM leave_day; DELETE FROM leave_request; DELETE FROM employee; DELETE FROM holiday;
-    DELETE FROM leave_type; DELETE FROM sync_log;
+    DELETE FROM leave_type; DELETE FROM sync_log; DELETE FROM key_owner;
     DELETE FROM setting WHERE key IN ('employeesSyncedAt', 'metaSyncedAt', 'myEmployeeId');`);
 }
 
@@ -114,13 +115,28 @@ export function replaceTeamEmployees(teamId: string, list: Employee[]) {
 export function removeTeamData(teamId: string) {
   tx(() => {
     run('DELETE FROM team_member WHERE team_id = ?', teamId);
+    run('DELETE FROM key_owner WHERE team_id = ?', teamId);
     dropOrphanLeave();
   });
 }
 
+/** leave is kept for team members and for the key owners themselves */
+const KEPT = 'SELECT employee_id FROM team_member UNION SELECT employee_id FROM key_owner';
 function dropOrphanLeave() {
-  run('DELETE FROM leave_day WHERE employee_id NOT IN (SELECT employee_id FROM team_member)');
-  run('DELETE FROM leave_request WHERE employee_id NOT IN (SELECT employee_id FROM team_member)');
+  run(`DELETE FROM leave_day WHERE employee_id NOT IN (${KEPT})`);
+  run(`DELETE FROM leave_request WHERE employee_id NOT IN (${KEPT})`);
+}
+
+/** record whose key a team uses (their own leave is synced too) */
+export function setKeyOwner(teamId: string, employeeId: string | null) {
+  if (employeeId) run('INSERT INTO key_owner(team_id, employee_id) VALUES (?,?) ON CONFLICT(team_id) DO UPDATE SET employee_id = excluded.employee_id', teamId, employeeId);
+  else run('DELETE FROM key_owner WHERE team_id = ?', teamId);
+}
+
+/** a team's key owner, if they are in the synced directory */
+export function keyOwner(teamId: string): { id: string; location: string } | null {
+  return all(`SELECT e.id, COALESCE(e.location, '') AS location FROM key_owner ko JOIN employee e ON e.id = ko.employee_id
+    WHERE ko.team_id = ?`, teamId)[0] ?? null;
 }
 
 /** in_scope = member of any of the given (selected) teams */
@@ -206,9 +222,9 @@ export function replaceRequests(rows: LeaveRequestRow[], days: LeaveDayRow[], fr
     }
     // only THIS team's people: another team's sync owns the rest
     const gone = `SELECT id FROM leave_request WHERE end_date >= ? AND start_date <= ? AND id NOT IN (SELECT id FROM keep_req)
-      AND employee_id IN (SELECT employee_id FROM team_member WHERE team_id = ?)`;
-    run(`DELETE FROM leave_day WHERE request_id IN (${gone})`, from, to, teamId);
-    run(`DELETE FROM leave_request WHERE id IN (${gone})`, from, to, teamId);
+      AND employee_id IN (SELECT employee_id FROM team_member WHERE team_id = ? UNION SELECT employee_id FROM key_owner WHERE team_id = ?)`;
+    run(`DELETE FROM leave_day WHERE request_id IN (${gone})`, from, to, teamId, teamId);
+    run(`DELETE FROM leave_request WHERE id IN (${gone})`, from, to, teamId, teamId);
     run('DELETE FROM leave_day WHERE request_id IN (SELECT id FROM keep_req)');
     for (const d of days) run('INSERT OR REPLACE INTO leave_day(request_id, employee_id, day, fraction) VALUES (?,?,?,?)',
       d.requestId, d.employeeId, d.day, d.fraction);
@@ -281,9 +297,11 @@ export interface RequestQueryRow {
 }
 
 /** requests overlapping [from, to] matching every SQL-expressible filter */
-export function requests(f: Filters): RequestQueryRow[] {
-  const where = ['e.in_scope = 1', 'r.end_date >= ?', 'r.start_date <= ?'];
-  const p: unknown[] = [f.from, f.to];
+/** `self`: exactly these employees (the key owner's own leave), ignoring the
+ *  team scope — used by the Leave board */
+export function requests(f: Filters, self?: string[]): RequestQueryRow[] {
+  const where = [self ? `r.employee_id IN (${self.map(() => '?').join(',') || "''"})` : 'e.in_scope = 1', 'r.end_date >= ?', 'r.start_date <= ?'];
+  const p: unknown[] = [...(self ?? []), f.from, f.to];
   inList(where, p, 'r.bamboo_status', bambooStatusesFor(f.statuses));
   inList(where, p, 'r.type_id', f.types);
   inList(where, p, 'r.employee_id', f.people);
@@ -316,9 +334,9 @@ export function setRequestStatus(id: string, bambooStatus: string) {
 export interface DayQueryRow { requestId: string; employeeId: string; day: string; fraction: number; bambooStatus: string; typeName: string }
 
 /** leave days in [from, to] for in-scope people, optionally limited to statuses */
-export function days(from: string, to: string, bambooStatuses?: string[]): DayQueryRow[] {
-  const where = ['e.in_scope = 1', 'd.day BETWEEN ? AND ?'];
-  const p: unknown[] = [from, to];
+export function days(from: string, to: string, bambooStatuses?: string[], self?: string[]): DayQueryRow[] {
+  const where = [self ? `d.employee_id IN (${self.map(() => '?').join(',') || "''"})` : 'e.in_scope = 1', 'd.day BETWEEN ? AND ?'];
+  const p: unknown[] = [...(self ?? []), from, to];
   inList(where, p, 'r.bamboo_status', bambooStatuses);
   return all(`SELECT d.request_id AS requestId, d.employee_id AS employeeId, d.day, d.fraction,
       r.bamboo_status AS bambooStatus, r.type_name AS typeName
@@ -386,3 +404,91 @@ export function saveView(name: string, filters: unknown) {
     name, JSON.stringify(filters));
 }
 export function deleteView(name: string) { run('DELETE FROM saved_view WHERE name = ?', name); }
+
+// ---- customer-bug heatmap (bq_* tables) -------------------------------------
+
+export interface BqIssueRow {
+  key: string; project: string; summary: string; status: string; cat: 'todo' | 'inprogress' | 'done';
+  priority: string | null; severity: string | null; date: string; created: string | null; resolved: string | null; updated: string | null;
+  versions: { name: string; released: boolean | null; releaseDate: string | null }[];
+  components: string[];
+}
+export interface BqSync {
+  project: string; configHash: string | null; lastFullAt: string | null; lastOkAt: string | null; lastTryAt: string | null;
+  ok: boolean | null; error: string | null; issues: number | null; fetched: number | null; durationMs: number | null; incomplete: boolean;
+}
+
+/** write one project's issues: `full` replaces everything the project had, otherwise upserts the given issues */
+export function bqWrite(project: string, issues: BqIssueRow[], full: boolean) {
+  tx(() => {
+    if (full) {
+      run('DELETE FROM bq_issue WHERE project = ?', project);
+      run('DELETE FROM bq_version WHERE project = ?', project);
+      run('DELETE FROM bq_component WHERE project = ?', project);
+    }
+    for (const i of issues) {
+      run('DELETE FROM bq_issue WHERE key = ?', i.key); // cascades its version / component links
+      run(`INSERT INTO bq_issue(key, project, summary, status, status_cat, priority, severity, date, created, resolved, updated)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, i.key, project, i.summary, i.status, i.cat, i.priority, i.severity, i.date, i.created, i.resolved, i.updated);
+      for (const v of i.versions) {
+        run(`INSERT INTO bq_version(project, name, released, release_date) VALUES (?, ?, ?, ?)
+          ON CONFLICT(project, name) DO UPDATE SET released = excluded.released, release_date = excluded.release_date`,
+          project, v.name, v.released === null ? null : v.released ? 1 : 0, v.releaseDate);
+        run('INSERT OR IGNORE INTO bq_issue_version(issue_key, project, version) VALUES (?, ?, ?)', i.key, project, v.name);
+      }
+      for (const c of i.components) {
+        run('INSERT OR IGNORE INTO bq_component(project, name) VALUES (?, ?)', project, c);
+        run('INSERT OR IGNORE INTO bq_issue_component(issue_key, project, component) VALUES (?, ?, ?)', i.key, project, c);
+      }
+    }
+  });
+}
+
+/** drop issues that no longer match (an incremental run sees them change, a full run replaces) */
+export function bqDelete(keys: string[]) {
+  if (!keys.length) return;
+  tx(() => { for (const k of keys) run('DELETE FROM bq_issue WHERE key = ?', k); });
+}
+
+/** a project no longer in the registry: forget it */
+export function bqForget(project: string) {
+  tx(() => {
+    for (const t of ['bq_issue', 'bq_version', 'bq_component']) run(`DELETE FROM ${t} WHERE project = ?`, project);
+    run('DELETE FROM bq_sync WHERE project = ?', project);
+  });
+}
+
+/** every synced issue with its versions and components (the board aggregates in memory) */
+export function bqIssues(): BqIssueRow[] {
+  const byKey = new Map<string, BqIssueRow>();
+  for (const r of all('SELECT key, project, summary, status, status_cat, priority, severity, date, created, resolved, updated FROM bq_issue')) {
+    byKey.set(r.key, { key: r.key, project: r.project, summary: r.summary, status: r.status, cat: r.status_cat, priority: r.priority, severity: r.severity, date: r.date, created: r.created, resolved: r.resolved, updated: r.updated, versions: [], components: [] });
+  }
+  for (const r of all('SELECT issue_key, version FROM bq_issue_version')) byKey.get(r.issue_key)?.versions.push({ name: r.version, released: null, releaseDate: null });
+  for (const r of all('SELECT issue_key, component FROM bq_issue_component')) byKey.get(r.issue_key)?.components.push(r.component);
+  return [...byKey.values()];
+}
+
+export function bqKeys(project: string): string[] {
+  return all('SELECT key FROM bq_issue WHERE project = ?', project).map((r) => r.key);
+}
+
+export function bqCount(project: string): number {
+  return all('SELECT COUNT(*) AS n FROM bq_issue WHERE project = ?', project)[0]?.n ?? 0;
+}
+
+export function bqSyncs(): BqSync[] {
+  return all('SELECT * FROM bq_sync').map((r) => ({
+    project: r.project, configHash: r.config_hash, lastFullAt: r.last_full_at, lastOkAt: r.last_ok_at, lastTryAt: r.last_try_at,
+    ok: r.ok === null ? null : !!r.ok, error: r.error, issues: r.issues, fetched: r.fetched, durationMs: r.duration_ms, incomplete: !!r.incomplete,
+  }));
+}
+
+export function bqSetSync(s: BqSync) {
+  run(`INSERT INTO bq_sync(project, config_hash, last_full_at, last_ok_at, last_try_at, ok, error, issues, fetched, duration_ms, incomplete)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(project) DO UPDATE SET config_hash = excluded.config_hash, last_full_at = excluded.last_full_at, last_ok_at = excluded.last_ok_at,
+      last_try_at = excluded.last_try_at, ok = excluded.ok, error = excluded.error, issues = excluded.issues, fetched = excluded.fetched,
+      duration_ms = excluded.duration_ms, incomplete = excluded.incomplete`,
+  s.project, s.configHash, s.lastFullAt, s.lastOkAt, s.lastTryAt, s.ok === null ? null : s.ok ? 1 : 0, s.error, s.issues, s.fetched, s.durationMs, s.incomplete ? 1 : 0);
+}

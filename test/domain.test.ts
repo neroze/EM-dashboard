@@ -212,7 +212,7 @@ test('resource sampling: ps + launchctl parsing', async () => {
 test('dashboard: windows, WFH split, same-day clashes, ranking', async () => {
   const { buildDashboard, dashRanges, isWfhType } = await import('../backend/domain/dashboard.ts');
   // Thursday 2026-11-12 -> next week Mon 16 .. Sun 22, month Nov 1..30
-  assert.deepEqual(dashRanges('2026-11-12'), { week: { from: '2026-11-09', to: '2026-11-15' }, nextWeek: { from: '2026-11-16', to: '2026-11-22' }, month: { from: '2026-11-01', to: '2026-11-30' } });
+  assert.deepEqual(dashRanges('2026-11-12'), { tomorrow: '2026-11-13', week: { from: '2026-11-09', to: '2026-11-15' }, nextWeek: { from: '2026-11-16', to: '2026-11-22' }, month: { from: '2026-11-01', to: '2026-11-30' } });
   assert.deepEqual(dashRanges('2026-11-15').week, { from: '2026-11-09', to: '2026-11-15' }); // Sunday ends its week
   assert.deepEqual(dashRanges('2026-11-16').week.from, '2026-11-16');                       // Monday starts one
   assert.deepEqual(dashRanges('2026-11-15').nextWeek.from, '2026-11-16'); // Sunday -> tomorrow
@@ -236,6 +236,9 @@ test('dashboard: windows, WFH split, same-day clashes, ranking', async () => {
   assert.deepEqual(d.leave.today.counts, { planned: 1, draft: 1, denied: 1, canceled: 0 });
   assert.equal(d.leave.today.people, 2); // denied doesn't count as away
   assert.deepEqual(d.leave.nextWeek.items.map((i) => i.id), ['d']);
+  assert.equal(d.tomorrow, '2026-11-13');
+  assert.deepEqual(d.leave.tomorrow.items.map((i) => [i.id, i.days]), [['a', 1]]);
+  assert.equal(d.wfh.tomorrow.items.length, 0);
   assert.deepEqual(d.leave.month.items.map((i) => i.id).sort(), ['a', 'b', 'd']);
   assert.deepEqual(d.leave.sameDay.map((x) => [x.day, x.people.length]), [['2026-11-12', 2]]);
   assert.deepEqual(d.leave.ranking.map((r) => [r.employeeId, r.days, r.requests]), [['1', 3, 2], ['2', 0.5, 1]]);
@@ -906,7 +909,7 @@ test('schedulable: available, capped at 8 d a sprint, scaled for the part left',
 });
 
 // ---- release readiness (Requirements Baseline v1) ----
-import { artifactOf, buildsOf, catOf, inferPlanningDay, releaseView, RELEASE_EPIC_KEY, quarterOf, releaseEpicJql, type ReleaseTask } from '../backend/domain/release.ts';
+import { artifactOf, buildsOf, catOf, inferPlanningDay, releaseView, RELEASE_EPIC_KEY, burnedSec, quarterBurn, quarterOf, releaseEpicJql, type ReleaseTask } from '../backend/domain/release.ts';
 import { mapReleaseTask } from '../backend/jira/releaseMappers.ts';
 
 const rt = (o: Partial<ReleaseTask> & { key: string; summary: string }): ReleaseTask => ({
@@ -1526,4 +1529,208 @@ test('release schedule: a duplicate row lends its Jira key to the one kept', () 
   const up = upcoming([sr({ product: 'Fleet', release_date: '2026-12-04', version: '2.3' }, 1), sr({ product: 'fleet', release_date: '2026-12-04', version: '2.3', jira: ['COM-4242'] }, 2)], win);
   assert.equal(up.length, 1);
   assert.deepEqual(up[0].jira, ['COM-4242']);
+});
+
+test('release: quarter capacity burn, total and per release', () => {
+  const ep = (key: string, product: string, project: string) => ({ key, summary: key, status: 'Open', cat: 'todo' as const, created: null, dueDate: null, product, project });
+  const H = 3600;
+  const b = quarterBurn(
+    [ep('LP-1', 'Logpoint', 'LP'), ep('COS-9', 'AC', 'COS'), ep('LP-2', 'Logpoint', 'LP'), ep('LP-1', 'Logpoint', 'LP')], // LP-1 twice: once
+    [
+      { parent: 'LP-1', cat: 'done', origSec: 12 * H, remSec: 2 * H, spentSec: 18 * H },   // logged past the estimate: 18 h
+      { parent: 'LP-1', cat: 'inprogress', origSec: 6 * H, remSec: 4 * H, spentSec: null }, // nothing logged: 6 − 4 = 2 h used
+      { parent: 'COS-9', cat: 'done', origSec: 6 * H, remSec: 0, spentSec: null },          // closed, never logged: whole 6 h
+      { parent: 'COS-9', cat: 'todo', origSec: null, remSec: null, spentSec: 3 * H },       // logged, no estimate: 3 h
+      { parent: 'XX-1', cat: 'done', origSec: H, remSec: 0, spentSec: H },                  // not a quarter epic: ignored
+    ],
+    { from: '2026-10-01', to: '2026-12-31' });
+  assert.deepEqual(b.rows.map((r) => [r.key, r.burnedH, r.loggedH, r.estimateH, r.remainingH, r.burnPct, `${r.done}/${r.tasks}`]), [
+    ['LP-1', 20, 18, 18, 4, 111, '1/2'],  // the done task's leftover 2 h never counts as remaining
+    ['COS-9', 9, 3, 6, 0, 150, '1/2'],
+    ['LP-2', 0, 0, 0, 0, null, '0/0'],    // an epic with no tasks still shows
+  ]);
+  assert.equal(b.total.releases, 3);
+  assert.equal(b.total.burnedH, 29);
+  assert.equal(b.total.burnedD, 4.8);
+  assert.equal(b.total.loggedH, 21);
+  assert.deepEqual(b.products.map((p) => [p.project, p.releases, p.burnedH]), [['LP', 2, 20], ['COS', 1, 9]]);
+});
+test('release: a task burns the larger of logged time and estimate used', () => {
+  const H = 3600;
+  assert.equal(burnedSec({ parent: 'A', cat: 'done', origSec: 6 * H, remSec: 2 * H, spentSec: null }), 6 * H);
+  assert.equal(burnedSec({ parent: 'A', cat: 'inprogress', origSec: 6 * H, remSec: 2 * H, spentSec: H }), 4 * H);
+  assert.equal(burnedSec({ parent: 'A', cat: 'inprogress', origSec: 6 * H, remSec: 9 * H, spentSec: null }), 0); // re-estimated up
+  assert.equal(burnedSec({ parent: 'A', cat: 'todo', origSec: 6 * H, remSec: null, spentSec: null }), 0);
+  assert.equal(burnedSec({ parent: 'A', cat: 'todo', origSec: null, remSec: null, spentSec: 5 * H }), 5 * H);
+});
+
+import { statusByProduct } from '../src/releaseSchedule.ts';
+test('statusByProduct: counts per product and status, plugins together', () => {
+  const s = statusByProduct([
+    { product: 'Logpoint', status: 'Released' }, { product: 'Logpoint', status: 'Scheduled' },
+    { product: 'Logpoint', status: 'in progress' }, { product: 'LPSM', status: '' },
+    { product: 'Plugins / Unix', status: 'Released' }, { product: 'Plugin - Threat Intelligence', status: 'Scheduled' },
+  ]);
+  assert.deepEqual(s.statuses, ['SCHEDULED', 'IN PROGRESS', 'RELEASED']);
+  assert.deepEqual(s.rows.map((r) => [r.product, r.total]), [['Logpoint', 3], ['Plugins', 2], ['LPSM', 1]]);
+  assert.equal(s.rows[1].counts.RELEASED, 1);
+  assert.deepEqual(s.totals, { RELEASED: 2, SCHEDULED: 3, 'IN PROGRESS': 1 });
+});
+
+import { bugKind, quarterBugJql, quarterBugs, type QuarterBug } from '../backend/domain/release.ts';
+import { mapQuarterBug } from '../backend/jira/releaseMappers.ts';
+test('bugKind: Snyk label first, then a Zendesk ticket means customer, else internal', () => {
+  assert.equal(bugKind({ labels: ['snyk_reported'], zendesk: 0 }), 'snyk');
+  assert.equal(bugKind({ labels: ['snyk_reported'], zendesk: 2 }), 'snyk');
+  assert.equal(bugKind({ labels: ['jira_escalated'], zendesk: 1 }), 'customer');
+  assert.equal(bugKind({ labels: ['jira_escalated'], zendesk: 0 }), 'internal');
+  assert.equal(bugKind({ labels: [], zendesk: 0 }), 'internal');
+});
+test('quarterBugJql: literal quarter dates, release projects only', () => {
+  assert.equal(quarterBugJql('LP', '2026-12-08'), 'project = LP AND issuetype = Bug AND created >= "2026-10-01" AND created <= "2026-12-31 23:59" ORDER BY key ASC');
+  assert.throws(() => quarterBugJql('XX', '2026-12-08'));
+  assert.throws(() => quarterBugJql('LP', '12/08/2026'));
+});
+test('quarterBugs: three groups per line and component, multi-component bugs under each', () => {
+  const b = (key: string, components: string[], labels: string[], zendesk: number, done = false): QuarterBug => ({ key, cat: done ? 'done' : 'todo', components: components.map((name) => ({ id: name === 'UI' ? '77' : null, name })), labels, zendesk });
+  const q = quarterBugs([
+    { product: 'Logpoint', project: 'LP', bugs: [b('LP-1', ['Search'], [], 1), b('LP-2', ['Search', 'UI'], [], 0, true), b('LP-3', [], ['snyk_reported'], 0), b('LP-4', ['UI'], [], 0)] },
+    { product: 'LPSM', project: 'LSPM', bugs: [], error: 'Jira refused' },
+  ], { from: '2026-10-01', to: '2026-12-31' });
+  const lp = q.lines[0];
+  assert.deepEqual([lp.total, lp.customer, lp.snyk, lp.internal, lp.open, lp.customerOpen], [4, 1, 1, 2, 3, 1]);
+  assert.deepEqual(lp.components.map((c) => [c.name, c.total, c.customer, c.snyk, c.internal]), [['Search', 2, 1, 0, 1], ['UI', 2, 0, 0, 2], ['No component', 1, 0, 1, 0]]);
+  assert.equal(q.lines[1].error, 'Jira refused');
+  assert.equal(lp.jql, 'project = LP AND issuetype = Bug AND created >= "2026-10-01" AND created <= "2026-12-31 23:59"');
+  assert.equal(lp.components[1].jql, lp.jql + ' AND component = 77');
+  assert.equal(lp.components[2].jql, lp.jql + ' AND component is EMPTY');
+  assert.equal(q.filters.customer, '(labels is EMPTY OR labels != snyk_reported) AND cf[10108] > 0');
+  assert.deepEqual(q.total, { total: 4, customer: 1, snyk: 1, internal: 2, open: 3, customerOpen: 1 });
+});
+test('mapQuarterBug: components, labels and the Zendesk ticket count', () => {
+  const m = mapQuarterBug({ key: 'COM-1', fields: { status: { statusCategory: { key: 'done' } }, components: [{ id: '5', name: 'API ' }], labels: ['jira_escalated'], customfield_10108: 2 } });
+  assert.deepEqual(m, { key: 'COM-1', cat: 'done', components: [{ id: '5', name: 'API' }], labels: ['jira_escalated'], zendesk: 2, sprint: null, created: null });
+  assert.equal(mapQuarterBug({ key: 'COM-2', fields: { customfield_10108: null } })!.zendesk, 0);
+});
+
+import { filterBugs, filterOptions, groupBugs, keysJql, NONE, validFilter } from '../src/bugGroups.ts';
+import { latestSprint } from '../backend/jira/releaseMappers.ts';
+test('customer bugs: group by sprint/product/component, filter, link by keys', () => {
+  const s5 = { id: '5', name: 'Sprint 5', start: '2026-11-27', state: 'active' }, s4 = { id: '4', name: 'Sprint 4', start: '2026-11-13', state: 'closed' };
+  const bug = (key: string, project: string, components: string[], sprint: typeof s5 | null, done = false, zendesk = 1) =>
+    ({ key, project, product: project === 'LP' ? 'Logpoint' : 'Fleet', cat: (done ? 'done' : 'todo') as 'done' | 'todo', components, sprint, zendesk });
+  const all = [bug('LP-1', 'LP', ['Search'], s4, true), bug('LP-2', 'LP', ['Search', 'UI'], s5, false, 2), bug('COM-1', 'COM', [], null), bug('COM-2', 'COM', ['API'], s5)];
+  assert.deepEqual(groupBugs(all, 'sprint').map((g) => [g.label, g.bugs.length, g.open, g.done, g.note]), [['Sprint 5', 2, 2, 0, 'active'], ['Sprint 4', 1, 0, 1, ''], ['No sprint', 1, 1, 0, '']]);
+  assert.deepEqual(groupBugs(all, 'product').map((g) => [g.label, g.bugs.length, g.tickets]), [['Fleet', 2, 2], ['Logpoint', 2, 3]]);
+  assert.deepEqual(groupBugs(all, 'component').map((g) => [g.id, g.bugs.length]), [['Search', 2], ['API', 1], ['UI', 1], [NONE, 1]]);
+  assert.deepEqual(filterBugs(all, { sprint: '5', product: 'LP', components: [] }).map((b) => b.key), ['LP-2']);
+  assert.deepEqual(filterBugs(all, { sprint: '', product: '', components: [NONE] }).map((b) => b.key), ['COM-1']);
+  assert.deepEqual(filterBugs(all, { sprint: NONE, product: '', components: [] }).map((b) => b.key), ['COM-1']);
+  // several components: a bug in any of them
+  assert.deepEqual(filterBugs(all, { sprint: '', product: '', components: ['UI', 'API'] }).map((b) => b.key), ['LP-2', 'COM-2']);
+  assert.deepEqual(groupBugs(filterBugs(all, { sprint: '', product: '', components: ['UI', 'API'] }), 'component', ['UI', 'API']).map((g) => [g.id, g.bugs.length]), [['API', 1], ['UI', 1]]);
+  assert.deepEqual(validFilter({ sprint: '99', product: 'LP', components: ['Gone', 'Search'] }, filterOptions(all)), { sprint: '', product: 'LP', components: ['Search'] });
+  assert.equal(keysJql(all.slice(0, 2)), 'key in (LP-1, LP-2)');
+  assert.equal(keysJql([]), null);
+});
+test('latestSprint: the active one, else the one that started last', () => {
+  assert.deepEqual(latestSprint([{ id: 4, name: 'S4', state: 'closed', startDate: '2026-11-13T03:00:00Z' }, { id: 5, name: 'S5', state: 'active', startDate: '2026-11-27T03:00:00Z' }]), { id: '5', name: 'S5', start: '2026-11-27', state: 'active' });
+  assert.equal(latestSprint([{ id: 3, name: 'S3', state: 'closed', startDate: '2026-10-30T03:00:00Z' }, { id: 4, name: 'S4', state: 'closed', startDate: '2026-11-13T03:00:00Z' }])!.name, 'S4');
+  assert.equal(latestSprint(null), null);
+});
+
+import { EPIC_KEY_HINT, RELEASE_EPIC_KEY as EPIC_KEY_EDR, RELEASE_PRODUCTS as PRODUCTS_EDR, releaseEpicJql as epicJqlEdr } from '../backend/domain/release.ts';
+import { projectOf as projectOfEdr } from '../src/releaseSchedule.ts';
+test('EDR line: schedule names map to EDR, Logpoint still to LP, epic keys and JQL accept EDR', () => {
+  const P = PRODUCTS_EDR;
+  assert.equal(projectOfEdr('LPA (Centralized)', P), 'EDR');
+  assert.equal(projectOfEdr('LPA (Standalone)', P), 'EDR');
+  assert.equal(projectOfEdr('Logpoint Agent (Centralized)', P), 'EDR');
+  assert.equal(projectOfEdr('AgentX(AgentX Server v1.9.0, and Client v1.9.0)', P), 'EDR');
+  assert.equal(projectOfEdr('AgenX', P), 'EDR');
+  assert.equal(projectOfEdr('EDR', P), 'EDR');
+  assert.equal(projectOfEdr('Logpoint', P), 'LP');
+  assert.equal(projectOfEdr('Fleet (includes Federated investigations)', P), 'COM');
+  assert.equal(projectOfEdr('Plugins / AgentXKB', P), null);
+  assert.equal(projectOfEdr('LPAX', P), null);
+  assert.ok(EPIC_KEY_EDR.test('EDR-4470'));
+  assert.match(epicJqlEdr('EDR', '2026-12-08'), /^project = EDR AND issuetype = Epic/);
+  assert.equal(EPIC_KEY_HINT, 'A release epic key looks like LP-12345 (or COM-, LSPM-, COS-, EDR-).');
+});
+
+import { bugTrend, trendIds, weekStarts } from '../src/bugGroups.ts';
+test('bug trend: weekly lines per group, colours fixed on the unfiltered bugs, Other for the rest', () => {
+  assert.deepEqual(weekStarts('2026-10-01', '2026-10-20'), ['2026-09-28', '2026-10-05', '2026-10-12', '2026-10-19']);
+  const bug = (key: string, project: string, components: string[], created: string, done = false) =>
+    ({ key, project, product: project, cat: (done ? 'done' : 'todo') as 'done' | 'todo', components, sprint: null, zendesk: 1, created });
+  const all = [bug('LP-1', 'LP', ['A'], '2026-10-01'), bug('LP-2', 'LP', ['A', 'B'], '2026-10-06', true), bug('COM-1', 'COM', ['C'], '2026-10-07'), bug('LP-3', 'LP', [], '2026-10-14')];
+  const t = bugTrend(all, 'product', trendIds(all, 'product'), '2026-10-01', '2026-10-20');
+  assert.deepEqual(t.series.map((s) => [s.id, s.slot, s.values]), [['LP', 0, [1, 1, 1, 0]], ['COM', 1, [0, 1, 0, 0]]]);
+  // filtering to COM keeps COM's colour slot
+  const only = bugTrend(all.filter((b) => b.project === 'COM'), 'product', trendIds(all, 'product'), '2026-10-01', '2026-10-20');
+  assert.deepEqual(only.series.map((s) => [s.id, s.slot]), [['COM', 1]]);
+  // components: picked ones get lines, a bug in both counts on both, the rest is Other
+  const c = bugTrend(all, 'component', trendIds(all, 'component', ['B', 'C']), '2026-10-01', '2026-10-20');
+  assert.deepEqual(c.series.map((s) => [s.label, s.slot, s.total]), [['B', 0, 1], ['C', 1, 1], ['Other', null, 2]]);
+  // by sprint: reported vs still open
+  const sp = bugTrend(all, 'sprint', trendIds(all, 'sprint'), '2026-10-01', '2026-10-20');
+  assert.deepEqual(sp.series.map((s) => [s.label, s.values]), [['Reported', [1, 2, 1, 0]], ['Still open', [1, 1, 1, 0]]]);
+});
+
+import { smoothPath } from '../src/smoothPath.ts';
+test('smoothPath: monotone curve, control points never leave the neighbouring values', () => {
+  const pts: [number, number][] = [[0, 100], [10, 100], [20, 20], [30, 100], [40, 100]];
+  const d = smoothPath(pts);
+  assert.match(d, /^M0,100 C/);
+  const ys = [...d.matchAll(/C([\d.-]+),([\d.-]+) ([\d.-]+),([\d.-]+) /g)].flatMap((m) => [Number(m[2]), Number(m[4])]);
+  for (const yv of ys) assert.ok(yv >= 20 - 1e-9 && yv <= 100 + 1e-9, `control y ${yv} overshoots`);
+  assert.equal(smoothPath([[0, 5], [10, 6]]), 'M0,5 L10,6');
+});
+
+import { statusTrend } from '../src/bugGroups.ts';
+test('statusTrend: still open + done add up to all reported, per week', () => {
+  const bug = (key: string, created: string, done: boolean) => ({ key, project: 'LP', product: 'LP', cat: (done ? 'done' : 'todo') as 'done' | 'todo', components: [], sprint: null, zendesk: 1, created });
+  const t = statusTrend([bug('A-1', '2026-10-01', true), bug('A-2', '2026-10-02', false), bug('A-3', '2026-10-08', false)], '2026-10-01', '2026-10-10');
+  assert.deepEqual(t.series.map((s) => [s.label, s.slot, s.values, s.total]), [['Still open', 1, [1, 1], 2], ['Done', 2, [1, 0], 1]]);
+});
+
+import { bugLines } from '../src/bugGroups.ts';
+test('bugLines: recount the Bugs widget from filtered rows, links by exact keys', () => {
+  const r = (key: string, project: string, kind: 'customer' | 'snyk' | 'internal', components: string[], done = false) =>
+    ({ key, project, product: project, kind, cat: (done ? 'done' : 'todo') as 'done' | 'todo', components, sprint: null, zendesk: kind === 'customer' ? 1 : 0, created: '2026-10-05' });
+  const rows = [r('LP-1', 'LP', 'customer', ['A']), r('LP-2', 'LP', 'snyk', ['A', 'B'], true), r('LP-3', 'LP', 'internal', [])];
+  const [lp, com] = bugLines(rows, [{ product: 'LP', project: 'LP', error: null, incomplete: false }, { product: 'COM', project: 'COM', error: 'x', incomplete: false }]);
+  assert.deepEqual([lp.total, lp.customer, lp.snyk, lp.internal, lp.open, lp.customerOpen], [3, 1, 1, 1, 2, 1]);
+  assert.equal(lp.jql, 'key in (LP-1, LP-2, LP-3)');
+  assert.deepEqual(lp.components.map((c) => [c.name, c.total, c.jql]), [['A', 2, 'key in (LP-1, LP-2)'], ['B', 1, 'key in (LP-2)'], ['No component', 1, 'key in (LP-3)']]);
+  assert.equal(com.error, 'x');
+  // only the picked components get rows
+  assert.deepEqual(bugLines(rows, [{ product: 'LP', project: 'LP', error: null, incomplete: false }], ['B'])[0].components.map((c) => c.name), ['B']);
+});
+
+import { quarterBurn as qbTeams, NO_ASSIGNEE as NOA, OTHER_TEAMS as OUT } from '../backend/domain/release.ts';
+test('quarterBurn teams: burn per team by assignee, releases per team, buckets last', () => {
+  const H = 3600, ep = (key: string, project: string) => ({ key, summary: key, status: 'In Progress', cat: 'inprogress' as const, created: '2026-10-01', dueDate: null, product: project, project });
+  const task = (parent: string, team: string, est: number, done: boolean) => ({ parent, cat: (done ? 'done' : 'todo') as 'done' | 'todo', origSec: est * H, remSec: done ? 0 : est * H, spentSec: 0, team });
+  const b = qbTeams([ep('LP-1', 'LP'), ep('COS-1', 'COS')], [
+    task('LP-1', 'SOC', 12, true), task('LP-1', 'ARBD', 6, true), task('COS-1', 'SOC', 6, true), task('COS-1', NOA, 6, true), task('LP-1', OUT, 3, false), task('LP-1', 'Data Platform', 6, false),
+  ], { from: '2026-10-01', to: '2026-12-31' });
+  assert.deepEqual(b.teams.map((t) => [t.team, t.burnedD, t.releases.length]), [['SOC', 3, 2], ['ARBD', 1, 1], ['Data Platform', 0, 1], [NOA, 1, 1], [OUT, 0, 1]]);
+  assert.deepEqual(b.teams[0].releases.map((r) => [r.key, r.burnedD, r.tasks]), [['LP-1', 2, 1], ['COS-1', 1, 1]]);
+});
+
+test('release view: capacity burned per release and per person (logged, or the estimate used up when more)', () => {
+  const H = 3600;
+  const v = releaseView(relEpic, [
+    // done, nothing logged: burns its whole 6 h estimate
+    rt({ key: 'LP-81', summary: 'AMI build', cat: 'done', assigneeId: 'a', assigneeName: 'Ana', origSec: 6 * H, remSec: 0, spentSec: 0 }),
+    // open, logged past its estimate: burns what was logged
+    rt({ key: 'LP-82', summary: 'OVA build', cat: 'inprogress', assigneeId: 'a', assigneeName: 'Ana', origSec: 2 * H, remSec: 1 * H, spentSec: 3 * H }),
+    // open, half the estimate used, nothing logged
+    rt({ key: 'LP-83', summary: 'ISO build', cat: 'inprogress', assigneeId: 'b', assigneeName: 'Ben', origSec: 4 * H, remSec: 2 * H, spentSec: 0 }),
+    rt({ key: 'LP-84', summary: 'Patch', cat: 'todo', origSec: 3 * H, remSec: 3 * H, spentSec: 0 }),
+  ], '2026-11-17');
+  assert.deepEqual(v.burn, { hours: 11, days: 1.8, pct: 73, people: 2 });
+  assert.deepEqual(v.assignees.map((a) => [a.name, a.burnedH]), [['Ana', 9], ['Ben', 2], ['Unassigned', 0]]);
+  assert.deepEqual(v.tasks.map((t) => t.burnedH), [6, 3, 2, 0]);
 });

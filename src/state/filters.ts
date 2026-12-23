@@ -5,13 +5,16 @@ import { useSyncExternalStore } from 'react';
 import { addDays, addMonths, isDate, parse } from '../../backend/domain/dates.ts';
 import type { SprintInfo, Sort, UiFilters } from '../types.ts';
 
-export type View = 'dashboard' | 'longleave' | 'calendar' | 'list' | 'capacity' | 'projects' | 'people' | 'overview' | 'release' | 'talent';
+export type View = 'dashboard' | 'myleaves' | 'longleave' | 'calendar' | 'list' | 'capacity' | 'projects' | 'people' | 'overview' | 'release' | 'talent' | 'quarter' | 'bugs' | 'sprint' | 'sprintperson';
 export type Zoom = 'week' | 'sprint' | 'month';
+/** List view: requests in the date range, or every draft requested up to today */
+export type ListMode = 'range' | 'drafts';
 
 export interface UiState {
   view: View;
   zoom: Zoom;
   sort: Sort;
+  listMode: ListMode;
   filters: UiFilters;
 }
 
@@ -70,7 +73,7 @@ export function resolvePreset(preset: string, today: string, sprints: SprintInfo
 // ---- store ------------------------------------------------------------------
 
 let state: UiState = {
-  view: 'dashboard', zoom: 'sprint', sort: { key: 'startDate', dir: 'asc' },
+  view: 'dashboard', zoom: 'sprint', sort: { key: 'startDate', dir: 'asc' }, listMode: 'drafts',
   filters: defaultFilters(new Date().toISOString().slice(0, 10)),
 };
 const subs = new Set<() => void>();
@@ -122,6 +125,7 @@ function writeHash() {
   p.set('v', state.view);
   p.set('z', state.zoom);
   p.set('s', `${state.sort.key}:${state.sort.dir}`);
+  p.set('lm', state.listMode);
   p.set('f', JSON.stringify(state.filters));
   const h = '#' + p.toString();
   if (location.hash !== h) history.replaceState(null, '', h);
@@ -133,8 +137,10 @@ export function readHash(today: string, sprints: SprintInfo[]): boolean {
   const p = new URLSearchParams(location.hash.slice(1));
   const v = p.get('v'), z = p.get('z'), s = p.get('s');
   const patch: Partial<UiState> = {};
-  if (v === 'dashboard' || v === 'longleave' || v === 'calendar' || v === 'list' || v === 'capacity' || v === 'projects' || v === 'people' || v === 'overview' || v === 'release' || v === 'talent') patch.view = v;
+  if (v === 'dashboard' || v === 'myleaves' || v === 'longleave' || v === 'calendar' || v === 'list' || v === 'capacity' || v === 'projects' || v === 'people' || v === 'overview' || v === 'release' || v === 'talent' || v === 'quarter' || v === 'bugs' || v === 'sprint' || v === 'sprintperson') patch.view = v;
   if (z === 'week' || z === 'sprint' || z === 'month') patch.zoom = z;
+  const lm = p.get('lm');
+  if (lm === 'range' || lm === 'drafts') patch.listMode = lm;
   if (s) {
     const [key, dir] = s.split(':');
     patch.sort = { key: key as Sort['key'], dir: dir === 'desc' ? 'desc' : 'asc' };
