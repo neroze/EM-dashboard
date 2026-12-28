@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS bq_issue (
   date          TEXT NOT NULL,      -- YYYY-MM-DD of the project's dateField
   created       TEXT,
   resolved      TEXT,
-  updated       TEXT
+  updated       TEXT,
+  kinds         TEXT                -- comma list: customer, internal, security (NULL = customer, synced before types)
 );
 CREATE TABLE IF NOT EXISTS bq_version (
   project       TEXT NOT NULL,

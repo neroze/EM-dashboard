@@ -3,9 +3,9 @@
 // response bodies — errors carry status + path only.
 import { EPIC_FIELDS, mapEpic, mapTicket, nameWords, sameName, TICKET_FIELDS, type Assignee } from './mappers.ts';
 import type { ProjectEpic, Ticket } from '../domain/projectHealth.ts';
-import { BUG_FIELDS, BURN_FIELDS, mapBurnTask, mapQuarterBug, mapOutside, mapReleaseEpic, mapReleaseTask, OUTSIDE_FIELDS, RELEASE_EPIC_FIELDS, RELEASE_TASK_FIELDS } from './releaseMappers.ts';
+import { BUG_FIELDS, BURN_FIELDS, COMPANION_FIELDS, mapBurnTask, mapCompanion, mapQuarterBug, mapOutside, mapRecentBug, RECENT_BUG_FIELDS, mapReleaseEpic, mapReleaseTask, OUTSIDE_FIELDS, RELEASE_EPIC_FIELDS, RELEASE_TASK_FIELDS } from './releaseMappers.ts';
 import { jiraTime, type SprintChange } from '../domain/sprintScope.ts';
-import { BUG_LIMIT, EPIC_KEY_HINT, quarterBugJql, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, releaseEpicJql, RELEASE_EPIC_LIMIT, RELEASE_TASK_LIMIT, type BurnTask, type OutsideTicket, type QuarterBug, type ReleaseEpic, type ReleaseTask } from '../domain/release.ts';
+import { BUG_LIMIT, companionJql, COMPANION_LIMIT, type CompanionTicket, EPIC_KEY_HINT, quarterBugJql, recentCustomerBugJql, type RecentBug, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, releaseEpicJql, RELEASE_EPIC_LIMIT, RELEASE_TASK_LIMIT, type BurnTask, type OutsideTicket, type QuarterBug, type ReleaseEpic, type ReleaseTask } from '../domain/release.ts';
 import { today } from '../domain/dates.ts';
 
 export class JiraError extends Error {
@@ -248,6 +248,18 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       return { id, title: String(r?.title ?? ''), html, version: typeof r?.version?.number === 'number' ? r.version.number : null, url: `https://${site}/wiki${webui}` };
     },
 
+    /** a read from the Confluence v2 API on the same site (`path` after /wiki/api/v2/, or a `_links.next`
+     *  path starting /wiki/), same email + API token. 401/403/404 say which content the account can't read. */
+    async wiki(path: string): Promise<any> {
+      const url = path.startsWith('/wiki/') ? `https://${site}${path}` : `https://${site}/wiki/api/v2/${path}`;
+      try { return await request('GET', url); }
+      catch (e) {
+        if (e instanceof JiraError && (e.status === 401 || e.status === 403 || e.status === 404))
+          throw new JiraError(`Confluence ${e.status} on ${url.replace(/^https:\/\/[^/]+/, '').split('?')[0]}${e.status === 401 ? ' (check the email and API token)' : ' (the Jira account in Settings needs view access to it)'}.`, e.status);
+        throw e;
+      }
+    },
+
     /** this quarter's release epics (newest 30) in one product line's project (a RELEASE_PRODUCTS key, never user text) */
     async releaseEpics(project: string): Promise<ReleaseEpic[]> {
       if (!RELEASE_PRODUCTS.some((p) => p.project === project)) throw new JiraError(`${project} is not a release product's project.`, 400);
@@ -283,6 +295,20 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       if (!epic) throw new JiraError(`Jira returned nothing for ${epicKey}.`, 404);
       const { issues, more } = await page(`parent = ${epicKey} ORDER BY key ASC`, RELEASE_TASK_FIELDS, RELEASE_TASK_LIMIT);
       return { epic, tasks: issues.map(mapReleaseTask).filter((t): t is ReleaseTask => !!t), incomplete: more };
+    },
+
+    /** customer-reported bugs created in the last `days` days in one release project (newest `max`) */
+    async recentCustomerBugs(project: string, days: number, max = 100): Promise<{ bugs: RecentBug[]; incomplete: boolean; jql: string }> {
+      const jql = recentCustomerBugJql(project, days);
+      const { issues, more } = await page(jql, RECENT_BUG_FIELDS, max);
+      return { bugs: issues.map(mapRecentBug).filter((b): b is RecentBug => !!b), incomplete: more, jql: jql.replace(/ ORDER BY .*$/, '') };
+    },
+
+    /** a companion project's open tickets and those done since `since` (it keeps no fix versions) */
+    async companionTickets(project: string, since: string, max = COMPANION_LIMIT): Promise<{ tickets: CompanionTicket[]; incomplete: boolean; jql: string }> {
+      const jql = companionJql(project, since);
+      const { issues, more } = await page(jql, COMPANION_FIELDS, max);
+      return { tickets: issues.map(mapCompanion).filter((t): t is CompanionTicket => !!t), incomplete: more, jql: jql.replace(/ ORDER BY .*$/, '') };
     },
 
     /** decision 5: issues in the release's fix version that are not children of the epic */

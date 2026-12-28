@@ -42,6 +42,8 @@ export function open(path: string) {
   db.exec(SCHEMA);
   // added after v2 shipped: add the column in place (no cache rebuild)
   if (!db.prepare('PRAGMA table_info(employee)').all().some((c: any) => c.name === 'work_email')) db.exec('ALTER TABLE employee ADD COLUMN work_email TEXT');
+  // bug types (customer / internal / security): the next sync re-reads every project in full anyway
+  if (!db.prepare('PRAGMA table_info(bq_issue)').all().some((c: any) => c.name === 'kinds')) db.exec('ALTER TABLE bq_issue ADD COLUMN kinds TEXT');
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
@@ -405,13 +407,15 @@ export function saveView(name: string, filters: unknown) {
 }
 export function deleteView(name: string) { run('DELETE FROM saved_view WHERE name = ?', name); }
 
-// ---- customer-bug heatmap (bq_* tables) -------------------------------------
+// ---- bug heatmap (bq_* tables) ----------------------------------------------
 
 export interface BqIssueRow {
   key: string; project: string; summary: string; status: string; cat: 'todo' | 'inprogress' | 'done';
   priority: string | null; severity: string | null; date: string; created: string | null; resolved: string | null; updated: string | null;
   versions: { name: string; released: boolean | null; releaseDate: string | null }[];
   components: string[];
+  /** the bug types it matched (customer / internal / security); empty = customer */
+  kinds: string[];
 }
 export interface BqSync {
   project: string; configHash: string | null; lastFullAt: string | null; lastOkAt: string | null; lastTryAt: string | null;
@@ -428,8 +432,8 @@ export function bqWrite(project: string, issues: BqIssueRow[], full: boolean) {
     }
     for (const i of issues) {
       run('DELETE FROM bq_issue WHERE key = ?', i.key); // cascades its version / component links
-      run(`INSERT INTO bq_issue(key, project, summary, status, status_cat, priority, severity, date, created, resolved, updated)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, i.key, project, i.summary, i.status, i.cat, i.priority, i.severity, i.date, i.created, i.resolved, i.updated);
+      run(`INSERT INTO bq_issue(key, project, summary, status, status_cat, priority, severity, date, created, resolved, updated, kinds)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, i.key, project, i.summary, i.status, i.cat, i.priority, i.severity, i.date, i.created, i.resolved, i.updated, i.kinds.length ? i.kinds.join(',') : null);
       for (const v of i.versions) {
         run(`INSERT INTO bq_version(project, name, released, release_date) VALUES (?, ?, ?, ?)
           ON CONFLICT(project, name) DO UPDATE SET released = excluded.released, release_date = excluded.release_date`,
@@ -461,8 +465,9 @@ export function bqForget(project: string) {
 /** every synced issue with its versions and components (the board aggregates in memory) */
 export function bqIssues(): BqIssueRow[] {
   const byKey = new Map<string, BqIssueRow>();
-  for (const r of all('SELECT key, project, summary, status, status_cat, priority, severity, date, created, resolved, updated FROM bq_issue')) {
-    byKey.set(r.key, { key: r.key, project: r.project, summary: r.summary, status: r.status, cat: r.status_cat, priority: r.priority, severity: r.severity, date: r.date, created: r.created, resolved: r.resolved, updated: r.updated, versions: [], components: [] });
+  for (const r of all('SELECT key, project, summary, status, status_cat, priority, severity, date, created, resolved, updated, kinds FROM bq_issue')) {
+    byKey.set(r.key, { key: r.key, project: r.project, summary: r.summary, status: r.status, cat: r.status_cat, priority: r.priority, severity: r.severity, date: r.date, created: r.created, resolved: r.resolved, updated: r.updated, versions: [], components: [],
+      kinds: r.kinds ? String(r.kinds).split(',').filter(Boolean) : [] });
   }
   for (const r of all('SELECT issue_key, version FROM bq_issue_version')) byKey.get(r.issue_key)?.versions.push({ name: r.version, released: null, releaseDate: null });
   for (const r of all('SELECT issue_key, component FROM bq_issue_component')) byKey.get(r.issue_key)?.components.push(r.component);
@@ -471,6 +476,11 @@ export function bqIssues(): BqIssueRow[] {
 
 export function bqKeys(project: string): string[] {
   return all('SELECT key FROM bq_issue WHERE project = ?', project).map((r) => r.key);
+}
+
+/** rows written before bug types existed (no types stored): a project holding any needs a full re-read */
+export function bqUntyped(project: string): number {
+  return all('SELECT COUNT(*) AS n FROM bq_issue WHERE project = ? AND kinds IS NULL', project)[0]?.n ?? 0;
 }
 
 export function bqCount(project: string): number {

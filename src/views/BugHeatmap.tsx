@@ -1,11 +1,11 @@
-// Releases → Customer bugs: customer-reported bugs across product lines, on
+// Releases → Bugs: customer-reported, internal and security bugs across product lines, on
 // ONE page that never navigates away. The portfolio heatmap (projects ×
 // quarters) stays pinned on the left; clicking a cell, row or column total
 // SELECTS it, and the panes beside it follow — the project's affected versions,
 // the components, then the bugs — each narrowed by everything selected above
 // it (cross-filtered: the versions follow a picked component, the components
 // follow a picked version). The selection reads as removable chips; Esc steps
-// back one. Which projects, what counts as customer-reported and how versions
+// back one. Which projects, what counts as each bug type and how versions
 // group come from the project registry (Configure…, <data>/bug-heatmap.json).
 // Counts come from the synced copy (backend/bugHeatmap.ts): nothing here waits
 // on Jira except Sync and Reconcile.
@@ -13,11 +13,35 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type BugHeatmapData, type BugProjectStatus, type BugReconcile, type HeatQuery, type HeatRow, type HeatView, type IssueRow } from '../api.ts';
 import { fmtAgo, fmtShort } from '../format.ts';
 import { Heatmap } from '../components/Heatmap.tsx';
+import { HeatTrend } from '../components/HeatTrend.tsx';
 import { MultiSelect } from '../components/MultiSelect.tsx';
 import { Select } from '../components/Select.tsx';
+import { ALL_MONTHS, severityRank } from '../../backend/domain/bugHeatmap.ts';
+
+/** a hover note in place of a paragraph under a pane */
+const Info = ({ text }: { text: string }) => <span className="bq-info" title={text} aria-label={text} tabIndex={0}>ⓘ</span>;
+
+type SortKey = 'date' | 'key' | 'status' | 'priority' | 'severity';
+/** most urgent first, whatever a project calls its priorities */
+const priorityRank = (p: string | null) => {
+  const t = (p ?? '').toLowerCase();
+  return !t ? 99 : /blocker|highest|urgent|critical/.test(t) ? 0 : /high|major/.test(t) ? 1 : /medium|normal/.test(t) ? 2 : /low\b|minor/.test(t) ? 3 : /lowest|trivial/.test(t) ? 4 : 50;
+};
+const CAT_RANK = { todo: 0, inprogress: 1, done: 2 } as const;
+
+type Kind = NonNullable<HeatQuery['kinds']>[number];
+const KINDS: { id: Kind; label: string; tip: string }[] = [
+  { id: 'customer', label: 'Customer reported', tip: 'Zendesk Ticket Count > 0 (Snyk-filed bugs left out)' },
+  { id: 'internal', label: 'Internal', tip: 'No Zendesk ticket (Snyk-filed bugs left out)' },
+  { id: 'security', label: 'Security', tip: 'Security = Yes, not labelled snyk_reported' },
+  { id: 'snyk', label: 'Security (Snyk)', tip: 'Security = Yes and labelled snyk_reported' },
+];
+const kindLabel = (k: Kind) => KINDS.find((x) => x.id === k)!.label;
 
 interface Prefs {
   projects: string[] | null; // null = every enabled project (new ones join automatically)
+  /** the bug types counted (a bug of any of them, once) */
+  kinds: Kind[];
   year: number; quarter: number; groupBy: HeatQuery['groupBy']; granularity: HeatQuery['granularity'];
   priority: string[]; status: string[]; severity: string[];
   /** the version card's tab: every affected version, or the earliest one only */
@@ -30,9 +54,15 @@ interface Sel { project?: string; version?: string; component?: string; col?: st
 
 const PREFS_KEY = 'leave-radar.bugs.prefs';
 const THIS_YEAR = new Date().getFullYear();
-const DEFAULT_PREFS: Prefs = { projects: null, year: THIS_YEAR, quarter: 0, groupBy: 'project', granularity: 'family', priority: [], status: [], severity: [], verTab: 'all' };
+const DEFAULT_PREFS: Prefs = { projects: null, kinds: ['customer'], year: THIS_YEAR, quarter: 0, groupBy: 'project', granularity: 'family', priority: [], status: [], severity: [], verTab: 'all' };
 function readPrefs(): Prefs {
-  try { const p = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null'); return p && typeof p === 'object' ? { ...DEFAULT_PREFS, ...p } : DEFAULT_PREFS; }
+  try {
+    const p = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null');
+    if (!p || typeof p !== 'object') return DEFAULT_PREFS;
+    const kinds = Array.isArray(p.kinds) ? p.kinds.filter((k: unknown) => KINDS.some((x) => x.id === k)) : [];
+    // projects [] was the old "None" button: the dropdown's empty means all
+    return { ...DEFAULT_PREFS, ...p, kinds: kinds.length ? kinds : DEFAULT_PREFS.kinds, projects: Array.isArray(p.projects) && p.projects.length ? p.projects : null };
+  }
   catch { return DEFAULT_PREFS; }
 }
 function keepPrefs(p: Prefs) { try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* storage unavailable */ } }
@@ -74,6 +104,8 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
   const [sel, setSel] = useState<Sel>({});
   const [openOnly, setOpenOnly] = useState(false);
   const [issueQ, setIssueQ] = useState('');
+  /** the bug list's order: newest first unless a column header says otherwise */
+  const [sort, setSort] = useState<{ key: SortKey; asc: boolean }>({ key: 'date', asc: false });
   const [issueMax, setIssueMax] = useState(ISSUE_PAGE);
   const [busy, setBusy] = useState(false);
   const [actionErr, setActionErr] = useState('');
@@ -84,12 +116,14 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
   useEffect(() => tiny.api.on('bugs-changed', () => setTick((t) => t + 1)), []);
 
   const base = useMemo(() => ({
-    projects: prefs.projects ?? ['*'], year: prefs.year, quarter: prefs.quarter, groupBy: prefs.groupBy, granularity: prefs.granularity,
+    projects: prefs.projects ?? ['*'], kinds: prefs.kinds, year: prefs.year, quarter: prefs.quarter, groupBy: prefs.groupBy, granularity: prefs.granularity,
     priority: prefs.priority, status: prefs.status, severity: prefs.severity,
   }), [prefs]);
 
   // the four panes, each a query over the same synced data
   const port = usePane({ ...base, level: 'portfolio', scope: {} }, version, tick);
+  // the chart's pie is always by project: with version / component rows it needs the project rows too
+  const byProj = usePane(prefs.groupBy !== 'project' ? { ...base, groupBy: 'project', level: 'portfolio', scope: {} } : null, version, tick);
   const vers = usePane(sel.project ? { ...base, level: 'project', scope: { project: sel.project, component: sel.component } } : null, version, tick);
   const first = usePane(sel.project ? { ...base, level: 'project', earliest: true, scope: { project: sel.project, component: sel.component } } : null, version, tick);
   const byFirst = !!(sel.version && sel.earliest) || undefined;
@@ -177,15 +211,9 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
   };
   const exportAs = async (what: 'heatmap' | 'bugs', kind: 'csv' | 'xlsx') => {
     const q: HeatQuery = what === 'heatmap' ? { ...base, level: 'portfolio', scope: {} } : { ...base, level: 'issues', earliest: byFirst, scope: { project: sel.project, version: sel.version, component: sel.component, col: sel.col, open: openOnly || undefined } };
-    const path = await tiny.dialog.saveFile({ types: [kind], name: `customer-${what === 'heatmap' ? 'bug-heatmap' : 'bugs'}-${prefs.year}${prefs.quarter ? '-Q' + prefs.quarter : ''}` });
+    const path = await tiny.dialog.saveFile({ types: [kind], name: `${prefs.kinds.join('-')}-${what === 'heatmap' ? 'bug-heatmap' : 'bugs'}-${prefs.year}${prefs.quarter === ALL_MONTHS ? '-monthly' : prefs.quarter ? '-Q' + prefs.quarter : ''}` });
     if (!path) return;
     try { await api.exportBugHeatmap(q, kind, path); } catch (e: any) { setActionErr(String(e?.message ?? e)); }
-  };
-  const toggleProject = (k: string) => {
-    const cur = new Set(selected);
-    if (cur.has(k)) { cur.delete(k); if (sel.project === k) pick({}); } else cur.add(k);
-    const list = enabled.map((p) => p.key).filter((x) => cur.has(x));
-    setPrefs({ projects: list.length === enabled.length ? null : list });
   };
 
   const filters = pv ? [
@@ -202,67 +230,108 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
   const issues: IssueRow[] = useMemo(() => {
     const all = bugs.data?.view.issues ?? [];
     const t = issueQ.trim().toLowerCase();
-    return t ? all.filter((i) => `${i.key} ${i.summary} ${i.status} ${i.priority ?? ''} ${i.versions.join(' ')} ${i.components.join(' ')}`.toLowerCase().includes(t)) : all;
-  }, [bugs.data, issueQ]);
+    const hit = t ? all.filter((i) => `${i.key} ${i.summary} ${i.status} ${i.priority ?? ''} ${i.versions.join(' ')} ${i.components.join(' ')}`.toLowerCase().includes(t)) : all;
+    const by: Record<SortKey, (a: IssueRow, b: IssueRow) => number> = {
+      date: (a, b) => a.date.localeCompare(b.date),
+      key: (a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }),
+      status: (a, b) => CAT_RANK[a.cat] - CAT_RANK[b.cat] || a.status.localeCompare(b.status),
+      // most urgent / severe first when ascending
+      priority: (a, b) => priorityRank(a.priority) - priorityRank(b.priority),
+      severity: (a, b) => severityRank(a.severity ?? 'No severity') - severityRank(b.severity ?? 'No severity'),
+    };
+    const dir = sort.asc ? 1 : -1;
+    return [...hit].sort((a, b) => dir * by[sort.key](a, b) || b.date.localeCompare(a.date) || b.key.localeCompare(a.key, undefined, { numeric: true }));
+  }, [bugs.data, issueQ, sort]);
+  /** a sortable header: click to sort by it, again to flip */
+  const sortTh = (key: SortKey, label: string, firstAsc: boolean) => (
+    <th aria-sort={sort.key === key ? (sort.asc ? 'ascending' : 'descending') : undefined}>
+      <button type="button" className={'bq-sort' + (sort.key === key ? ' on' : '')} onClick={() => setSort((s) => (s.key === key ? { key, asc: !s.asc } : { key, asc: firstAsc }))}
+        title={`Sort by ${label.toLowerCase()}`}>{label}{sort.key === key ? (sort.asc === firstAsc ? ' ↓' : ' ↑') : ''}</button>
+    </th>
+  );
+  const summary = bugs.data?.view.summary ?? null;
   const hasSeverity = !!bugs.data?.view.facets.severity.length;
 
   // the selection as chips (each removable) — what every pane on the right is narrowed to
   const chips: { label: string; title: string; clear: () => void }[] = [
     ...(sel.project ? [{ label: nameOf(sel.project), title: 'Project', clear: () => pick({ col: sel.col }) }] : []),
-    ...(sel.col ? [{ label: colLabel(sel.col), title: prefs.quarter ? 'Month' : 'Quarter', clear: () => pick({ ...sel, col: undefined }) }] : []),
+    ...(sel.col ? [{ label: colLabel(sel.col), title: /^\d{4}-\d{2}$/.test(sel.col) ? 'Month' : 'Quarter', clear: () => pick({ ...sel, col: undefined }) }] : []),
     ...(sel.version ? [{ label: sel.version, title: sel.earliest ? (prefs.granularity === 'family' ? 'Earliest version family' : 'Earliest affected version') : prefs.granularity === 'family' ? 'Version family' : 'Affected version', clear: () => pick({ ...sel, version: undefined, earliest: undefined }) }] : []),
     ...(sel.component ? [{ label: sel.component, title: 'Component', clear: () => pick({ ...sel, component: undefined }) }] : []),
   ];
-  const period = `${prefs.year}${prefs.quarter ? ` · Q${prefs.quarter}` : ''}`;
+  const period = `${prefs.year}${prefs.quarter === ALL_MONTHS ? ' · by month' : prefs.quarter ? ` · Q${prefs.quarter}` : ''}`;
+  const kindsTitle = prefs.kinds.length === KINDS.length ? 'All' : prefs.kinds.map(kindLabel).join(' + ');
+  /** a type chip: toggles it, but never the last one off */
+  const toggleKind = (k: Kind) => {
+    const on = prefs.kinds.includes(k);
+    if (on && prefs.kinds.length === 1) return;
+    setPrefs({ kinds: on ? prefs.kinds.filter((x) => x !== k) : KINDS.map((x) => x.id).filter((x) => x === k || prefs.kinds.includes(x)) });
+  };
 
   return (
     <div className="cap-wrap rel-board bq-board">
       {/* ── controls: one compact block that never changes height ── */}
+      {/* ── controls: row 1 = what you're looking at (type, projects, period) + data freshness;
+             row 2 = how it's laid out and narrowed (rows, versions, filters). Rarely used actions sit in ⋯ ── */}
       <div className="bq-controls" data-nocopy>
-        <div className="row wrap bq-projects">
-          <span className="small muted">Projects</span>
-          {enabled.map((p) => (
-            <label key={p.key} className={'bq-proj' + (selected.includes(p.key) ? ' on' : '')} title={`${p.name} (${p.key})`}>
-              <input type="checkbox" checked={selected.includes(p.key)} onChange={() => toggleProject(p.key)} />
-              <StateDot s={statusOf.get(p.key)} /> {p.name}
-            </label>
-          ))}
-          {enabled.length > 0 && <span className="bq-allnone">
-            <button type="button" className="link small" onClick={() => setPrefs({ projects: null })} disabled={selected.length === enabled.length}>All</button>
-            <button type="button" className="link small" onClick={() => { setPrefs({ projects: [] }); pick({}); }} disabled={!selected.length}>None</button>
-          </span>}
-          <div className="spacer" />
-          <span className="small muted" title="The oldest successful sync among the selected projects">{syncing ? 'Syncing…' : asOf ? `Data as of ${fmtAgo(asOf)}` : 'Not synced yet'}</span>
-          {attention.length > 0 && <button type="button" className="link small warn-text" onClick={() => setShowStatus(true)}>{attention.map((p) => p.name).join(', ')} need{attention.length === 1 ? 's' : ''} attention</button>}
-          <button type="button" className="link small" onClick={() => setShowStatus(true)}>Sync status</button>
-          <button type="button" onClick={() => void sync(false)} disabled={syncing || !site} title="Fetch what changed in Jira since the last sync (every project on its own)">{syncing ? 'Syncing…' : 'Refresh'}</button>
-        </div>
-        <div className="row wrap">
+        <div className="bq-row1">
+          <div className="bq-kinds" role="group" aria-label="Bug type">
+            {KINDS.map((k) => {
+              const on = prefs.kinds.includes(k.id);
+              return (
+                <button key={k.id} type="button" className={'bq-kind bq-kind-' + k.id + (on ? ' on' : '')} aria-pressed={on} onClick={() => toggleKind(k.id)}
+                  title={`${k.label}: ${k.tip}. ${on && prefs.kinds.length === 1 ? 'Pick another type before turning this one off.' : 'Click to add or remove; several types count each bug once.'}`}>
+                  <span className="bq-kind-dot" aria-hidden="true" />{k.label}
+                </button>
+              );
+            })}
+          </div>
+          <MultiSelect label="Projects" width={240} value={prefs.projects ?? []}
+            onChange={(x) => { setPrefs({ projects: x.length && x.length < enabled.length ? x : null }); if (sel.project && x.length && !x.includes(sel.project)) pick({}); }}
+            options={enabled.map((p) => {
+              const st = statusOf.get(p.key);
+              return { value: p.key, label: p.name, hint: st?.state === 'error' || st?.configError || st?.inJira === false ? 'needs attention' : st?.state === 'never' ? 'not synced' : p.key };
+            })} />
           <Select<number> value={prefs.year} onChange={(year) => { setPrefs({ year }); pick({ ...sel, col: undefined }); }}
             options={years.map((y) => ({ value: y, label: String(y) }))} title="Reporting year" />
-          <Select<number> value={prefs.quarter} onChange={(quarter) => { setPrefs({ quarter }); pick({ ...sel, col: undefined }); }} title="One quarter shows its months as columns"
-            options={[{ value: 0, label: 'All quarters' }, ...[1, 2, 3, 4].map((n) => ({ value: n, label: `Q${n} (by month)` }))]} />
-          <span className="bq-sep" />
+          <Select<number> value={prefs.quarter} onChange={(quarter) => { setPrefs({ quarter }); pick({ ...sel, col: undefined }); }} title="By month shows a column per month"
+            options={[{ value: 0, label: 'Whole year' }, { value: ALL_MONTHS, label: 'Whole year by month' }, ...[1, 2, 3, 4].map((n) => ({ value: n, label: `Q${n} by month` }))]} />
+          <div className="spacer" />
+          {attention.length > 0 && (
+            <button type="button" className="link small warn-text" onClick={() => setShowStatus(true)} title="Open the sync status">
+              ⚠ {attention.map((p) => p.name).join(', ')}</button>
+          )}
+          <span className="small muted bq-fresh" title="The oldest successful sync among the selected projects">{syncing ? 'Syncing…' : asOf ? `Updated ${fmtAgo(asOf)}` : 'Not synced yet'}</span>
+          <button type="button" onClick={() => void sync(false)} disabled={syncing || !site} title="Fetch what changed in Jira since the last sync (every project on its own)">
+            <span aria-hidden="true">⟳</span> {syncing ? 'Syncing' : 'Refresh'}</button>
+          <Select<string> value="" className="bq-more-menu" title="Export, sync status, configure" display={<span aria-label="More actions">⋯</span>}
+            onChange={(v) => {
+              if (v === 'status') setShowStatus(true);
+              else if (v === 'configure') setEditing(true);
+              else { const [w, k] = v.split(':') as ['heatmap' | 'bugs', 'csv' | 'xlsx']; void exportAs(w, k); }
+            }}
+            options={[
+              { value: 'heatmap:csv', label: 'Heatmap as CSV', group: 'Export' }, { value: 'heatmap:xlsx', label: 'Heatmap as Excel', group: 'Export' },
+              { value: 'bugs:csv', label: 'Bugs in selection as CSV', group: 'Export' }, { value: 'bugs:xlsx', label: 'Bugs in selection as Excel', group: 'Export' },
+              { value: 'status', label: 'Sync status…', group: 'Data' }, { value: 'configure', label: 'Configure projects and bug types…', group: 'Data' },
+            ]} />
+        </div>
+        <div className="bq-row2">
           <span className="small muted">Rows</span>
           <div className="seg" role="group" aria-label="Heatmap rows">
             {(['project', 'version', 'component'] as const).map((g) => (
               <button key={g} type="button" className={'chip' + (prefs.groupBy === g ? ' on' : '')} onClick={() => setPrefs({ groupBy: g })}>{g === 'project' ? 'Projects' : g === 'version' ? 'Versions' : 'Components'}</button>
             ))}
           </div>
-          <div className="seg" role="group" aria-label="Version granularity">
-            <button type="button" className={'chip' + (prefs.granularity === 'family' ? ' on' : '')} onClick={() => { setPrefs({ granularity: 'family' }); pick({ ...sel, version: undefined }); }} title="Each project's own grouping rule (e.g. LP: 7.11.0, 7.11.2.0 → 7.11)">Version family</button>
-            <button type="button" className={'chip' + (prefs.granularity === 'exact' ? ' on' : '')} onClick={() => { setPrefs({ granularity: 'exact' }); pick({ ...sel, version: undefined }); }} title="Every Jira version on its own">Exact version</button>
-          </div>
+          <Select<string> value={prefs.granularity} title="How affected versions group: each project's family rule (LP: 7.11.0, 7.11.2.0 → 7.11) or every Jira version on its own"
+            onChange={(g) => { setPrefs({ granularity: g as Prefs['granularity'] }); pick({ ...sel, version: undefined }); }}
+            options={[{ value: 'family', label: 'Versions: by family' }, { value: 'exact', label: 'Versions: exact' }]} />
           <span className="bq-sep" />
           {filters.map((f) => (
             <MultiSelect key={f.key} label={f.label} width={200} search={f.opts.length > 8} value={prefs[f.key]} onChange={(x) => setPrefs({ [f.key]: x })}
               options={[...f.opts.map((o) => ({ value: o.value, label: o.value, hint: String(o.n) })), ...prefs[f.key].filter((x) => !f.opts.some((o) => o.value === x)).map((x) => ({ value: x, label: x, hint: '0' }))]} />
           ))}
           {filtering && <button type="button" className="link small" onClick={() => setPrefs({ priority: [], status: [], severity: [] })}>Clear filters</button>}
-          <div className="spacer" />
-          <Select<string> value="" onChange={(v) => { const [w, k] = v.split(':') as ['heatmap' | 'bugs', 'csv' | 'xlsx']; void exportAs(w, k); }} display={<span>Export</span>} title="Download as CSV or Excel"
-            options={[{ value: 'heatmap:csv', label: 'Heatmap · CSV' }, { value: 'heatmap:xlsx', label: 'Heatmap · Excel' }, { value: 'bugs:csv', label: 'Bugs in selection · CSV' }, { value: 'bugs:xlsx', label: 'Bugs in selection · Excel' }]} />
-          <button type="button" className="link small" onClick={() => setEditing(true)} title="Projects, customer-reported criteria, version grouping">Configure…</button>
         </div>
       </div>
 
@@ -272,11 +341,55 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
       {!data ? <div className="empty">{port.err || 'Loading…'}</div>
         : !selected.length ? <div className="empty">Pick at least one project above.</div>
         : (
+        <>
+        {/* ── the selection at a glance: what is picked (removable) and its numbers ── */}
+        <div className={'bq-summary' + (bugs.loading ? ' hm-dim' : '')} data-copy>
+          <div className="bq-scope" data-nocopy>
+            {chips.length ? <>
+              {chips.map((c) => (
+                <span key={c.title} className="bq-chip" title={c.title}>
+                  <span className="muted small">{c.title}</span> {c.label}
+                  <button type="button" onClick={c.clear} aria-label={`Clear ${c.title.toLowerCase()}`} title={`Clear ${c.title.toLowerCase()}`}>×</button>
+                </span>
+              ))}
+              <button type="button" className="link small" onClick={() => pick({})} title="Clear the selection (Esc steps back one)">Clear all</button>
+            </> : <span className="small muted">All {selected.length === enabled.length ? 'projects' : `${selected.length} selected projects`} · {period} — click the heatmap to narrow</span>}
+          </div>
+          {summary && (
+            <div className="bq-stats">
+              {([
+                { k: 'total', cls: '', n: summary.total, label: `${kindsTitle.toLowerCase()} bugs` },
+                { k: 'open', cls: ' warn', n: summary.open, label: `open${summary.total ? ` · ${Math.round((summary.open / summary.total) * 100)}%` : ''}` },
+                { k: 'inprogress', cls: '', n: summary.inprogress, label: 'in progress' },
+                { k: 'done', cls: ' ok', n: summary.done, label: 'done' },
+              ] as const).map((t) => {
+                const jql = summary.jql?.[t.k] ?? null;
+                return site && jql && t.n > 0
+                  ? <button key={t.k} type="button" className={'bq-stat bq-stat-btn' + t.cls} onClick={() => openJql(jql)} title={`Open these ${t.n} in Jira`}><b>{t.n}</b><span>{t.label} ↗</span></button>
+                  : <div key={t.k} className={'bq-stat' + t.cls}><b>{t.n}</b><span>{t.label}</span></div>;
+              })}
+              <div className="bq-types" role="group" aria-label="Bugs of each type here">
+                {KINDS.map((k) => {
+                  const on = prefs.kinds.includes(k.id);
+                  const only = on && prefs.kinds.length === 1;
+                  return (
+                    <button key={k.id} type="button" className={'bq-type bq-kind-' + k.id + (on ? ' on' : '')} disabled={only}
+                      onClick={() => setPrefs({ kinds: [k.id] })} title={only ? `Showing ${k.label.toLowerCase()} bugs` : `Show only ${k.label.toLowerCase()} bugs (${k.tip})`}>
+                      <span className="bq-kind-dot" aria-hidden="true" /><b>{summary.kinds[k.id]}</b> {k.label.toLowerCase()}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
         <div className="bq-split">
           {/* ── left: the portfolio, always on screen ── */}
           <section className="rel-card bq-port" data-copy>
             <header className="rel-card-h">
-              <h3>Customer-reported bugs</h3><span className="muted small">{period}{filtering ? ' · filtered' : ''}</span><div className="spacer" />
+              <h3>{kindsTitle} bugs</h3><span className="muted small">{period}{filtering ? ' · filtered' : ''}</span>
+              <Info text="Click a cell, row or total to narrow the panes on the right; Esc steps back. Counts are distinct bugs: one bug in two rows counts once in the totals." />
+              <div className="spacer" />
               {pv?.jql && site && <button type="button" className="link small" onClick={() => openJql(pv.jql!)} title={pv.jql}>Jira ↗</button>}
             </header>
             <Heatmap columns={pv!.columns} rows={pv!.rows} totals={pv!.totals} max={pv!.max} dim={port.loading}
@@ -286,31 +399,28 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
               onCell={onPortCell} onRow={onPortRow} onTotal={onPortTotal} openJql={openJql}
               rowBadge={(r) => { const s = statusOf.get(r.project); return pv!.rowDim === 'project' && s && (s.state === 'error' || s.configError || s.inJira === false)
                 ? <button type="button" className="bq-badge" title={s.inJira === false ? `${s.key} not found in Jira` : s.configError ?? `Sync failed: ${s.error}`} onClick={(e) => { e.stopPropagation(); setShowStatus(true); }}>!</button> : null; }}
-              empty={unloaded.length === selected.length ? 'Nothing synced yet — press Refresh.' : 'No customer-reported bugs.'} />
-            <p className="muted small bq-hint">
-              {unloaded.length > 0 ? <>{unloaded.map(nameOf).join(', ')} not synced yet: “–” is data not loaded, not zero. </> : null}
-              Click a cell, row or total to focus the panes on the right. Distinct bugs: one bug in two rows counts once in totals.
-            </p>
+              empty={unloaded.length === selected.length ? 'Nothing synced yet — press Refresh.' : `No ${kindsTitle.toLowerCase()} bugs.`} />
+            {unloaded.length > 0 && <p className="muted small bq-hint">{unloaded.map(nameOf).join(', ')} not synced yet: “–” is data not loaded, not zero.</p>}
+            {pv!.columns.length > 0 && (pv!.totals.total.value ?? 0) > 0 && (
+              <HeatTrend view={pv!} dim={port.loading} label={`${kindsTitle} bugs per ${pv!.columns[0].id.startsWith('Q') ? 'quarter' : 'month'}`}
+                slotOf={(k) => Math.max(0, enabled.findIndex((p) => p.key === k))}
+                selCol={portCol >= 0 ? portCol : null} onPick={(ci) => onPortTotal(ci)}
+                projectView={pv!.rowDim === 'project' ? pv! : byProj.data?.view ?? null}
+                selProject={sel.project} onPickProject={(k) => toggle(withProject(k, { col: sel.col }), 'project')}
+                selColId={sel.col} onPickCol={(id) => pick(!sel.project && sel.col === id ? {} : sel.project ? { ...sel, col: sel.col === id ? undefined : id } : { col: id })}
+                openJql={site ? openJql : undefined} />
+            )}
           </section>
 
           {/* ── right: everything narrowed to the selection ── */}
           <div className="bq-detail">
-            <div className="row wrap bq-focus" data-nocopy>
-              <span className="small muted">Showing</span>
-              {chips.length ? chips.map((c) => (
-                <span key={c.title} className="bq-chip" title={c.title}>
-                  <span className="muted small">{c.title}</span> {c.label}
-                  <button type="button" onClick={c.clear} aria-label={`Clear ${c.title.toLowerCase()}`} title={`Clear ${c.title.toLowerCase()}`}>×</button>
-                </span>
-              )) : <span className="small">all selected projects · {period}</span>}
-              {chips.length > 0 && <button type="button" className="link small" onClick={() => pick({})} title="Clear the selection (Esc steps back one)">Clear</button>}
-            </div>
-
             {sel.project && (
               <section className="rel-card" data-copy>
                 <header className="rel-card-h">
                   <h3>{nameOf(sel.project)} · {verTab === 'earliest' ? 'earliest affected version' : 'affected versions'}</h3>
-                  <span className="muted small">{sel.component ? `with component ${sel.component} · ` : ''}click a version to see its components and bugs</span>
+                  {sel.component && <span className="muted small">with component {sel.component}</span>}
+                  <Info text={verTab === 'all' ? 'Click a version to narrow the components and bugs. A bug that affects several versions is counted in each of them, so rows can add up to more than the total.'
+                    : 'Click a version to narrow the components and bugs. Each bug counts once, under the oldest version it affects (a bug on 7.9.x, 7.10.x and 7.11.x sits under 7.9 only), so rows add up to the total. Jira links leave out bugs that also hit an older version.'} />
                 </header>
                 <div className="rs-tabs bq-vtabs" role="tablist" aria-label="How versions are counted" data-nocopy>
                   <button type="button" role="tab" aria-selected={verTab === 'all'} className={'rs-tab' + (verTab === 'all' ? ' on' : '')} onClick={() => pickVerTab('all')}
@@ -324,9 +434,8 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
                       <Heatmap compact columns={vv.columns} rows={vv.rows} totals={vv.totals} max={vv.max} dim={vers.loading}
                         rowHead={prefs.granularity === 'family' ? 'Version family' : 'Version'} showProject={false}
                         selRow={sel.version && !sel.earliest ? rowId(sel.project, sel.version) : null} selCol={vCol >= 0 && !sel.earliest ? vCol : null}
-                        onCell={onVerCell} onRow={onVerRow} openJql={openJql} empty="No customer bugs for this project here." />
+                        onCell={onVerCell} onRow={onVerRow} openJql={openJql} empty="No bugs of these types for this project here." />
                     )}
-                    <p className="muted small bq-hint">A bug that affects several versions is counted in each of them, so rows can add up to more than the total.</p>
                   </div>
                 ) : (
                   <div role="tabpanel" aria-label="Earliest affected version">
@@ -334,9 +443,8 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
                       <Heatmap compact columns={fv.columns} rows={fv.rows} totals={fv.totals} max={fv.max} dim={first.loading}
                         rowHead={prefs.granularity === 'family' ? 'Earliest family' : 'Earliest version'} showProject={false}
                         selRow={sel.version && sel.earliest ? rowId(sel.project, sel.version) : null} selCol={fCol >= 0 && sel.earliest ? fCol : null}
-                        onCell={onFirstCell} onRow={onFirstRow} openJql={openJql} empty="No customer bugs for this project here." />
+                        onCell={onFirstCell} onRow={onFirstRow} openJql={openJql} empty="No bugs of these types for this project here." />
                     )}
-                    <p className="muted small bq-hint">Each bug counts once, under the oldest version it affects: a bug on 7.9.x, 7.10.x and 7.11.x sits under 7.9 only. Rows add up to the total. Jira links leave out bugs that also hit an older version.</p>
                   </div>
                 )}
               </section>
@@ -345,7 +453,7 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
             <section className="rel-card" data-copy>
               <header className="rel-card-h">
                 <h3>Components</h3>
-                <span className="muted small">{sel.component ? 'click it again to clear' : 'click one to see its bugs'}</span>
+                <Info text={(sel.component ? 'Click it again to clear. ' : 'Click one to see its bugs. ') + 'The darker part of a bar is the open bugs; each severity count opens those bugs in Jira.'} />
               </header>
               <ComponentBars view={comps.data?.view ?? null} dim={comps.loading} selected={sel.component && sel.project ? rowId(sel.project, sel.component) : null}
                 multi={!sel.project && selected.length > 1} openJql={openJql}
@@ -356,8 +464,8 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
               <header className="rel-card-h">
                 <h3>{bugs.data ? `${issues.length}${issueQ ? ` of ${bugs.data.view.issues.length}` : ''} bug${issues.length === 1 ? '' : 's'}` : 'Bugs'}</h3>
                 <div className="seg" role="group" aria-label="Which bugs">
-                  <button type="button" className={'chip' + (!openOnly ? ' on' : '')} onClick={() => setOpenOnly(false)}>All</button>
-                  <button type="button" className={'chip' + (openOnly ? ' on' : '')} onClick={() => setOpenOnly(true)}>Open</button>
+                  <button type="button" className={'chip' + (!openOnly ? ' on' : '')} onClick={() => setOpenOnly(false)}>All{summary ? <span className="muted"> {summary.total}</span> : null}</button>
+                  <button type="button" className={'chip' + (openOnly ? ' on' : '')} onClick={() => setOpenOnly(true)}>Open{summary ? <span className="muted"> {summary.open}</span> : null}</button>
                 </div>
                 <div className="spacer" />
                 <input className="narrow-input" placeholder="Search bugs" value={issueQ} onChange={(e) => { setIssueQ(e.target.value); setIssueMax(ISSUE_PAGE); }} aria-label="Search these bugs" />
@@ -366,23 +474,24 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
               </header>
               <div className={'rel-scroll bq-bugs' + (bugs.loading ? ' hm-dim' : '')}>
                 <table className="ov-mini rel-tbl bq-issues">
-                  <thead><tr><th>Key</th><th>Summary</th><th>Status</th><th>Priority</th>{hasSeverity && <th>Severity</th>}<th>Date</th>{!sel.version && <th>Versions</th>}{!sel.component && <th>Components</th>}</tr></thead>
+                  <thead><tr>{sortTh('key', 'Key', true)}{prefs.kinds.length > 1 && <th>Type</th>}<th>Summary</th>{sortTh('status', 'Status', true)}{sortTh('priority', 'Priority', true)}{hasSeverity && sortTh('severity', 'Severity', true)}{sortTh('date', 'Date', false)}{!sel.version && <th>Versions</th>}{!sel.component && <th>Components</th>}</tr></thead>
                   <tbody>
                     {issues.slice(0, issueMax).map((i) => (
                       <tr key={i.key} className="bq-issue" tabIndex={0} title={`Open ${i.key} in Jira`}
                         onClick={() => site && openUrl(`https://${site}/browse/${encodeURIComponent(i.key)}`)}
                         onKeyDown={(e) => { if (e.key === 'Enter' && site) openUrl(`https://${site}/browse/${encodeURIComponent(i.key)}`); }}>
                         <td className="mono small nowrap"><span className="jira-link">{i.key}</span></td>
+                        {prefs.kinds.length > 1 && <td className="small nowrap">{i.kinds.filter((k) => prefs.kinds.includes(k)).map((k) => <span key={k} className={'bq-kind-tag bq-kind-' + k} title={kindLabel(k)}>{kindLabel(k)}</span>)}</td>}
                         <td className="rel-sum" title={i.summary}>{i.summary}</td>
                         <td className="small nowrap"><span className={'bq-cat ' + i.cat}>{i.status}</span></td>
                         <td className="small">{i.priority ?? <span className="muted">—</span>}</td>
-                        {hasSeverity && <td className="small">{i.severity ?? <span className="muted">—</span>}</td>}
+                        {hasSeverity && <td className="small nowrap">{i.severity ? <><span className={'bq-sev-d bq-sev-' + (severityRank(i.severity) > 4 ? 'x' : severityRank(i.severity))} aria-hidden="true" /> {i.severity}</> : <span className="muted">—</span>}</td>}
                         <td className="small nowrap">{fmtShort(i.date)}</td>
                         {!sel.version && <td className="small bq-list" title={i.versions.join(', ')}>{i.versions.join(', ') || <span className="muted">—</span>}</td>}
                         {!sel.component && <td className="small bq-list" title={i.components.join(', ')}>{i.components.join(', ') || <span className="muted">—</span>}</td>}
                       </tr>
                     ))}
-                    {bugs.data && !issues.length && <tr><td colSpan={8} className="muted small">{issueQ ? 'No bug matches the search.' : 'No bugs in this selection.'}</td></tr>}
+                    {bugs.data && !issues.length && <tr><td colSpan={9} className="muted small">{issueQ ? 'No bug matches the search.' : 'No bugs in this selection.'}</td></tr>}
                   </tbody>
                 </table>
                 {issues.length > issueMax && <button type="button" className="link small bq-more" onClick={() => setIssueMax((m) => m + ISSUE_PAGE * 4)}>Show {Math.min(ISSUE_PAGE * 4, issues.length - issueMax)} more of {issues.length - issueMax}</button>}
@@ -390,12 +499,15 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
             </section>
           </div>
         </div>
+        </>
       )}
 
-      <p className="muted small">
-        Customer-reported = each project's criteria in Configure… (default: Bug with Zendesk Ticket Count &gt; 0, Snyk-filed bugs left out), placed by {data?.registry.defaults.dateField ?? 'created'} date.
-        Synced from Jira {data?.registry.defaults.refreshMinutes ? `every ${data.registry.defaults.refreshMinutes} min` : 'on demand'}; ↗ opens exactly those bugs in Jira. Esc steps the selection back.
-      </p>
+      <details className="muted small bq-about">
+        <summary>How bugs are counted</summary>
+        <p>Customer reported = Zendesk Ticket Count &gt; 0 · Internal = no Zendesk ticket · Security = Security is Yes · all three leave out bugs labelled snyk_reported · Security (Snyk) = Security is Yes and labelled snyk_reported (Security + Security (Snyk) = every Security = Yes bug).
+          A bug can be of two types (a customer-reported security bug): with both picked it counts once. Each project's criteria are in ⋯ → Configure; bugs are placed by {data?.registry.defaults.dateField ?? 'created'} date.
+          Synced from Jira {data?.registry.defaults.refreshMinutes ? `every ${data.registry.defaults.refreshMinutes} min` : 'on demand'}; ↗ opens exactly those bugs in Jira. Esc steps the selection back.</p>
+      </details>
 
       {showStatus && data && <SyncSheet projects={data.projects} year={prefs.year} recon={recon} onReconcile={reconcile} onSync={(k, full) => void sync(full, k ? [k] : undefined)}
         syncing={syncing} openJql={openJql} site={site} onClose={() => setShowStatus(false)} />}
@@ -466,6 +578,16 @@ function SeverityGrid({ r, openJql }: { r: HeatRow; openJql: (jql: string) => vo
             {cell(s.n, s.jql, `${r.label} · ${s.severity}: ${s.n} bug${s.n === 1 ? '' : 's'}, ${s.open} open`, false)}
           </tr>
         ))}
+        {sev.length > 1 && (
+          <tr className="bq-sg-total">
+            <th scope="row">Total</th>
+            {sev[0].cols.map((c, ci) => {
+              const n = sev.reduce((t, x) => t + (x.cols[ci]?.n ?? 0), 0);
+              return <td key={c.id} title={`${r.label} · ${c.label}: ${n} bug${n === 1 ? '' : 's'}, every severity`}>{n || <span className="muted">·</span>}</td>;
+            })}
+            <td title={`${r.label}: every severity, every column`}>{sev.reduce((t, x) => t + x.n, 0)}</td>
+          </tr>
+        )}
       </tbody>
     </table>
   );
@@ -555,12 +677,12 @@ function RegistryEditor({ onClose, onSaved }: { onClose: () => void; onSaved: ()
   return (
     <div className="sheet-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="sheet wide bq-editor" role="dialog" aria-modal="true" aria-labelledby="bq-ed-title">
-        <h2 id="bq-ed-title">Customer-bug projects</h2>
+        <h2 id="bq-ed-title">Bug board projects</h2>
         <p className="muted small">
           One entry per Jira project; anything left out falls back to <code>defaults</code>. Per project: <code>name</code>, <code>enabled</code>, <code>issueTypes</code>,
-          {' '}<code>customerReported</code> (field + operator + value; a list is ANDed; operators &gt; &gt;= &lt; &lt;= = != in, not in, is empty, is not empty),
+          {' '}<code>customerReported</code>, <code>internal</code> and <code>security</code> (what each bug type is: field + operator + value; a list is ANDed; operators &gt; &gt;= &lt; &lt;= = != in, not in, is empty, is not empty; <code>"orEmpty": true</code> also matches an empty field),
           {' '}<code>versionGrouping</code> (exact, major_minor, major, or regex with a <code>pattern</code>), <code>componentGrouping.map</code> (rename / merge components),
-          {' '}<code>exclude</code> (labels, version and component patterns), <code>severityField</code>, <code>dateField</code> (created, resolved, updated).
+          {' '}<code>exclude</code> (labels: left out of customer, internal and security, and what makes a security bug a Snyk one; version and component patterns), <code>severityField</code>, <code>dateField</code> (created, resolved, updated).
           Defaults also set <code>historyYears</code> and <code>refreshMinutes</code>. Field names are looked up in Jira, so custom field ids never need typing.
         </p>
         <div className="bq-ed-grid">

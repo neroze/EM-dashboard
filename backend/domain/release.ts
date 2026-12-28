@@ -15,18 +15,22 @@ export interface ReleaseProduct {
   id: string; name: string; project: string;
   /** other names the Confluence schedule uses for this line's products (matched as whole words; the longest match wins) */
   aliases: readonly string[];
+  /** other Jira projects whose work ships inside this line's releases but that keep no fix versions of their own
+   *  (their tickets are shown by status on the board and join its security / customer-bug checks) */
+  companions?: readonly { project: string; name: string }[];
 }
 /** the product lines with a release board, each one Jira project; the first is the default */
 export const RELEASE_PRODUCTS: readonly ReleaseProduct[] = [
-  { id: 'logpoint', name: 'Logpoint', project: 'LP', aliases: [] },
+  // SIEM. Incident Management (IM) is a sub-project of LP: released with it (its pak goes in the SIEM build), no fix versions of its own
+  { id: 'logpoint', name: 'Logpoint', project: 'LP', aliases: [], companions: [{ project: 'IM', name: 'Incident Management' }] },
   { id: 'fleet', name: 'Fleet', project: 'COM', aliases: [] },
-  { id: 'lpsm', name: 'LPSM', project: 'LSPM', aliases: [] },
+  { id: 'lpsm', name: 'LPSM', project: 'LPSM', aliases: [] },
   { id: 'ac', name: 'AC', project: 'COS', aliases: [] },
   // EndPoint Detection and Response: the agents. Release epics read "Release Activity of LPA Centralized v6.4.0";
   // the schedule writes "LPA (Centralized)", "Logpoint Agent (Standalone)", "AgentX" (once "AgenX")
   { id: 'edr', name: 'EDR', project: 'EDR', aliases: ['Logpoint Agent', 'LPA', 'AgentX', 'AgenX'] },
 ];
-/** "LP-12345 (or COM-, LSPM-, …)": for messages about a bad epic key */
+/** "LP-12345 (or COM-, LPSM-, …)": for messages about a bad epic key */
 export const EPIC_KEY_HINT = `A release epic key looks like ${RELEASE_PRODUCTS[0].project}-12345 (or ${RELEASE_PRODUCTS.slice(1).map((p) => p.project + '-').join(', ')}).`;
 export const releaseProduct = (id: unknown): ReleaseProduct => RELEASE_PRODUCTS.find((p) => p.id === id) ?? RELEASE_PRODUCTS[0];
 /** an epic key in one of the products' projects (also guards every JQL the key is spliced into) */
@@ -68,9 +72,126 @@ export interface ReleaseTask {
   created: string | null; dueDate: string | null; resolved: string | null;
   origSec: number | null; remSec: number | null; spentSec: number | null;
   fixVersions: FixVersion[];
+  /** Jira's "Security" field is Yes */
+  security?: boolean;
+  /** linked Zendesk tickets (a customer reported it) */
+  zendesk?: number;
+  /** Jira's "Severity" field, e.g. "Sev-1-High" */
+  severity?: string | null;
 }
 export interface ReleaseEpic { key: string; summary: string; status: string; cat: Cat; created: string | null; dueDate: string | null }
-export interface OutsideTicket { key: string; summary: string; status: string; cat: Cat; type: string; assigneeName: string | null }
+export interface OutsideTicket { key: string; summary: string; status: string; cat: Cat; type: string; assigneeName: string | null; security?: boolean; zendesk?: number; severity?: string | null }
+
+/** "Security" (multi-select, option "Yes") and "Severity" (single select) on this site */
+export const SECURITY_FIELD = 'customfield_10070';
+export const SEVERITY_FIELD = 'customfield_10053';
+
+/** one ticket in a release check list */
+export interface CheckTicket {
+  key: string; summary: string; type: string; status: string; cat: Cat; assigneeName: string | null; severity: string | null; zendesk: number; inEpic: boolean;
+  /** set when the ticket comes from a companion project (e.g. "IM"), not the epic or the fix version */
+  companion?: string;
+}
+export interface ReleaseChecks {
+  /** the epic's tasks with no fix version (they are not counted toward the release date) */
+  noFixVersion: CheckTicket[];
+  /** Security = Yes in the release (the epic's tasks + its fix version's tickets); open ones first */
+  security: CheckTicket[];
+  securityOpen: number;
+  /** bugs in the release with a linked Zendesk ticket; open ones first */
+  customerBugs: CheckTicket[];
+  customerOpen: number;
+}
+const CAT_RANK: Record<Cat, number> = { inprogress: 0, todo: 1, scheduled: 2, done: 3 };
+const SEV_RANK = (s: string | null) => { const m = /sev-?(\d)/i.exec(s ?? ''); return m ? +m[1] : 9; };
+/** the release's check lists, from the epic's tasks, the tickets in its fix version (outside the epic)
+ *  and the open / recently done tickets of its companion projects (never in "missing fix version": they have none) */
+export function releaseChecks(tasks: ReleaseTask[], outside: OutsideTicket[], companions: CompanionTicket[] = []): ReleaseChecks {
+  const all: (CheckTicket & { security: boolean })[] = [
+    ...tasks.map((t) => ({ key: t.key, summary: t.summary, type: t.type, status: t.status, cat: t.cat, assigneeName: t.assigneeName, severity: t.severity ?? null, zendesk: t.zendesk ?? 0, inEpic: true, security: !!t.security })),
+    ...outside.map((t) => ({ key: t.key, summary: t.summary, type: t.type, status: t.status, cat: t.cat, assigneeName: t.assigneeName, severity: t.severity ?? null, zendesk: t.zendesk ?? 0, inEpic: false, security: !!t.security })),
+    ...companions.map((t) => ({ key: t.key, summary: t.summary, type: t.type, status: t.status, cat: t.cat, assigneeName: t.assigneeName, severity: t.severity ?? null, zendesk: t.zendesk ?? 0, inEpic: false, companion: t.project, security: !!t.security })),
+  ];
+  const seen = new Set<string>();
+  const uniq = all.filter((t) => !seen.has(t.key) && seen.add(t.key));
+  const strip = ({ security: _s, ...t }: CheckTicket & { security: boolean }): CheckTicket => t;
+  const order = (a: CheckTicket, b: CheckTicket) => Number(a.cat === 'done') - Number(b.cat === 'done') || SEV_RANK(a.severity) - SEV_RANK(b.severity)
+    || CAT_RANK[a.cat] - CAT_RANK[b.cat] || a.key.localeCompare(b.key, undefined, { numeric: true });
+  const security = uniq.filter((t) => t.security).map(strip).sort(order);
+  const customerBugs = uniq.filter((t) => /bug/i.test(t.type) && t.zendesk > 0).map(strip).sort(order);
+  const byKey = new Map(tasks.map((t) => [t.key, t]));
+  return {
+    noFixVersion: uniq.filter((t) => t.inEpic && !byKey.get(t.key)!.fixVersions.length).map(strip).sort(order),
+    security, securityOpen: security.filter((t) => t.cat !== 'done').length,
+    customerBugs, customerOpen: customerBugs.filter((t) => t.cat !== 'done').length,
+  };
+}
+
+/** how far back "recently created" customer bugs go */
+export const RECENT_BUG_DAYS = 14;
+/** a release project and its companions' keys, e.g. LP → ["LP", "IM"] */
+export function lineProjects(project: string): string[] {
+  const p = RELEASE_PRODUCTS.find((x) => x.project === project);
+  if (!p) throw new Error(`${project} is not a release product's project.`);
+  return [p.project, ...(p.companions ?? []).map((c) => c.project)];
+}
+/** customer-reported bugs (not Snyk, a linked Zendesk ticket) created in the last `days` days in one release project and its companions */
+export function recentCustomerBugJql(project: string, days = RECENT_BUG_DAYS): string {
+  const projects = lineProjects(project);
+  const n = Math.max(1, Math.min(90, Math.floor(days)));
+  const where = projects.length > 1 ? `project in (${projects.join(', ')})` : `project = ${project}`;
+  return `${where} AND issuetype = Bug AND ${BUG_JQL.customer} AND created >= -${n}d ORDER BY created DESC`;
+}
+export interface RecentBug extends CheckTicket { created: string | null; fixVersions: string[]; security: boolean }
+export interface RecentBugs {
+  days: number; project: string; jql: string;
+  /** newest first; inRelease = its fix versions include the release's version; null for a companion project's bug (no fix versions there) */
+  bugs: (RecentBug & { inRelease: boolean | null })[];
+  open: number; notInRelease: number; incomplete: boolean; error: string | null;
+}
+/** the recent customer bugs, each marked in / not in the release's fix version */
+export function recentBugs(bugs: RecentBug[], version: string | null, o: { days: number; project: string; jql: string; incomplete?: boolean; error?: string | null }): RecentBugs {
+  const rows = bugs.map((b) => { const prefix = b.key.split('-')[0]; const companion = b.companion ?? (prefix !== o.project ? prefix : undefined);
+    return { ...b, ...(companion ? { companion } : {}), inRelease: companion ? null : !!version && b.fixVersions.includes(version) }; })
+    .sort((a, b) => (b.created ?? '').localeCompare(a.created ?? '') || b.key.localeCompare(a.key, undefined, { numeric: true }));
+  const open = rows.filter((b) => b.cat !== 'done');
+  return { days: o.days, project: o.project, jql: o.jql, bugs: rows, open: open.length, notInRelease: open.filter((b) => b.inRelease === false).length, incomplete: !!o.incomplete, error: o.error ?? null };
+}
+
+/** a ticket of a companion project (IM for SIEM): no fix versions, so it is read by status */
+export interface CompanionTicket extends OutsideTicket { project: string; sprint: string | null; resolved: string | null }
+export const COMPANION_LIMIT = 300;
+/** a companion project's open tickets (any age) and those done since `since` (YYYY-MM-DD), subtasks left out */
+export function companionJql(project: string, since: string): string {
+  if (!RELEASE_PRODUCTS.some((p) => p.companions?.some((c) => c.project === project))) throw new Error(`${project} is not a release line's companion project.`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(since)) throw new Error('since must be YYYY-MM-DD.');
+  return `project = ${project} AND issuetype not in subTaskIssueTypes() AND (statusCategory != Done OR resolved >= "${since}") ORDER BY key DESC`;
+}
+export interface CompanionView {
+  project: string; name: string; jql: string; since: string;
+  /** open first (in progress, to do, scheduled), then done; within each, newest key first */
+  tickets: CompanionTicket[];
+  /** tickets per Jira status, in workflow order (in progress → to do → scheduled → done), then by count */
+  byStatus: { status: string; cat: Cat; n: number }[];
+  open: number; inProgress: number; done: number; security: number; securityOpen: number; bugsOpen: number;
+  incomplete: boolean; error: string | null;
+}
+const COMPANION_RANK: Record<Cat, number> = { inprogress: 0, todo: 1, scheduled: 2, done: 3 };
+export function companionView(c: { project: string; name: string }, tickets: CompanionTicket[], o: { jql: string; since: string; incomplete?: boolean; error?: string | null }): CompanionView {
+  const rows = [...tickets].sort((a, b) => COMPANION_RANK[a.cat] - COMPANION_RANK[b.cat] || b.key.localeCompare(a.key, undefined, { numeric: true }));
+  const st = new Map<string, { status: string; cat: Cat; n: number }>();
+  for (const t of rows) { const k = t.status || CAT_LABEL[t.cat]; const e = st.get(k) ?? { status: k, cat: t.cat, n: 0 }; e.n++; st.set(k, e); }
+  const open = rows.filter((t) => t.cat !== 'done');
+  return {
+    project: c.project, name: c.name, jql: o.jql, since: o.since, tickets: rows,
+    byStatus: [...st.values()].sort((a, b) => COMPANION_RANK[a.cat] - COMPANION_RANK[b.cat] || b.n - a.n || a.status.localeCompare(b.status)),
+    open: open.length, inProgress: open.filter((t) => t.cat === 'inprogress').length, done: rows.length - open.length,
+    security: rows.filter((t) => t.security).length, securityOpen: open.filter((t) => t.security).length,
+    bugsOpen: open.filter((t) => /bug/i.test(t.type)).length,
+    incomplete: !!o.incomplete, error: o.error ?? null,
+  };
+}
+const CAT_LABEL: Record<Cat, string> = { todo: 'To Do', scheduled: 'Scheduled', inprogress: 'In Progress', done: 'Done' };
 
 export const ARTIFACTS = ['Azure', 'AMI', 'SaaS', 'OVA', 'Plugins', 'ISO', 'Patch'] as const;
 export const OTHER = 'Other release tasks';

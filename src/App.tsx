@@ -4,7 +4,7 @@ import { TOAST_EVENT } from './approve.ts';
 import { FilterBar } from './components/FilterBar.tsx';
 import { SummaryCards } from './components/SummaryCards.tsx';
 import { fmtAgo, fmtRange } from './format.ts';
-import { applyFilters, getState, readHash, setFilters, setState, useUi, type View } from './state/filters.ts';
+import { applyFilters, getState, openRelTab, readHash, setFilters, setState, useUi, type RelTab, type View } from './state/filters.ts';
 import type { CalendarData, CapacityPeriod, Dashboard, LeaveRecord, Lookups, SavedView, Status, Summary } from './types.ts';
 import { CalendarView } from './views/Calendar.tsx';
 import { DashboardView } from './views/Dashboard.tsx';
@@ -27,7 +27,7 @@ import { syncSummary } from './state/sync.ts';
 import { TalentBoard } from './views/Talent.tsx';
 import { useBoardEnabled } from './state/boards.ts';
 import { TeamHeader } from './components/TeamHeader.tsx';
-import { ViewNav, type ViewGroup } from './components/ViewNav.tsx';
+import { SideNav, useNavState, whereAmI, type ViewGroup } from './components/SideNav.tsx';
 import { TeamColorProvider } from './components/TeamColor.tsx';
 import { useTray } from './state/tray.ts';
 import { nextTheme, setTheme, THEMES, useTheme } from './state/theme.ts';
@@ -38,14 +38,17 @@ import { monthDays, ym } from './months.ts';
 const VIEW_GROUPS: ViewGroup[] = [
   { title: 'Leave', views: [{ id: 'dashboard', label: 'Dashboard' }, { id: 'myleaves', label: 'My Leaves' }, { id: 'longleave', label: 'Long leave' }, { id: 'calendar', label: 'Calendar' }, { id: 'list', label: 'List' }, { id: 'capacity', label: 'Capacity' }] },
   { title: 'Projects', views: [{ id: 'overview', label: 'Overview' }, { id: 'projects', label: 'Projects' }, { id: 'people', label: 'People' }, { id: 'quarter', label: 'Quarter plan' }] },
-  { title: 'Releases', views: [{ id: 'release', label: 'Readiness' }, { id: 'bugs', label: 'Customer bugs' }] },
+  { title: 'Releases', views: [
+    { id: 'release', label: 'Readiness', subs: [{ id: 'releases', label: 'Releases' }, { id: 'capacity', label: 'Capacity' }, { id: 'bugs', label: 'Bugs' }] },
+    { id: 'bugs', label: 'Bug heatmap' },
+  ] },
   { title: 'Sprints', views: [{ id: 'sprint', label: 'Report by team' }, { id: 'sprintperson', label: 'Report by individual' }] },
   { title: 'Talent', views: [{ id: 'talent', label: 'Talent Grid' }] },
 ];
 
 /** native menu shortcuts (⌘0–⌘9) and the longer names some boards use there */
 const VIEW_KEYS: Partial<Record<View, string>> = { dashboard: '0', calendar: '1', list: '2', capacity: '3', projects: '4', people: '5', overview: '6', release: '7', talent: '8', longleave: '9' };
-const VIEW_MENU_LABEL: Partial<Record<View, string>> = { longleave: 'Long Leave', release: 'Release Readiness', quarter: 'Quarter Plan', bugs: 'Customer Bug Heatmap', sprint: 'Sprint Report by Team', sprintperson: 'Sprint Report by Individual' };
+const VIEW_MENU_LABEL: Partial<Record<View, string>> = { longleave: 'Long Leave', release: 'Release Readiness', quarter: 'Quarter Plan', bugs: 'Bug Heatmap', sprint: 'Sprint Report by Team', sprintperson: 'Sprint Report by Individual' };
 
 export default function App() {
   const ui = useUi();
@@ -65,6 +68,8 @@ export default function App() {
   const [offTrack, setOffTrack] = useState(0);
   const [dash, setDash] = useState<Dashboard | null>(null);
   const [mine, setMine] = useState<Dashboard | null>(null); // My Leaves: the key owner's own
+  const nav = useNavState();
+  const toggleNav = nav.toggle;
   const [sideCollapsed, setSideCollapsed] = useState(() => {
     try { return localStorage.getItem('sideCollapsed') === '1'; } catch { return false; }
   });
@@ -221,15 +226,21 @@ export default function App() {
         { id: 'export-xlsx', label: 'Export Excel…', key: 'E', enabled: configured },
       ] },
       { role: 'edit' },
-      // one menu per board category, between Edit and View
-      ...groups.map((g) => ({
-        title: g.title,
-        items: g.views.map((v) => ({ id: 'view:' + v.id, label: (VIEW_MENU_LABEL[v.id] ?? v.label) + (ui.view === v.id ? '  ✓' : ''), key: VIEW_KEYS[v.id], enabled: configured })),
-      })),
+      // every board in one menu, a heading per category (like the sidebar)
+      { title: 'Boards', items: groups.flatMap((g, gi) => [
+        ...(gi ? [{ separator: true }] : []),
+        { id: 'group:' + g.title, label: g.title, enabled: false },
+        ...g.views.flatMap((v) => [
+          { id: 'view:' + v.id, label: `  ${VIEW_MENU_LABEL[v.id] ?? v.label}${ui.view === v.id && !v.subs ? '  ✓' : ''}`, key: VIEW_KEYS[v.id], enabled: configured },
+          // a board's parts, one step further in (Release Readiness › Releases, Capacity, Bugs)
+          ...(v.subs ?? []).map((x) => ({ id: `view:${v.id}:${x.id}`, label: `      ${x.label}${ui.view === v.id && ui.relTab === x.id ? '  ✓' : ''}`, enabled: configured })),
+        ]),
+      ]) },
       { title: 'View', items: [
         { id: 'group:appearance', label: 'Appearance', enabled: false },
         ...THEMES.map((t) => ({ id: 'theme:' + t.id, label: `  ${t.label}${theme === t.id ? '  ✓' : ''}` })),
         { separator: true },
+        { id: 'toggle-nav', label: 'Toggle Board List', key: 'B', enabled: configured },
         { id: 'toggle-filters', label: 'Toggle Filters', key: 'b', enabled: configured },
         { id: 'resources', label: 'Resources', key: 'R' },
       ] },
@@ -245,7 +256,7 @@ export default function App() {
         ...(views.length ? [{ separator: true }, ...views.map((v) => ({ id: 'saved:' + v.name, label: v.name, enabled: configured }))] : []),
       ] },
     ]);
-  }, [views, status?.configured, status?.teams, status?.selected, theme, ui.view, groups]);
+  }, [views, status?.configured, status?.teams, status?.selected, theme, ui.view, ui.relTab, groups]);
 
   useEffect(() => {
     const off = tiny.menu.on((id: string) => {
@@ -256,13 +267,15 @@ export default function App() {
       else if (id === 'resources') setSheet((s) => (s === 'resources' ? '' : 'resources'));
       else if (id === 'save-view') void saveView();
       else if (id === 'toggle-filters') toggleSide();
+      else if (id === 'toggle-nav') toggleNav();
+      else if (id.startsWith('view:release:')) openRelTab(id.slice(13) as RelTab);
       else if (id.startsWith('view:')) setState({ view: id.slice(5) as View });
       else if (id.startsWith('theme:')) setTheme(id.slice(6) as 'system' | 'light' | 'dark');
       else if (id.startsWith('saved:')) openView(id.slice(6));
       else if (id.startsWith('team:')) void switchTeam(id.slice(5));
     });
     return () => { if (typeof off === 'function') off(); };
-  }, [syncNow, doExport, saveView, openView, toggleSide, switchTeam]);
+  }, [syncNow, doExport, saveView, openView, toggleSide, toggleNav, switchTeam]);
 
   useEffect(() => {
     const on = (e: Event) => setToast({ text: String((e as CustomEvent).detail) });
@@ -308,8 +321,14 @@ export default function App() {
             onColor={async (id, c) => { try { await api.setTeamColor(id, c); await refreshStatus(); } catch (e: any) { setToast({ text: String(e?.message ?? e) }); } }} />
           {status.demo && <span className="tag demo">demo data</span>}
         </div>
-        <ViewNav groups={groups} view={ui.view} onPick={(v) => setState({ view: v })}
-          badge={(id) => id === 'projects' && offTrack > 0 ? <span className="band red tab-count" title="Projects off track">{offTrack}</span> : null} />
+        {(() => {
+          const at = whereAmI(groups, ui.view, ui.view === 'release' ? ui.relTab : undefined);
+          return (
+            <div className="where">
+              {at && <span className="where-t"><span className="muted">{at.group} ›</span> <b>{at.label}</b></span>}
+            </div>
+          );
+        })()}
         <span className={'sync-state small' + (status.lastError || status.jira.errors.length ? ' warn-text' : ' muted')} title={sync.lines.join('\n')}>
           {sync.label}
         </span>
@@ -341,6 +360,9 @@ export default function App() {
       )}
 
       <div className="body">
+        <SideNav groups={groups} view={ui.view} sub={ui.view === 'release' ? ui.relTab : undefined} nav={nav} keys={VIEW_KEYS}
+          onPick={(v, sub) => (v === 'release' && sub ? openRelTab(sub as RelTab) : setState({ view: v }))}
+          badge={(id) => id === 'projects' && offTrack > 0 ? <span className="band red tab-count" title="Projects off track">{offTrack}</span> : null} />
         <div className="content">
           {ui.view !== 'dashboard' && ui.view !== 'myleaves' && ui.view !== 'longleave' && ui.view !== 'projects' && ui.view !== 'people' && ui.view !== 'overview' && ui.view !== 'release' && ui.view !== 'talent' && ui.view !== 'quarter' && ui.view !== 'bugs' && ui.view !== 'sprint' && ui.view !== 'sprintperson' && <SummaryCards s={summary} range={fmtRange(f.from, f.to)}
             rangeSlot={(ui.view === 'list' || ui.view === 'capacity') && lookups ? (

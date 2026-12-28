@@ -7,6 +7,7 @@
 // EDR (Agents_… sprints): EDR.
 // backend/sprintReport.ts does the fetching; everything here is testable.
 
+import { otSummary, type OtSource, type OtSummary, type PersonOvertime, type QuarterOvertime } from './overtime.ts';
 import { addDays, isDate } from './dates.ts';
 import { leaveDates, windowDays, type DayFn } from './projectHealth.ts';
 
@@ -18,9 +19,9 @@ export const SPRINT_NOT_FOUND = 'Sprint not found in Sprint Mapping page. Please
 export const SPRINT_PROMPT = 'Please enter the sprint name from the list above.';
 
 /** the page holds one table per team; a sprint belongs to the team whose name pattern it matches */
-export type TeamId = 'soc' | 'dp' | 'abrd' | 'fleet' | 'edr' | 'any';
+export type TeamId = 'soc' | 'dp' | 'abrd' | 'fleet' | 'edr' | 'plug' | 'any';
 /** a scope id is unique within its team only (LP and LPSM mean different filters for SOC Workflow and ABRD) */
-export type ScopeId = 'LP' | 'LPSM' | 'AAHC' | 'DP' | 'SS' | 'COM' | 'EDR';
+export type ScopeId = 'LP' | 'LPSM' | 'AAHC' | 'DP' | 'SS' | 'COM' | 'EDR' | 'PLUG';
 export interface Scope {
   id: ScopeId; project: string;
   /** used verbatim in every per-scope query: never change the project or component conditions */
@@ -39,6 +40,8 @@ export interface Team {
    *  Its sprint n is merged into the team's sprint n (one sprint, two Jira ids); when the page doesn't list
    *  the series, its sprints are read from `board` in Jira. Same [q, yy, n] parts order as `sprint`. */
   also?: { sprint: RegExp; board: number };
+  /** the team's own Jira board: when the mapping page lists none of its sprints, they are read from here */
+  board?: number;
 }
 
 export const LP_COMPONENTS = ['Web Configuration', 'UX Analytics', 'Alert & Incidents', 'SOAR Integration', 'UEBA Integration'];
@@ -91,6 +94,15 @@ export const TEAMS: Team[] = [
     // the LogAgent board (1490) plans EDR work too, for most of the team
     also: { sprint: /^LogAgent_Q([1-4])_(\d{2})_Sprint(\d+)$/, board: 1490 },
   },
+  {
+    // PLUG (Plugins): sprints are named DI_… on board 304 and are not on the mapping page (read from the
+    // board while the page has no PLUG table); its work is the whole PLUG project (every component)
+    id: 'plug', label: 'PLUG',
+    sprint: /^DI_Q([1-4])_(\d{2})Sprint(\d+)$/, parts: (m) => [+m[1], m[2], +m[3]],
+    name: (q, yy, n) => `DI_Q${q}_${yy}Sprint${n}`,
+    scopes: [{ id: 'PLUG', project: 'PLUG', components: null, jql: 'project = PLUG' }],
+    board: 304,
+  },
 ];
 /** the person lookup's pseudo team: any sprint, any project (each ticket's scope is its project) */
 export const ANY_TEAM: Team = { id: 'any', label: 'Any team', sprint: /(?!)/, parts: () => [0, '', 0], name: () => '', scopes: [] };
@@ -119,10 +131,11 @@ export const sprintIdsOf = (s: SprintRow) => s.ids ?? [s.id];
 /** the JQL sprint clause for a row: `sprint = 1` or `sprint in (1, 2)` */
 export const sprintClause = (s: SprintRow) => { const ids = sprintIdsOf(s); return ids.length > 1 ? `sprint in (${ids.join(', ')})` : `sprint = ${ids[0]}`; };
 
-/** a team's second-series sprints read from its Jira board → mapping rows (names that match the
- *  series and carry both dates; Jira's timestamps cut to the day) */
-export function boardSprintRows(t: TeamId, list: { id: string; name: string; start: string | null; end: string | null }[]): SprintRow[] {
-  const re = team(t).also?.sprint;
+/** a team's sprints read from a Jira board → mapping rows (names that match the series and carry both
+ *  dates; Jira's timestamps cut to the day). `series`: 'also' = the second series (default), 'main' = the
+ *  team's own sprints (a team with no table on the page). */
+export function boardSprintRows(t: TeamId, list: { id: string; name: string; start: string | null; end: string | null }[], series: 'also' | 'main' = 'also'): SprintRow[] {
+  const re = series === 'main' ? team(t).sprint : team(t).also?.sprint;
   if (!re) return [];
   return list.filter((s) => re.test(s.name) && /^\d{1,9}$/.test(s.id) && isDate(s.start?.slice(0, 10) ?? '') && isDate(s.end?.slice(0, 10) ?? ''))
     .map((s) => ({ name: s.name, id: s.id, start: s.start!.slice(0, 10), end: s.end!.slice(0, 10), team: t }));
@@ -429,6 +442,10 @@ export interface TicketLoad {
   container: boolean;
   /** Jira due date (null: not set) */
   due: string | null;
+  /** the individual report only: the team(s) whose sprint holds the ticket, from the mapping page ('' = none listed) */
+  team?: string;
+  /** the individual report only: that team sprint, "Team · Sprint name" ('' = not on the mapping page) */
+  teamSprint?: string;
 }
 export interface PersonLoad {
   name: string;
@@ -456,6 +473,8 @@ export interface PersonLoad {
   health: Health;
   /** their tickets by project: done / in progress / open */
   byProject: ProjectCounts[];
+  /** their work in other teams' sprints over the same dates (someone on two teams); their capacity is shared with it */
+  otherTeams: OtherTeamWork[];
 }
 export type HealthStatus = 'on-track' | 'at-risk' | 'off-track' | 'not-started' | 'closed';
 export interface Health { status: HealthStatus; label: string; reason: string }
@@ -477,12 +496,22 @@ export interface CapacitySummary {
   /** in-scope tickets with no estimate (their burn can't count) */
   unestimated: number;
 }
+/** a person's tickets in another team's sprint that overlaps this one (in that team's scope) */
+export interface OtherTeamWork {
+  team: string; sprint: string; start: string; end: string;
+  tickets: number; committed: number; done: number; remaining: number;
+  byProject: ProjectCounts[];
+}
+/** a ticket from another team's sprint, with that sprint's mapping row */
+export interface OtherTeamIssue { issue: SprintIssue; sprint: SprintRow }
 export interface CapacityCtx {
   /** a Jira assignee → a BambooHR person (id null: not linked) and the display name to show */
   resolve: (a: Assignee) => { id: string | null; name: string };
   day: DayFn;
   /** focused share of a working day (default SPRINT_FOCUS) */
   focus?: number;
+  /** the same people's tickets in other teams' overlapping sprints (counted in no total here: shown per person) */
+  others?: OtherTeamIssue[];
 }
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
@@ -573,6 +602,26 @@ export function capacitySummary(issues: SprintIssue[], sprint: SprintRow, today:
     e.issues.push(i);
     by.set(id, e);
   }
+  // their tickets in other teams' sprints, by the same person key; only what that team's report counts (its scope)
+  const otherBy = new Map<string, OtherTeamIssue[]>();
+  for (const o of ctx.others ?? []) {
+    if (!o.issue.assignee || o.sprint.team === sprint.team || !scopeOf(o.issue, o.sprint.team)) continue;
+    const who = ctx.resolve(o.issue.assignee);
+    const id = who.id ?? 'jira:' + o.issue.assignee.accountId;
+    if (!by.has(id)) continue;
+    otherBy.set(id, [...(otherBy.get(id) ?? []), o]);
+  }
+  const otherTeamsOf = (id: string): OtherTeamWork[] => {
+    const per = new Map<string, OtherTeamIssue[]>();
+    for (const o of otherBy.get(id) ?? []) per.set(o.sprint.name, [...(per.get(o.sprint.name) ?? []), o]);
+    return [...per.values()].map((os) => {
+      const row = os[0].sprint;
+      let committed = 0, done = 0, remaining = 0;
+      for (const o of os) { const w = work(o.issue); committed += w.committed; done += w.done; remaining += w.remaining; }
+      return { team: team(row.team).label, sprint: row.name, start: row.start, end: row.end, tickets: os.length,
+        committed: r2(committed), done: r2(done), remaining: r2(remaining), byProject: projectCounts(os.map((o) => o.issue)) };
+    }).sort((a, b) => b.committed - a.committed || a.team.localeCompare(b.team));
+  };
   const people: PersonLoad[] = [...by.entries()].map(([id, e]) => {
     const wd0 = windowDays(id, sprint.start, sprint.end, ctx.day);
     const wd = { ...wd0, available: wd0.available * F };
@@ -591,7 +640,7 @@ export function capacitySummary(issues: SprintIssue[], sprint: SprintRow, today:
     const availableLeft = today > sprint.end ? 0 : windowDays(id, from, sprint.end, ctx.day).available * F;
     const health = sprintHealth({ done, committed, remaining, available: wd.available, elapsed, availableLeft }, sprint, today);
     return {
-      availableLeft: r2(availableLeft), capacityLeft: r2(wd.available - done), health, byProject: projectCounts(items),
+      availableLeft: r2(availableLeft), capacityLeft: r2(wd.available - done), health, byProject: projectCounts(items), otherTeams: otherTeamsOf(id),
       name: e.name, items, matched: e.matched, tickets: e.issues.length,
       working: wd.working, leave: wd.unavailable, leaveDates: e.matched ? leaveDates(id, sprint.start, sprint.end, ctx.day) : [], present: r2(wd0.available), available: r2(wd.available), elapsed: r2(elapsed),
       committed: r2(committed), done: r2(done), remaining: r2(remaining), logged: r2(logged),
@@ -798,7 +847,22 @@ export interface SprintBurn {
   carried: number;
   burnedPct: number | null; committedPct: number | null; tickets: number;
 }
-export interface SprintHistory { sprints: { name: string; label: string; start: string; end: string }[]; people: Record<string, SprintBurn[]> }
+export interface SprintHistory {
+  sprints: { name: string; label: string; start: string; end: string }[]; people: Record<string, SprintBurn[]>;
+  /** HR's overtime per person, one summary per sprint in `sprints` order (absent: OT not read) */
+  overtime?: HistoryOvertime;
+}
+export interface HistoryOvertime { people: Record<string, OtSummary[]>; links: OtSource['links']; error: string | null }
+
+/** each history person's overtime per sprint, matched by their Jira account id (names never leave this) */
+export function historyOvertime(h: SprintHistory, accountOf: Map<string, string>, src: OtSource): HistoryOvertime {
+  const people: Record<string, OtSummary[]> = {};
+  for (const name of Object.keys(h.people)) {
+    const acc = accountOf.get(name);
+    if (acc) people[name] = h.sprints.map((s) => otSummary(src.entries, acc, s.start, s.end));
+  }
+  return { people, links: src.links, error: src.error };
+}
 
 /** the sprints a history covers: the team's, started by today, up to the chosen one, last `max` */
 export function historySprints(rows: SprintRow[], chosen: SprintRow, today: string, max = 7): SprintRow[] {
@@ -914,6 +978,8 @@ export interface PersonSprintDetail {
   history: SprintHistory;
   /** the quarter so far, sprint 1 to the current one (null: no sprint this quarter) */
   quarter: PersonQuarter | null;
+  /** overtime logged in HR's Confluence records, in the current sprint (null: OT not read) */
+  overtime: PersonOvertime | null;
   asOf: string;
   warnings: string[];
 }
@@ -949,26 +1015,47 @@ export function personPeriods(refs: SprintRef[], pageRows: SprintRow[], today: s
   return out;
 }
 
+export type TicketTeam = { team: string; teamSprint: string };
+/** a ticket's team sprint in a sprint period: the mapping page's row(s) for the period's sprint ids the ticket is in */
+export function ticketTeams(pageRows: SprintRow[]): (sprintIds: string[], period: SprintRow) => TicketTeam {
+  const byId = new Map<string, SprintRow>();
+  for (const r of pageRows) for (const id of sprintIdsOf(r)) byId.set(id, r);
+  return (sprintIds, period) => {
+    const here = new Set(sprintIdsOf(period));
+    const rows = [...new Set(sprintIds.filter((id) => here.has(id)).map((id) => byId.get(id)).filter((x): x is SprintRow => !!x))];
+    return {
+      team: [...new Set(rows.map((r) => team(r.team).label))].join(', '),
+      teamSprint: rows.map((r) => `${team(r.team).label} · ${r.name}`).join(' + '),
+    };
+  };
+}
+
 /** one person's sprint details: `issues` are theirs (any project), each with its Sprint field */
-export function personSprint(issues: PersonIssue[], pageRows: SprintRow[], today: string, ctx: CapacityCtx, fallbackName: string, leave: { rows: LeaveDay[]; matched: boolean } = { rows: [], matched: false }): PersonSprintDetail {
+/** `ot`: the person's overtime records (their Atlassian account id + what was read); absent = not read */
+export interface PersonOt { person: string; source: OtSource }
+export function personSprint(issues: PersonIssue[], pageRows: SprintRow[], today: string, ctx: CapacityCtx, fallbackName: string, leave: { rows: LeaveDay[]; matched: boolean } = { rows: [], matched: false }, ot?: PersonOt): PersonSprintDetail {
   const F = ctx.focus ?? SPRINT_FOCUS;
   const periods = personPeriods(issues.flatMap((i) => i.sprintRefs), pageRows, today);
   const current = periods.find((p) => p.start <= today && today <= p.end) ?? periods[periods.length - 1] ?? null;
   const name = issues.find((i) => i.assignee) ? ctx.resolve(issues.find((i) => i.assignee)!.assignee!).name : fallbackName;
   const warnings: string[] = [];
-  if (!current) return { name, sprint: null, teams: [], load: null, focus: F, days: null, midSprint: false, history: { sprints: [], people: {} }, quarter: null, asOf: today, warnings };
+  if (!current) return { name, sprint: null, teams: [], load: null, focus: F, days: null, midSprint: false, history: { sprints: [], people: {} }, quarter: null, overtime: null, asOf: today, warnings };
   const ids = new Set(sprintIdsOf(current));
   const inCurrent = issues.filter((i) => i.sprintIds.some((id) => ids.has(id)));
   const cap = capacitySummary(inCurrent, current, today, ctx);
   const teams = [...new Set(pageRows.filter((r) => sprintIdsOf(r).some((id) => ids.has(id))).map((r) => team(r.team).label))];
+  const teamOf = ticketTeams(pageRows);
+  const sprintIdsByKey = new Map(inCurrent.map((i) => [i.key, i.sprintIds]));
+  for (const p of cap.people) for (const it of p.items) Object.assign(it, teamOf(sprintIdsByKey.get(it.key) ?? [], current));
   const upTo = periods.filter((p) => p.start <= current.start).slice(-7);
   const history = sprintHistory(issues, upTo, today, ctx);
   if (cap.people.length > 1) warnings.push('More than one assignee matched; showing the first.');
   const shown = cap.people[0]?.name ?? name;
-  const quarter = personQuarter(issues, periods.filter((p) => p.start <= current.start), current, today, ctx, shown, leave);
+  const quarter = personQuarter(issues, periods.filter((p) => p.start <= current.start), current, today, ctx, shown, leave, teamOf, ot);
+  const overtime = ot ? { sprint: otSummary(ot.source.entries, ot.person, current.start, current.end), links: ot.source.links, error: ot.source.error } : null;
   return {
     name: shown, sprint: current, teams, load: cap.people[0] ?? null, focus: F,
-    days: sprintDays(current, today), midSprint: isMidSprint(current, today), history, quarter, asOf: today, warnings,
+    days: sprintDays(current, today), midSprint: isMidSprint(current, today), history, quarter, overtime, asOf: today, warnings,
   };
 }
 
@@ -1003,6 +1090,8 @@ export interface QuarterSprint extends SprintBurn {
   items: SprintTicket[];
   /** of those, moved in from an earlier sprint / moved on to a later one */
   movedIn: number; movedOut: number;
+  /** overtime dated inside the sprint (null: OT not read) */
+  ot: OtSummary | null;
 }
 export interface SprintTicket {
   key: string; project: string; summary: string; type: string; status: string; cat: Cat; priority: string | null;
@@ -1015,6 +1104,10 @@ export interface SprintTicket {
   path: { label: string; name: string; start: string | null; here: boolean }[];
   /** the sprint before / after this one in its path (null: none) — it was moved in from / out to it */
   movedFrom: string | null; movedTo: string | null;
+  /** the team(s) whose sprint holds the ticket here, from the mapping page ('' = none listed) */
+  team: string;
+  /** that team sprint, "Team · Sprint name" ('' = not on the mapping page) */
+  teamSprint: string;
 }
 export interface QuarterTicket {
   key: string; project: string; summary: string; type: string; status: string; cat: Cat;
@@ -1034,6 +1127,8 @@ export interface PersonQuarter {
   projects: QuarterProject[];
   impact: Record<ImpactKind, QuarterTicket[]>;
   leave: PersonLeave;
+  /** overtime over the quarter's sprints (null: OT not read) */
+  overtime: QuarterOvertime | null;
   /** factual planning / tracking signals to talk through (never a rating) */
   prompts: string[];
 }
@@ -1067,7 +1162,8 @@ export function personLeave(rows: LeaveDay[], quarter: { from: string; to: strin
   };
 }
 
-export function personQuarter(issues: PersonIssue[], periods: SprintRow[], current: SprintRow, today: string, ctx: CapacityCtx, name: string, leave: { rows: LeaveDay[]; matched: boolean }): PersonQuarter {
+export function personQuarter(issues: PersonIssue[], periods: SprintRow[], current: SprintRow, today: string, ctx: CapacityCtx, name: string, leave: { rows: LeaveDay[]; matched: boolean },
+  teamOf: (sprintIds: string[], period: SprintRow) => TicketTeam = () => ({ team: '', teamSprint: '' }), ot?: PersonOt): PersonQuarter {
   const q = quarterRange(today);
   const hist = sprintHistory(issues, periods, today, ctx);
   const burns = hist.people[name] ?? Object.values(hist.people)[0] ?? [];
@@ -1104,6 +1200,7 @@ export function personQuarter(issues: PersonIssue[], periods: SprintRow[], curre
         burned: r2(current ? (i.cat === 'done' ? orig : Math.max(0, orig - rem)) : doneHere ? orig : 0),
         carried: !current && !doneHere, resolved: i.resolved,
         path, movedFrom: at > 0 ? path[at - 1].label : null, movedTo: at >= 0 && at < path.length - 1 ? path[at + 1].label : null,
+        ...teamOf(i.sprintIds, row),
       };
     }).sort((a, b) => b.burned - a.burned || (a.cat === 'done' ? 0 : 1) - (b.cat === 'done' ? 0 : 1) || a.key.localeCompare(b.key, undefined, { numeric: true }));
   };
@@ -1113,7 +1210,8 @@ export function personQuarter(issues: PersonIssue[], periods: SprintRow[], curre
     const lds = leave.rows.filter((r) => r.day >= b.start && r.day <= b.end).map((r) => ({ day: r.day, out: r.out, status: r.status })).sort((a, z) => a.day.localeCompare(z.day));
     return { ...b, notBurned: r2(Math.max(0, b.capacity - b.burned)), leave: leaveIn(b), leaveDays: lds,
       leaveRequested: r2(lds.filter((r) => r.status === 'requested').reduce((a, r) => a + r.out, 0)), ids: row ? sprintIdsOf(row) : [], items,
-      movedIn: items.filter((t) => t.movedFrom).length, movedOut: items.filter((t) => t.movedTo).length };
+      movedIn: items.filter((t) => t.movedFrom).length, movedOut: items.filter((t) => t.movedTo).length,
+      ot: ot ? otSummary(ot.source.entries, ot.person, b.start, b.end) : null };
   });
   const add = (f: (s: QuarterSprint) => number) => r2(sprints.reduce((a, s) => a + f(s), 0));
   const totals = {
@@ -1178,5 +1276,20 @@ export function personQuarter(issues: PersonIssue[], periods: SprintRow[], curre
   if (lv.pending.days) prompts.push(`${lv.pending.days} d of leave awaiting approval this quarter${lv.sprint.requested ? ` (${lv.sprint.requested} d in the current sprint)` : ''}.`);
   if (!leave.matched) prompts.push('Not linked to a BambooHR person: leave is unknown, so capacity assumes every weekday is worked.');
 
-  return { from: q.from, to: q.to, sprints, totals, work, projects: projectList, impact, leave: lv, prompts };
+  // overtime: the sprints' rows add up to `total`; OT dated in the quarter outside every sprint is shown apart
+  let overtime: QuarterOvertime | null = null;
+  if (ot) {
+    const inSprint = (d: string) => sprints.some((s) => d >= s.start && d <= s.end);
+    const own = ot.source.entries.filter((e) => e.person === ot.person);
+    const span = { from: sprints[0]?.start ?? q.from, to: sprints[sprints.length - 1]?.end ?? q.to };
+    overtime = {
+      total: otSummary(own.filter((e) => inSprint(e.date)), ot.person, span.from, span.to),
+      outside: otSummary(own.filter((e) => !inSprint(e.date)), ot.person, q.from, q.to),
+      links: ot.source.links, error: ot.source.error,
+    };
+    const heavy = sprints.filter((s) => s.ot && s.ot.hours >= 20);
+    if (heavy.length) prompts.push(`${heavy.map((s) => `${s.label} (${s.ot!.hours} h)`).join(', ')}: 20 h or more of overtime. Worth checking whether the sprint's commitment or unplanned work drove it.`);
+  }
+
+  return { from: q.from, to: q.to, sprints, totals, work, projects: projectList, impact, leave: lv, overtime, prompts };
 }

@@ -19,6 +19,7 @@ import { assigneesFor, type AssigneeRow } from '../burnGroups.ts';
 import { autoLayout, LAYOUT_RESET_EVENT } from '../state/layout.ts';
 import { byProduct, currentSprint, projectOf, releaseJiraLink, isPlugin, isShipped, pluginName, monthTotals, monthWindow, parseSchedule, releasesBetween, statusByProduct, statusTone, upcoming, type ScheduleRow, type UpcomingRow, type Which } from '../releaseSchedule.ts';
 import type { SprintInfo } from '../types.ts';
+import { useUi, type RelTab } from '../state/filters.ts';
 
 /** month choices: two-month pairs, all three, or one month */
 type View = 'both' | 'recent' | 'all' | Which;
@@ -53,14 +54,13 @@ const dayName = (d: string) => (/^\d{4}-\d{2}-\d{2}$/.test(d) ? dayFmt.format(ne
 const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 const PRODUCT_KEY = 'leave-radar.schedule.product';
 const SCHEDULE_LAYOUT_ID = 'release.schedule';
-/** the dashboard's tabs; each has its own widget grid (and saved layout) */
-type RsTab = 'releases' | 'capacity' | 'bugs';
+/** the dashboard's parts, picked in the sidebar (Readiness › Releases, Capacity, Bugs); each has its own widget grid (and saved layout) */
+type RsTab = RelTab;
 const RS_TABS: { id: RsTab; label: string; tip: string }[] = [
   { id: 'releases', label: 'Releases', tip: 'The release schedule: months, this sprint, plugins and every product' },
   { id: 'capacity', label: 'Capacity', tip: 'Release capacity burned this quarter: in total, per product and per team' },
   { id: 'bugs', label: 'Bugs', tip: 'This quarter’s bugs: customer-reported, Snyk and internal' },
 ];
-const TAB_KEY = 'leave-radar.release.tab';
 const tabLayoutId = (t: RsTab) => `${SCHEDULE_LAYOUT_ID}.${t}`;
 /** this board's widget order and sizes back to default, on every tab (other boards keep theirs) */
 function resetScheduleLayout() {
@@ -773,6 +773,94 @@ function teamReleases(t: RelTeamBurn, project: string | null) {
 }
 
 /** the quarter's release capacity per team: each team's share of what was burned */
+/** one release's total capacity burn: burned against its estimate, what's left before its due date, and who burned it */
+const RELEASE_PICK_KEY = 'leave-radar.release.burnpick';
+const calDays = (from: string, to: string) => Math.round((Date.parse(to + 'T00:00:00Z') - Date.parse(from + 'T00:00:00Z')) / 864e5);
+/** weekdays from `from` to `to`, both included (0 when `to` is before `from`) */
+const weekdaysBetween = (from: string, to: string) => {
+  let n = 0;
+  for (let t = Date.parse(from + 'T00:00:00Z'), end = Date.parse(to + 'T00:00:00Z'); t <= end; t += 864e5) { const w = new Date(t).getUTCDay(); if (w !== 0 && w !== 6) n++; }
+  return n;
+};
+function ReleaseBurnWidget({ burn, err, site, project, today }: { burn: RelBurn | null; err: string; site: string | null; project: string | null; today: string }) {
+  const [picked, setPicked] = useState<string>(() => { try { return localStorage.getItem(RELEASE_PICK_KEY) ?? ''; } catch { return ''; } });
+  const pick = (k: string) => { setPicked(k); try { localStorage.setItem(RELEASE_PICK_KEY, k); } catch { /* not remembered */ } };
+  const title = 'Release burn-out';
+  if (err) return <W title={title} className="rs-burn"><div className="w-empty">Couldn’t load release capacity from Jira. <span className="muted small">{err}</span></div></W>;
+  if (!burn) return <W title={title} className="rs-burn">{burnSkel}</W>;
+  const rows = project ? burn.rows.filter((r) => r.project === project) : burn.rows;
+  if (!rows.length) return <W title={title} className="rs-burn"><div className="w-empty">No release epic this quarter{project ? ` in ${project}` : ''}.</div></W>;
+  // the picked release; else the next open one by due date; else the first open; else the first
+  const open = rows.filter((r) => r.cat !== 'done');
+  const next = [...open].filter((r) => r.dueDate && r.dueDate >= today).sort((a, b) => a.dueDate!.localeCompare(b.dueDate!))[0];
+  const r = rows.find((x) => x.key === picked) ?? next ?? open[0] ?? rows[0];
+  const url = site ? `https://${site}/browse/${r.key}` : '';
+  const openUrl = (e: React.MouseEvent) => { e.preventDefault(); e.stopPropagation(); if (url) void tiny.app.shell.open(url).catch(() => {}); };
+  const due = r.dueDate;
+  const daysTo = due ? calDays(today, due) : null;
+  const workDaysLeft = due && r.cat !== 'done' ? weekdaysBetween(today, due) : null;
+  const dueText = due ? `due ${dayName(due)} (${away(daysTo!)})` : 'no due date';
+  const late = r.cat !== 'done' && daysTo !== null && daysTo < 0;
+  // who burned it: per team and per person, from the same Jira tasks
+  const byTeam = (burn.teams ?? []).flatMap((t) => t.releases.filter((x) => x.key === r.key).map((x) => ({ name: t.team, ...x }))).sort((a, b) => b.burnedD - a.burnedD);
+  const byPerson = (burn.assignees ?? []).flatMap((a) => a.releases.filter((x) => x.key === r.key).map((x) => ({ name: a.name, team: a.team, ...x }))).sort((a, b) => b.burnedD - a.burnedD);
+  const people = byPerson.filter((p) => p.name !== 'No assignee').length;
+  const products = [...new Set(rows.map((x) => x.product))];
+  const picker = (
+    <div className="row wrap rs-cb-controls" data-nocopy>
+      <span className="small muted">Release</span>
+      <Select<string> value={r.key} onChange={pick} title="Which release to show" minWidth={260}
+        options={rows.map((x) => ({ value: x.key, label: <span>{x.key} <span className="muted small">{x.summary}</span>{x.cat === 'done' ? <span className="muted small"> · done</span> : null}</span>, group: products.length > 1 ? x.product : undefined }))} />
+    </div>
+  );
+  const share = (d: number) => (r.burnedD > 0 ? `${Math.round((d / r.burnedD) * 100)}%` : '—');
+  const tile = (label: string, value: React.ReactNode, note?: React.ReactNode, warn = false) => (
+    <div className={'rs-rb-tile' + (warn ? ' warn' : '')} data-copy-line><span className="muted small">{label}</span><b>{value}</b>{note && <span className="muted small">{note}</span>}</div>
+  );
+  const table = (head: string, list: { name: string; key: string; tasks: number; done: number; burnedD: number; estimateD: number; remainingD: number; burnPct: number | null; team?: string }[]) => !list.length ? null : (
+    <table className="list sub rs-table rs-rb-table">
+      <thead><tr><th>{head}</th><th className="num">Tasks</th><th className="num" title={BURN_TIP}>Burned</th><th className="num">Share</th><th className="num">Estimate</th><th className="num">Remaining</th><th>% of estimate</th></tr></thead>
+      <tbody>{list.map((x) => (
+        <tr key={x.name} data-copy-line>
+          <td>{x.name}{x.team ? <span className="muted small"> · {x.team}</span> : null}</td>
+          <td className="num">{x.done}/{x.tasks}</td><td className="num"><b>{n1(x.burnedD)} d</b></td><td className="num muted">{share(x.burnedD)}</td>
+          <td className="num">{n1(x.estimateD)} d</td><td className="num">{n1(x.remainingD)} d</td><td>{burnBar(x.burnPct)}</td>
+        </tr>
+      ))}</tbody>
+    </table>
+  );
+  return (
+    <W title={title} range={`${r.product} · ${quarterName(burn.quarter.from)}`} className="rs-burn rs-relburn"
+      hero={<>
+        <div className="rs-hero-name" title={`${r.key} ${r.summary}`} data-copy-line>{url ? <a href={url} className="jira-link" onClick={openUrl}>{r.key}</a> : r.key} {r.summary}</div>
+        <div className="rs-hero-n" data-copy-line>{n1(r.burnedD)}<small> of {n1(r.estimateD)} d burned</small></div>
+        <div className={'small' + (late ? ' warn-text' : ' muted')} data-copy-line>{n1(r.remainingD)} d left · {r.done}/{r.tasks} tasks done · {dueText}</div>
+        {burnBar(r.burnPct)}
+      </>}
+      extra={picker}>
+      <div className="rs-rb-head" data-copy-line>
+        {url ? <a href={url} className="jira-link" onClick={openUrl} title={`Open ${r.key} in Jira`}>{r.key}</a> : r.key} <b>{r.summary}</b> {statusPill(r.status)}
+      </div>
+      <div className="rs-rb-tiles">
+        {tile('Burned', `${n1(r.burnedD)} d`, r.burnPct !== null ? `${r.burnPct}% of the estimate` : 'no estimate', (r.burnPct ?? 0) > 100)}
+        {tile('Estimate', `${n1(r.estimateD)} d`, `${n1(r.estimateH)} h`)}
+        {tile('Remaining', `${n1(r.remainingD)} d`, workDaysLeft !== null ? `${workDaysLeft} working day${workDaysLeft === 1 ? '' : 's'} to the due date` : undefined, late || (workDaysLeft !== null && people > 0 && r.remainingD > workDaysLeft * people))}
+        {tile('Time logged', `${n1(r.loggedD)} d`, `${n1(r.loggedH)} h in Jira`)}
+        {tile('Tasks', `${r.done}/${r.tasks}`, `${r.tasks - r.done} still open`)}
+        {tile('Due', due ? dayName(due) : '—', due ? away(daysTo!) : 'set a due date on the epic', late)}
+      </div>
+      {burnBar(r.burnPct)}
+      {late && <p className="small warn-text">Past its due date with {n1(r.remainingD)} d of estimate still open.</p>}
+      {!late && workDaysLeft !== null && people > 0 && r.remainingD > workDaysLeft * people && (
+        <p className="small warn-text">{n1(r.remainingD)} d left is more than its {people} assignee{people === 1 ? '' : 's'} can do in {workDaysLeft} working day{workDaysLeft === 1 ? '' : 's'} (full days, leave not taken off).</p>
+      )}
+      {table('Team', byTeam)}
+      {table('Person', byPerson)}
+      <p className="muted small">Burned: {BURN_TIP.charAt(0).toLowerCase() + BURN_TIP.slice(1)}. The release epic’s tasks and sub-tasks, from Jira.</p>
+    </W>
+  );
+}
+
 function TeamBurnTotalWidget({ burn, err, project }: { burn: RelBurn | null; err: string; project: string | null }) {
   const [sort, onSort] = useTableSort('teams');
   const [by, setBy] = useBurnBy();
@@ -1026,8 +1114,7 @@ export function ReleaseSchedule({ version = 0 }: { version?: number }) {
   const [view, setViewState] = useState<View>(() => { try { const v = localStorage.getItem(VIEW_KEY); return v && v in VIEW_MONTHS ? v as View : 'both'; } catch { return 'both'; } });
   const setView = (v: View) => { setViewState(v); try { localStorage.setItem(VIEW_KEY, v); } catch { /* not remembered */ } };
   // one product ('' = all), remembered per viewer
-  const [tab, setTabState] = useState<RsTab>(() => { try { const t = localStorage.getItem(TAB_KEY); return RS_TABS.some((x) => x.id === t) ? t as RsTab : 'releases'; } catch { return 'releases'; } });
-  const setTab = (t: RsTab) => { setTabState(t); try { localStorage.setItem(TAB_KEY, t); } catch { /* not remembered */ } };
+  const tab = useUi().relTab;
   const [prod, setProdState] = useState<string>(() => { try { return localStorage.getItem(PRODUCT_KEY) ?? ''; } catch { return ''; } });
   const setProd = (v: string) => { setProdState(v); try { localStorage.setItem(PRODUCT_KEY, v); } catch { /* not remembered */ } };
   const seq = useRef(0);
@@ -1095,32 +1182,6 @@ export function ReleaseSchedule({ version = 0 }: { version?: number }) {
   const pluginRows = inView.filter((r) => isPlugin(r.product));
   const groups = byProduct(inView.filter((r) => !isPlugin(r.product)));
 
-  // one control row, like the other boards: filters left; layout, freshness, Copy and Refresh right
-  const bar = (
-    <div className="row wrap rel-bar rs-head" data-nocopy>
-      <span className="small muted">Schedule for</span>
-      <Select<string> className="rs-product" value={prod} onChange={setProd} title="Show one product's releases" minWidth={220}
-        options={[{ value: '', label: <b>All products</b> }, ...(products.some(isPlugin) || prod === PLUGINS ? [{ value: PLUGINS, label: <b>All plugins</b> }] : []), ...products.map((p) => ({ value: p, label: p, group: 'Products' }))]} />
-      <span className="small muted">in</span>
-      <Select<View> value={view} onChange={setView} title="Which months the schedule shows"
-        options={[
-          { value: 'both', label: <span>This &amp; next month <span className="muted small">{monthName(win.this)} – {monthName(win.next)}</span></span> },
-          { value: 'recent', label: <span>Last &amp; this month <span className="muted small">{monthName(win.last)} – {monthName(win.this)}</span></span> },
-          { value: 'all', label: <span>Last, this &amp; next month <span className="muted small">{monthName(win.last)} – {monthName(win.next)}</span></span> },
-          ...(['last', 'this', 'next'] as Which[]).map((w) => ({ value: w as View, label: <span>{MONTH_TITLE[w]} only <span className="muted small">{monthName(win[w])}</span></span>, group: 'One month' })),
-        ]} />
-      <div className="spacer" />
-      {data && <>
-        <button type="button" className="auto-layout" onClick={autoLayout} title="Arrange the widgets to fill this window">Auto layout</button>
-        <button type="button" className="link small" onClick={resetScheduleLayout} title="Put the widgets back in their default order and sizes">Reset layout</button>
-        <CopyButton className="rs-bar-copy" title="Copy the release schedule as a bullet list" />
-      </>}
-      <button type="button" className="rs-bar-refresh" onClick={() => { void load(); void loadBurn(); void loadBugs(); }} disabled={loading} title="Read the schedule, capacity and bugs again from Confluence and Jira">{loading ? 'Refreshing…' : '⟳ Refresh'}</button>
-    </div>
-  );
-
-  if (noJira) return <section className="rs">{bar}<div className="empty">Connect Jira in Settings: the release schedule is read from Confluence with the same Atlassian account.</div></section>;
-
   // one clause per month in view: last month looks back, this month is mixed, next month looks ahead
   const clause = (t: typeof totals[number]) => t.which === 'last'
     ? `${plural(t.releases, 'release')} ${t.releases === 1 ? 'was' : 'were'} scheduled in ${monthName(t.month)}, ${t.shipped} marked released`
@@ -1143,8 +1204,9 @@ export function ReleaseSchedule({ version = 0 }: { version?: number }) {
 
   const period = months.length > 1 ? `${monthName(win[months[0]])} – ${monthName(win[months[months.length - 1]])}` : monthName(win[months[0]]);
   // every widget can be dragged (grip on hover) and resized; order and sizes are remembered per viewer
-  const items: (SortItem & { tab: RsTab })[] = data ? [
-    ...totals.map((t) => ({ tab: 'releases' as RsTab, key: 'month-' + t.which, span: 2, node: (
+  const lines = data?.products ?? burn?.products.map((p) => ({ name: p.product, project: p.project })) ?? [];
+  const items: (SortItem & { tab: RsTab })[] = [
+    ...(data ? totals : []).map((t) => ({ tab: 'releases' as RsTab, key: 'month-' + t.which, span: 2, node: (
       <W title={MONTH_TITLE[t.which]} range={monthName(t.month)} count={t.releases} className="rs-month"
         brief={<div className="muted small" data-copy-line>{t.shipped} released · {t.to_ship} {t.which === 'last' ? 'not marked released' : 'still to ship'}</div>}
         extra={<div className="muted small" data-copy-line>{t.shipped} released · {t.to_ship} {t.which === 'last' ? 'not marked released' : 'still to ship'}</div>}>
@@ -1157,8 +1219,9 @@ export function ReleaseSchedule({ version = 0 }: { version?: number }) {
       tab: 'bugs' as RsTab, key: 'custbugs:' + by, span: 4, node: <CustomerBugsWidget bugs={bugs} err={bugsErr} site={bugSite} project={burnProject} sprints={cal?.sprints ?? []} by={by} />,
     })),
     // release capacity: the quarter's total, then one widget per product line (only the picked line's when the picker names one)
-    { tab: 'capacity', key: 'burn', span: 2, node: <BurnTotalWidget burn={burn} err={burnErr} lines={data.products} project={burnProject} /> },
-    ...data.products.filter((l) => !burnProject || l.project === burnProject).map((l) => ({
+    { tab: 'capacity', key: 'burn', span: 2, node: <BurnTotalWidget burn={burn} err={burnErr} lines={lines} project={burnProject} /> },
+    { tab: 'capacity', key: 'burn:release', span: 2, node: <ReleaseBurnWidget burn={burn} err={burnErr} site={burnSite} project={burnProject} today={today} /> },
+    ...lines.filter((l) => !burnProject || l.project === burnProject).map((l) => ({
       tab: 'capacity' as RsTab, key: 'burn:' + l.project.toLowerCase(), span: 4, node: <BurnWidget burn={burn} err={burnErr} site={burnSite} line={l} />,
     })),
     // release capacity per team (by assignee): the split, then one widget per team (buckets like "No assignee" stay in the split)
@@ -1167,51 +1230,75 @@ export function ReleaseSchedule({ version = 0 }: { version?: number }) {
       tab: 'capacity' as RsTab, key: 'burn:team:' + t.team.toLowerCase().replace(/[^a-z0-9]+/g, '-'), span: 4,
       node: <TeamBurnWidget burn={burn} err={burnErr} site={burnSite} team={t.team} project={burnProject} />,
     })),
-    { tab: 'releases', key: 'sprint', span: 4, node: <SprintWidget rows={rows} sprints={cal?.sprints ?? null} today={today} product={prod === PLUGINS ? '' : prod} link={link} /> },
+    ...(data ? [{ tab: 'releases' as RsTab, key: 'sprint', span: 4, node: <SprintWidget rows={rows} sprints={cal?.sprints ?? null} today={today} product={prod === PLUGINS ? '' : prod} link={link} /> }] : []),
     ...(pluginRows.length ? [{ tab: 'releases' as RsTab, key: 'plugins', span: 4, node: <PluginsWidget rows={pluginRows} period={period} link={link} /> }] : []),
     ...groups.map((g) => ({ tab: 'releases' as RsTab, key: 'product:' + g.product.toLowerCase(), span: 2, node: <ProductWidget product={g.product} rows={g.rows} link={link} /> })),
-  ] : [];
+  ];
+  const tabItems = items.filter((it) => it.tab === tab);
+  const quarter = burn?.quarter ?? bugs?.quarter ?? null;
+
+
+
+
+  // one control row, like the other boards: filters left; layout, freshness, Copy and Refresh right
+  const bar = (
+    <div className="row wrap rel-bar rs-head" data-nocopy>
+      <span className="small muted">Product</span>
+      <Select<string> className="rs-product" value={prod} onChange={setProd} title="Show one product's releases" minWidth={220}
+        options={[{ value: '', label: <b>All products</b> }, ...(products.some(isPlugin) || prod === PLUGINS ? [{ value: PLUGINS, label: <b>All plugins</b> }] : []), ...products.map((p) => ({ value: p, label: p, group: 'Products' }))]} />
+      {tab !== 'releases' ? <>
+        <span className="small muted">Period</span>
+        <span className="rs-period" title="Capacity and bugs always cover the current quarter">{quarter ? <><b>{quarterName(quarter.from)}</b> <span className="muted small">{fmtRange(quarter.from, quarter.to)}</span></> : 'This quarter'}</span>
+      </> : <>
+      <span className="small muted">Months</span>
+      <Select<View> value={view} onChange={setView} title="Which months the schedule shows"
+        options={[
+          { value: 'both', label: <span>This &amp; next month <span className="muted small">{monthName(win.this)} – {monthName(win.next)}</span></span> },
+          { value: 'recent', label: <span>Last &amp; this month <span className="muted small">{monthName(win.last)} – {monthName(win.this)}</span></span> },
+          { value: 'all', label: <span>Last, this &amp; next month <span className="muted small">{monthName(win.last)} – {monthName(win.next)}</span></span> },
+          ...(['last', 'this', 'next'] as Which[]).map((w) => ({ value: w as View, label: <span>{MONTH_TITLE[w]} only <span className="muted small">{monthName(win[w])}</span></span>, group: 'One month' })),
+        ]} />
+      </>}
+      <div className="spacer" />
+      {tabItems.length > 0 && <>
+        <button type="button" className="auto-layout" onClick={autoLayout} title="Arrange this tab’s widgets to fill the window">Auto layout</button>
+        <button type="button" className="link small" onClick={resetScheduleLayout} title="Put the widgets back in their default order and sizes (every tab)">Reset layout</button>
+      </>}
+      {tab === 'releases' && data && <CopyButton className="rs-bar-copy" title="Copy the release schedule as a bullet list" />}
+      <button type="button" className="rs-bar-refresh" onClick={() => { void load(); void loadBurn(); void loadBugs(); }} disabled={loading} title="Read the schedule, capacity and bugs again from Confluence and Jira">{loading ? 'Refreshing…' : '⟳ Refresh'}</button>
+    </div>
+  );
+
+  if (noJira) return <section className="rs">{bar}<div className="empty">Connect Jira in Settings: the release schedule is read from Confluence with the same Atlassian account.</div></section>;
 
   return (
     <section className={'rs' + (loading && data ? ' rs-refreshing' : '')} data-copy data-copy-list={copyList(bullets)}>
       {bar}
-      {err && <div className="banner">The release schedule couldn’t be loaded from Confluence. <span className="muted small">{err}</span></div>}
-      <p className="rs-summary"><b className="rs-title">Release schedule</b> · {summary ?? (err ? '' : <span className="rs-skel" style={{ width: '60%' }} />)}
-        {/* where and when it was read: metadata, so it sits with the summary rather than among the controls */}
-        {data && <span className="muted small rs-fresh" title={data.fetchedAt} data-nocopy> · fetched {fmtAgo(data.fetchedAt)} from <a href={data.url} className="jira-link" onClick={(e) => { e.preventDefault(); void tiny.app.shell.open(data.url).catch(() => {}); }}>Confluence</a></span>}
-      </p>
+      {tab === 'releases' ? <>
+        {err && <div className="banner">The release schedule couldn’t be loaded from Confluence. <span className="muted small">{err}</span> Capacity and Bugs come from Jira and still work.</div>}
+        {!(err && !data) && <p className="rs-summary"><b className="rs-title">Release schedule</b> · {summary ?? <span className="rs-skel" style={{ width: '60%' }} />}
+          {/* where and when it was read: metadata, so it sits with the summary rather than among the controls */}
+          {data && <span className="muted small rs-fresh" title={data.fetchedAt} data-nocopy> · fetched {fmtAgo(data.fetchedAt)} from <a href={data.url} className="jira-link" onClick={(e) => { e.preventDefault(); void tiny.app.shell.open(data.url).catch(() => {}); }}>Confluence</a></span>}
+        </p>}
+      </> : (
+        <p className="rs-summary" data-nocopy><b className="rs-title">{tab === 'capacity' ? 'Release capacity' : 'Bugs'}</b> · <span className="muted">{RS_TABS.find((t) => t.id === tab)!.tip}{prodLabel ? ` · ${prodLabel}` : ''} · live from Jira</span></p>
+      )}
 
-
-      {!data ? (err ? null : <div className="rs-products">{[0, 1, 2].map((i) => <div key={i} className="rs-card"><span className="rs-skel" style={{ width: '40%' }} /><span className="rs-skel" style={{ width: '90%' }} /><span className="rs-skel" style={{ width: '75%' }} /></div>)}</div>)
-        : <>
-          <div className="rs-tabs" role="tablist" aria-label="Release dashboard"
-            onKeyDown={(e) => {
-              // arrows move between tabs (and focus follows)
-              const i = RS_TABS.findIndex((t) => t.id === tab), d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
-              if (!d) return;
-              e.preventDefault();
-              const next = RS_TABS[(i + d + RS_TABS.length) % RS_TABS.length].id;
-              setTab(next); document.getElementById('rs-tab-' + next)?.focus();
-            }}>
-            {RS_TABS.map((t) => {
-              const n = items.filter((it) => it.tab === t.id).length;
-              return (
-                <button key={t.id} type="button" role="tab" id={'rs-tab-' + t.id} aria-selected={tab === t.id} aria-controls="rs-tabpanel"
-                  className={'rs-tab' + (tab === t.id ? ' on' : '')} tabIndex={tab === t.id ? 0 : -1} onClick={() => setTab(t.id)} title={t.tip}>
-                  {t.label} <span className="rs-tab-n">{n}</span>
-                </button>
-              );
-            })}
-          </div>
-          <div id="rs-tabpanel" role="tabpanel" aria-labelledby={'rs-tab-' + tab}>
-            <Sortable key={tab} grid units maxCols={4} minCol={280} id={tabLayoutId(tab)} className="rs-sort" label="widget"
-              items={items.filter((it) => it.tab === tab).map(({ tab: _t, ...it }) => ({ ...it, node: <WidgetKey.Provider value={it.key}>{it.node}</WidgetKey.Provider> }))} />
-          </div>
-        </>}
+      <div className="rs-panel">
+        {tab === 'releases' && !data
+          ? (err ? null : <div className="rs-products">{[0, 1, 2].map((i) => <div key={i} className="rs-card"><span className="rs-skel" style={{ width: '40%' }} /><span className="rs-skel" style={{ width: '90%' }} /><span className="rs-skel" style={{ width: '75%' }} /></div>)}</div>)
+          : <Sortable key={tab} grid units maxCols={4} minCol={280} id={tabLayoutId(tab)} className="rs-sort" label="widget"
+              items={tabItems.map(({ tab: _t, ...it }) => ({ ...it, node: <WidgetKey.Provider value={it.key}>{it.node}</WidgetKey.Provider> }))} />}
+      </div>
       {data && tab === 'releases' && !groups.length && !pluginRows.length && <div className="empty">{prodLabel ? `${prodLabel} has no release scheduled in this period on the Confluence page.` : 'No releases are scheduled in this period on the Confluence page.'}</div>}
 
-      <p className="muted small">Three tabs — Releases, Capacity and Bugs — each with its own layout. Drag a widget by its grip to move it, or its edges to resize it. One widget per product, by name as written on Confluence; every “Plugins / …” product is gathered in the Plugins widget. A version opens its release in Jira: the issue linked in that row on the page, else a Jira search for an Epic named with that version in the product’s project (Logpoint LP, Fleet COM, LPSM LSPM, AC COS, EDR EDR — which the page calls LPA, Logpoint Agent or AgentX; plugins and other products across projects by name). A rescheduled release shows its newest date (struck-through dates and versions are ignored). “No sprint set” = the Sprint cell is empty on the page.</p>
-      <p className="muted small">Live from Confluence{data?.title ? ` (“${data.title}”)` : ''} on every open, Refresh and Sync; read-only, nothing stored. Dates must be Confluence date chips; a date typed as text, “TBD” or an empty date never appears.</p>
+      {tab === 'releases' ? <>
+        <p className="muted small">One widget per product, by name as written on Confluence; every “Plugins / …” product is gathered in the Plugins widget. A version opens its release in Jira: the issue linked in that row on the page, else a Jira search for an Epic named with that version in the product’s project (Logpoint LP, Fleet COM, LPSM LPSM, AC COS, EDR EDR — which the page calls LPA, Logpoint Agent or AgentX; plugins and other products across projects by name). A rescheduled release shows its newest date (struck-through dates and versions are ignored). “No sprint set” = the Sprint cell is empty on the page.</p>
+        <p className="muted small">Live from Confluence{data?.title ? ` (“${data.title}”)` : ''} on every open, Refresh and Sync; read-only, nothing stored. Dates must be Confluence date chips; a date typed as text, “TBD” or an empty date never appears.</p>
+      </> : (
+        <p className="muted small">{tab === 'capacity' ? `Burned: ${BURN_TIP.charAt(0).toLowerCase() + BURN_TIP.slice(1)}. ` : ''}Live from Jira on every open, Refresh and Sync; the Product picker narrows it to one product line.</p>
+      )}
+      <p className="muted small">Releases, Capacity and Bugs (in the sidebar under Readiness) each keep their own layout: drag a widget by its grip to move it, or its edges to resize it.</p>
     </section>
   );
 }

@@ -22,7 +22,7 @@ import * as TG from './talent.ts';
 import * as QP from './quarterPlans.ts';
 import { applyJiraEstimates, projectSourceChanges, isQuarter, quarterOf, quarterSprints, quarterView, shiftQuarter, sprintQuarterOf, type PlanEpic, type Risk } from './domain/quarterPlan.ts';
 import { isWfhType } from './domain/dashboard.ts';
-import { EPIC_KEY_HINT, NO_ASSIGNEE, OTHER_TEAMS, outsideCounts, quarterBugs, quarterBurn, quarterOf as releaseQuarter, releaseProduct, releaseView, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, RELEASE_SCHEDULE_PAGE } from './domain/release.ts';
+import { companionJql, companionView, EPIC_KEY_HINT, NO_ASSIGNEE, OTHER_TEAMS, outsideCounts, releaseChecks, recentBugs, recentCustomerBugJql, RECENT_BUG_DAYS, quarterBugs, quarterBurn, quarterOf as releaseQuarter, releaseProduct, releaseView, RELEASE_EPIC_KEY, RELEASE_PRODUCTS, RELEASE_SCHEDULE_PAGE } from './domain/release.ts';
 import { parseSnapshot } from './domain/forecastReport.ts';
 import { cleanPolicy } from './domain/policy.ts';
 import { createJira, JiraError } from './jira/client.ts';
@@ -43,7 +43,7 @@ const DIGEST_DEFAULT: DigestSetting = { enabled: false, weekday: 1, hour: 9, las
 
 /** assignee → BambooHR person (manual link, email, name — like the People board) and leave, for the
  *  sprint report's capacity; only a display name goes to the page */
-const teamParam = (t: unknown) => (t === 'dp' || t === 'abrd' || t === 'fleet' || t === 'edr' ? t : 'soc');
+const teamParam = (t: unknown) => (t === 'dp' || t === 'abrd' || t === 'fleet' || t === 'edr' || t === 'plug' ? t : 'soc');
 function sprintPeople(): SR.CapacitySource {
   const people = repo.peopleWithEmail(), links = P.links();
   const nameOf = new Map(people.map((p) => [p.id, p.displayName]));
@@ -460,7 +460,7 @@ export const api: Record<string, TinyApiHandler> = {
     catch (e) { throw new Error(e instanceof JiraError ? e.message : 'Could not reach Confluence.'); }
   },
   // ---- sprint report, SOC Workflow + Data Platform + ABRD + Fleet + EDR (live: the mapping page + Jira, nothing cached) ----
-  /** every team's sprints on the Sprint Mapping – Webx page (tagged soc / dp / abrd / fleet / edr), to pick from */
+  /** every team's sprints on the Sprint Mapping – Webx page (tagged soc / dp / abrd / fleet / edr; PLUG's from its Jira board), to pick from */
   getSprintMapping: async (_: unknown, app) => {
     const base = { pageUrl: SPRINT_MAPPING_URL, prompt: SPRINT_PROMPT, today: today() };
     const j = await getJira(app);
@@ -469,10 +469,10 @@ export const api: Record<string, TinyApiHandler> = {
     if (bad) return { ...base, jiraSite: j.site, sprints: [], error: bad };
     try {
       const m = await SR.sprintMapping(createJira(j.site, j.email, j.token, 60_000));
-      return { ...base, jiraSite: j.site, sprints: m.sprints, pageUrl: m.pageUrl, error: m.sprints.length ? null : 'No SOC Workflow, Data Platform, ABRD, Fleet or EDR sprints found on the Sprint Mapping page.' };
+      return { ...base, jiraSite: j.site, sprints: m.sprints, pageUrl: m.pageUrl, error: m.sprints.length ? null : 'No SOC Workflow, Data Platform, ABRD, Fleet, EDR or PLUG sprints found on the Sprint Mapping page or the PLUG board.' };
     } catch (e) { return { ...base, jiraSite: j.site, sprints: [], error: jiraFailure(e) }; }
   },
-  /** the report for one sprint: its exact name from the page, or "Sprint 6" (this quarter, of `team`: soc | dp | abrd | fleet | edr) */
+  /** the report for one sprint: its exact name from the page, or "Sprint 6" (this quarter, of `team`: soc | dp | abrd | fleet | edr | plug) */
   getSprintReport: async ({ sprint, team }: { sprint: string; team?: string }, app) => {
     const j = await getJira(app);
     if (!j) throw new Error('Connect Jira in Settings to build the sprint report.');
@@ -498,7 +498,7 @@ export const api: Record<string, TinyApiHandler> = {
     const bad = SR.checkSite(j.site);
     if (bad) throw new Error(bad);
     await whenReady();
-    try { return { jiraSite: j.site, person: await SR.personSprintReport(createJira(j.site, j.email, j.token, 60_000), String(accountId ?? ''), String(name ?? '').slice(0, 80), sprintPeople()) }; }
+    try { return { jiraSite: j.site, person: await SR.personSprintReport(createJira(j.site, j.email, j.token, 60_000), String(accountId ?? ''), String(name ?? '').slice(0, 80), sprintPeople(), j.site) }; }
     catch (e) { throw new Error(e instanceof Error && !(e instanceof JiraError) && !(e instanceof TypeError) ? e.message : jiraFailure(e)); }
   },
   /** each person's burn across the team's sprints up to `sprint` (the person panel's charts; names only) */
@@ -508,7 +508,7 @@ export const api: Record<string, TinyApiHandler> = {
     const bad = SR.checkSite(j.site);
     if (bad) throw new Error(bad);
     await whenReady();
-    try { return await SR.sprintHistoryReport(createJira(j.site, j.email, j.token, 60_000), String(sprint ?? '').slice(0, 80), sprintPeople(), teamParam(team)); }
+    try { return await SR.sprintHistoryReport(createJira(j.site, j.email, j.token, 60_000), String(sprint ?? '').slice(0, 80), sprintPeople(), teamParam(team), j.site); }
     catch (e) { throw new Error(e instanceof Error && !(e instanceof JiraError) && !(e instanceof TypeError) ? e.message : jiraFailure(e)); }
   },
   // ---- release readiness (live from Jira on every call; nothing cached) ---------
@@ -569,8 +569,21 @@ export const api: Record<string, TinyApiHandler> = {
       const { epic: e, tasks, incomplete } = await jira.releaseTasks(key);
       const view = releaseView(e, tasks, today(), { incomplete, planningDate: R.planningDate(key) });
       const v = view.release.version;
+      const project = key.split('-')[0];
+      // recent customer bugs: read alongside, and a failure here never sinks the board
+      const recentRead = jira.recentCustomerBugs(project, RECENT_BUG_DAYS)
+        .then((r) => recentBugs(r.bugs, v?.name ?? null, { days: RECENT_BUG_DAYS, project, jql: r.jql, incomplete: r.incomplete }))
+        .catch((e) => recentBugs([], v?.name ?? null, { days: RECENT_BUG_DAYS, project, jql: recentCustomerBugJql(project).replace(/ ORDER BY .*$/, ''), error: jiraFailure(e) }));
+      // companion projects (IM for SIEM): no fix versions, so their open tickets + those done this quarter, by status
+      const since = releaseQuarter(today()).from;
+      const companionRead = Promise.all((RELEASE_PRODUCTS.find((p) => p.project === project)?.companions ?? []).map((c) =>
+        jira.companionTickets(c.project, since)
+          .then((r) => companionView(c, r.tickets, { jql: r.jql, since, incomplete: r.incomplete }))
+          .catch((e) => companionView(c, [], { jql: companionJql(c.project, since).replace(/ ORDER BY .*$/, ''), since, error: jiraFailure(e) }))));
       const outside = v ? await jira.outsideEpic(v.id, key) : { tickets: [], incomplete: false };
-      return { jiraSite: j.site, fetchedAt: new Date().toISOString(), ...view, outside: { version: v?.name ?? null, ...outside, counts: outsideCounts(outside.tickets) } };
+      const [recent, companions] = await Promise.all([recentRead, companionRead]);
+      return { jiraSite: j.site, fetchedAt: new Date().toISOString(), ...view, outside: { version: v?.name ?? null, ...outside, counts: outsideCounts(outside.tickets) },
+        checks: releaseChecks(tasks, outside.tickets, companions.flatMap((c) => c.tickets)), recentBugs: recent, companions };
     } catch (e) { throw new Error(jiraFailure(e)); }
   },
   // ---- customer-reported bug heatmap (synced to SQLite; reads never call Jira) ----

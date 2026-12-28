@@ -3,26 +3,36 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, type TalentInput, type TalentState } from '../api.ts';
 import {
-  axisCriteria, BANDS, employeeErrors, fmtAvg, LEVELS, NOTES_MAX, place, ratingsComplete, SCALE, zoneOf, zoneInfo,
-  type Axis, type CriterionId, type Layout, type RosterPerson, type TalentEmployee,
+  axisCriteria, BANDS, CRITERION_IDS, employeeErrors, fmtAvg, LEVELS, NOTES_MAX, place, ratingsComplete, ratingsForBox, SCALE, zoneOf, zoneInfo,
+  type Axis, type CriterionId, type Layout, type Level, type Ratings, type RosterPerson, type TalentEmployee,
 } from '../../backend/domain/talent.ts';
 
 export const CONFLICT = /someone else changed/i;
 const errText = (e: unknown) => String((e as any)?.message ?? e).replace(/^Error:\s*/, '');
 
-export function TalentForm({ data, layout, employee, person, onClose, onSaved, onConflict }: {
+/** starting ratings for someone dropped on `box`: "meets expectations" everywhere, nudged into that box */
+function startRatings(data: TalentState, layout: Layout, level: Level, box: string): Ratings {
+  const mid = Object.fromEntries(CRITERION_IDS.map((c) => [c, 3])) as Ratings;
+  try { return ratingsForBox(mid, data.weights[level], layout, box); } catch { return mid; }
+}
+
+export function TalentForm({ data, layout, employee, person, box, onClose, onSaved, onConflict }: {
   data: TalentState; layout: Layout; employee: TalentEmployee | null;
   /** a BambooHR team member being rated for the first time */
   person: RosterPerson | null;
+  /** dropped on this box from the team list: ratings start out placing them there */
+  box?: string;
   onClose: () => void; onSaved: (e: TalentEmployee, created: boolean) => void;
   /** a stale save: reload the board, then show the latest version */
   onConflict: () => Promise<TalentEmployee | null>;
 }) {
-  const blank: TalentInput = { bambooId: person?.bambooId, name: person?.name ?? '', role: '', level: 'se', ratings: {}, notes: '' };
+  const blank: TalentInput = { bambooId: person?.bambooId, name: person?.name ?? '', role: '', level: 'se', ratings: box ? startRatings(data, layout, 'se', box) : {}, notes: '' };
   const [f, setF] = useState<TalentInput>(() => employee
     ? { id: employee.id, rev: employee.rev, name: employee.name, role: employee.role, level: employee.level, ratings: { ...employee.ratings }, notes: employee.notes }
     : blank);
   const [touched, setTouched] = useState(false);
+  /** a rating picked by hand: a level change then no longer re-fits the ratings to the dropped-on box */
+  const [rated, setRated] = useState(false);
   const [busy, setBusy] = useState(false);
   const [saveErr, setSaveErr] = useState('');
   const first = useRef<HTMLInputElement>(null);
@@ -41,7 +51,8 @@ export function TalentForm({ data, layout, employee, person, onClose, onSaved, o
   const valid = Object.keys(errors).length === 0;
   const preview = ratingsComplete(f.ratings) ? place(f.ratings, data.weights[f.level], layout) : null;
   const upd = (patch: Partial<TalentInput>) => { setF((x) => ({ ...x, ...patch })); setSaveErr(''); };
-  const rate = (c: CriterionId, v: number) => upd({ ratings: { ...f.ratings, [c]: v } });
+  const rate = (c: CriterionId, v: number) => { setRated(true); upd({ ratings: { ...f.ratings, [c]: v } }); };
+  const setLevel = (level: Level) => upd(box && !employee && !rated ? { level, ratings: startRatings(data, layout, level, box) } : { level });
 
   const save = async () => {
     setTouched(true);
@@ -108,7 +119,7 @@ export function TalentForm({ data, layout, employee, person, onClose, onSaved, o
             {show('role') && <span className="error small">{errors.role}</span>}
           </label>
           <label className="block">Job level
-            <select value={f.level} onChange={(e) => upd({ level: e.target.value as TalentInput['level'] })}>
+            <select value={f.level} onChange={(e) => setLevel(e.target.value as Level)}>
               {LEVELS.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}
             </select>
           </label>

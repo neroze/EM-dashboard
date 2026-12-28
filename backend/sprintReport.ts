@@ -4,10 +4,12 @@
 // metric, sprint issues fetched once and counted per scope.
 import { createJira, JiraError } from './jira/client.ts';
 import { today } from './domain/dates.ts';
+import { overtimeFor } from './overtime.ts';
+import type { OtSource } from './domain/overtime.ts';
 import type { DayFn } from './domain/projectHealth.ts';
 import {
-  adfText, boardSprintRows, buildReport, historySprints, mergeSeries, sprintClause, sprintIdsOf, TEAMS, thisQuarter, personSprint, quarterRange, parseSprintMapping, resolveSprint, rollUpEstimate, sprintHistory, scopedJql, scopeIdsOf, SPRINT_JIRA_HOST, SPRINT_MAPPING_PAGE, SPRINT_NOT_FOUND, ZENDESK_FIELD,
-  type CapacityCtx, type Cat, type Got, type InflowBug, type OpenBug, type ByScope, type ScopeId, type SnykIssue, type TeamId, type SprintIssue, type SprintReport, type SprintRow, type SubtaskEst, type HistIssue, type SprintHistory, type PersonIssue, type PersonSprintDetail, type SprintRef, type LeaveDay,
+  adfText, boardSprintRows, buildReport, historySprints, mergeSeries, sprintClause, sprintIdsOf, TEAMS, thisQuarter, personSprint, quarterRange, parseSprintMapping, resolveSprint, rollUpEstimate, sprintHistory, historyOvertime, scopedJql, scopeIdsOf, SPRINT_JIRA_HOST, SPRINT_MAPPING_PAGE, SPRINT_NOT_FOUND, ZENDESK_FIELD,
+  scopeOf, type CapacityCtx, type Cat, type OtherTeamIssue, type Got, type InflowBug, type OpenBug, type ByScope, type ScopeId, type SnykIssue, type TeamId, type SprintIssue, type SprintReport, type SprintRow, type SubtaskEst, type HistIssue, type SprintHistory, type PersonIssue, type PersonSprintDetail, type SprintRef, type LeaveDay,
 } from './domain/sprintReport.ts';
 
 type Jira = ReturnType<typeof createJira>;
@@ -30,8 +32,11 @@ export async function sprintMapping(jira: Jira): Promise<{ sprints: SprintRow[];
   // a team's second series (EDR's LogAgent board): from the page when it lists it, else from the board in Jira
   const fromBoards = await Promise.all(TEAMS.filter((t) => t.also && !rows.some((r) => t.also!.sprint.test(r.name)))
     .map((t) => jira.boardSprints(t.also!.board).then((l) => boardSprintRows(t.id, l), () => [] as SprintRow[])));
+  // a team with no table on the page (PLUG): its own board's sprints
+  const ownBoards = await Promise.all(TEAMS.filter((t) => t.board && !rows.some((r) => r.team === t.id))
+    .map((t) => jira.boardSprints(t.board!).then((l) => boardSprintRows(t.id, l, 'main'), () => [] as SprintRow[])));
   // this quarter's sprints only (and any still running today)
-  return { sprints: thisQuarter(mergeSeries([...rows, ...fromBoards.flat()]), today()), pageUrl: page.url, version: page.version };
+  return { sprints: thisQuarter(mergeSeries([...rows, ...fromBoards.flat(), ...ownBoards.flat()]), today()), pageUrl: page.url, version: page.version };
 }
 
 async function got<T>(jira: Jira, jql: string, fields: string[], map: (r: any) => T | null): Promise<Got<T>> {
@@ -107,18 +112,53 @@ export async function sprintReport(jira: Jira, input: string, people?: CapacityS
     .then((gs) => ({ goal: gs.map((g) => g?.goal).filter(Boolean).join(' · ') || null }));
 
   const subsGot = await subtasks;
+  // people on two teams: the same assignees' tickets in other teams' sprints over these dates
+  const other = people ? await otherTeamIssues(jira, await sprintIssues, sprint, sprints) : { items: [], error: null };
   return buildReport({
-    warnings: subsGot.ok ? [] : [`Sub-tasks could not be read (${subsGot.error}); estimates use each ticket's own fields only.`],
+    warnings: [
+      ...(subsGot.ok ? [] : [`Sub-tasks could not be read (${subsGot.error}); estimates use each ticket's own fields only.`]),
+      ...(other.error ? [`Work in other teams' sprints could not be read (${other.error}); people on two teams show this team's work only.`] : []),
+    ],
     sprint, today: day, goal: (await goal)?.goal ?? null,
     sprintIssues: await sprintIssues, inflow: await inflow, openBugs: await openBugs, snyk: await snyk,
-    capacity: people ? { resolve: people.resolve, day: people.dayFor(sprint.start, sprint.end), focus: people.focus } : undefined,
+    capacity: people ? { resolve: people.resolve, day: people.dayFor(sprint.start, sprint.end), focus: people.focus, others: other.items } : undefined,
   });
+}
+
+/** the team's assignees' tickets in the other teams' sprints that overlap this one (sub-tasks rolled in) */
+async function otherTeamIssues(jira: Jira, mine: Got<SprintIssue>, sprint: SprintRow, all: SprintRow[]): Promise<{ items: OtherTeamIssue[]; error: string | null }> {
+  if (!mine.ok) return { items: [], error: null };
+  const ids = [...new Set(mine.items.filter((i) => i.assignee && scopeOf(i, sprint.team)).map((i) => i.assignee!.accountId))]
+    .filter((a) => /^[A-Za-z0-9:_-]{6,128}$/.test(a));
+  const rows = all.filter((r) => r.team !== sprint.team && r.start <= sprint.end && r.end >= sprint.start);
+  if (!ids.length || !rows.length) return { items: [], error: null };
+  const sprintIds = [...new Set(rows.flatMap(sprintIdsOf))];
+  const g = await got<SprintIssue & { sprintIds: string[] }>(jira,
+    `assignee in (${ids.map((a) => `"${a}"`).join(', ')}) AND sprint in (${sprintIds.join(', ')}) AND issuetype in standardIssueTypes() ORDER BY key ASC`,
+    [...ISSUE_FIELDS, SPRINT_FIELD], (r) => {
+      const i = issueOf(r);
+      const sp = r?.fields?.[SPRINT_FIELD];
+      return i ? { ...i, sprintIds: Array.isArray(sp) ? sp.map((x: any) => String(x?.id ?? '')).filter(Boolean) : [] } : null;
+    });
+  if (!g.ok) return { items: [], error: g.error };
+  const keys = g.items.map((i) => i.key);
+  const subs: SubtaskEst[] = [];
+  for (let at = 0; at < keys.length && at < 600; at += 150) {
+    const s = await got<SubtaskEst>(jira, `issuetype in subTaskIssueTypes() AND parent in (${keys.slice(at, at + 150).join(', ')})`, SUBTASK_FIELDS, subtaskOf);
+    if (s.ok) subs.push(...s.items);
+  }
+  const items: OtherTeamIssue[] = [];
+  for (const i of g.items) {
+    const row = rows.find((r) => sprintIdsOf(r).some((id) => i.sprintIds.includes(id)));
+    if (row) items.push({ issue: rollUpEstimate(i, subs), sprint: row });
+  }
+  return { items, error: g.incomplete ? `only the first ${CAP} tickets were read` : null };
 }
 
 const SPRINT_FIELD = 'customfield_10020'; // Sprint (logpoint.atlassian.net)
 
 /** each person's burn across the team's sprints up to the chosen one (the side panel's charts) */
-export async function sprintHistoryReport(jira: Jira, input: string, people: CapacitySource, team: TeamId = 'soc'): Promise<SprintHistory> {
+export async function sprintHistoryReport(jira: Jira, input: string, people: CapacitySource, team: TeamId = 'soc', site?: string): Promise<SprintHistory> {
   const { sprints } = await sprintMapping(jira);
   const day = today();
   const chosen = resolveSprint(sprints, input, day, team);
@@ -126,6 +166,9 @@ export async function sprintHistoryReport(jira: Jira, input: string, people: Cap
   const list = historySprints(sprints, chosen, day);
   if (!list.length) return { sprints: [], people: {} };
   const ids = list.flatMap(sprintIdsOf).join(', ');
+  // overtime from HR's Confluence records over the same sprints, read alongside Jira
+  const otRead: Promise<OtSource> | null = site ? overtimeFor(jira, site, list[0].start, list[list.length - 1].end)
+    .catch((e): OtSource => ({ entries: [], links: [], error: `Overtime could not be read — ${fail(e)}` })) : null;
   const [g, subs] = await Promise.all([
     got<HistIssue>(jira, `sprint in (${ids}) AND issuetype in standardIssueTypes() ORDER BY key ASC`, [...ISSUE_FIELDS, 'resolutiondate', SPRINT_FIELD], (r) => {
       const i = issueOf(r);
@@ -138,14 +181,22 @@ export async function sprintHistoryReport(jira: Jira, input: string, people: Cap
   ]);
   if (!g.ok) throw new Error(g.error);
   const items = g.items.map((i) => ({ ...(rollUpEstimate(i, subs.ok ? subs.items : []) as HistIssue), sprintIds: i.sprintIds, resolved: i.resolved }));
-  return sprintHistory(items, list, day, { resolve: people.resolve, day: people.dayFor(list[0].start, list[list.length - 1].end), focus: people.focus });
+  const h = sprintHistory(items, list, day, { resolve: people.resolve, day: people.dayFor(list[0].start, list[list.length - 1].end), focus: people.focus });
+  if (!otRead) return h;
+  const src = await otRead;
+  const accountOf = new Map<string, string>();
+  for (const i of items) if (i.assignee) accountOf.set(people.resolve(i.assignee).name, i.assignee.accountId);
+  return { ...h, overtime: historyOvertime(h, accountOf, src) };
 }
 
 /** one person's sprint details, any team and any project: their tickets in sprints this quarter */
-export async function personSprintReport(jira: Jira, accountId: string, fallbackName: string, people: CapacitySource): Promise<PersonSprintDetail> {
+export async function personSprintReport(jira: Jira, accountId: string, fallbackName: string, people: CapacitySource, site?: string): Promise<PersonSprintDetail> {
   if (!/^[A-Za-z0-9:_-]{6,128}$/.test(accountId)) throw new Error('Pick a person from the list.');
   const day = today();
   const q = quarterRange(day);
+  // overtime from HR's Confluence records (the quarter, plus a sprint's worth before it: sprint 1 may start earlier)
+  const ot: Promise<OtSource> | null = site ? overtimeFor(jira, site, addDaysIso(q.from, -21), q.to)
+    .catch((e): OtSource => ({ entries: [], links: [], error: `Overtime could not be read — ${fail(e)}` })) : null;
   const [{ sprints: pageRows }, g] = await Promise.all([
     sprintMapping(jira).catch(() => ({ sprints: [] as SprintRow[] })),
     got<PersonIssue>(jira, `assignee = "${accountId}" AND sprint is not EMPTY AND (sprint in openSprints() OR updated >= "${q.from}") AND issuetype in standardIssueTypes() ORDER BY key ASC`,
@@ -179,7 +230,8 @@ export async function personSprintReport(jira: Jira, accountId: string, fallback
   const who = items.find((i) => i.assignee)?.assignee;
   const id = who ? people.resolve(who).id : null;
   const leave = { rows: id && people.leaveDays ? people.leaveDays(id, q.from, q.to) : [], matched: !!id };
-  const out = personSprint(items, pageRows, day, { resolve: people.resolve, day: people.dayFor(q.from, addDaysIso(day, 60)), focus: people.focus }, fallbackName, leave);
+  const out = personSprint(items, pageRows, day, { resolve: people.resolve, day: people.dayFor(q.from, addDaysIso(day, 60)), focus: people.focus }, fallbackName, leave,
+    ot ? { person: accountId, source: await ot } : undefined);
   if (g.incomplete) out.warnings.push(`Only the first ${CAP} of their tickets were read.`);
   return out;
 }

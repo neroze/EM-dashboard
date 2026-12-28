@@ -8,7 +8,10 @@ import { Fragment, useEffect, useRef, useState } from 'react';
 import { CopyButton } from '../components/CopyButton.tsx';
 import { copyList } from '../copy.ts';
 import { sprintApi, type DueGroup, type DueSummary, type DueTicket, type SprintHistory, type SprintReport, type SprintTeam } from '../api.ts';
-import { SprintBurnChart } from '../components/SprintBurnChart.tsx';
+import { SprintBurnChart, type BurnRow } from '../components/SprintBurnChart.tsx';
+import { SprintCalendar } from './SprintCalendar.tsx';
+import { sprintName } from '../format.ts';
+import { SPRINT_HOURS_PER_DAY } from '../../backend/domain/sprintReport.ts';
 
 type Inflow = SprintReport['inflowChecks'][number];
 type Cap = NonNullable<SprintReport['capacity']>;
@@ -20,6 +23,9 @@ type Counts = Cap['byProject'][number];
 const d1 = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
 const r1 = (n: number) => Math.round(n * 100) / 100;
 const pc = (x: number | null) => (x === null ? '—' : `${Math.round(x * 100)}%`);
+/** overtime in a sprint, from HR's Overtime Record (hours; 1 d = 6 h) */
+export type SprintOt = { hours: number; pending: number; entries: number };
+const otD = (o: SprintOt) => Math.max(0, o.hours) / SPRINT_HOURS_PER_DAY;
 const dayList = (ds: { day: string; out: number }[]) => ds.map((x) => `${x.day}${x.out < 1 ? ` (${x.out} d)` : ''}`).join(', ');
 
 /** the inflow check, one tile per scope: SNYK + Zendesk + Other = sum of total */
@@ -192,43 +198,65 @@ function groupTickets(items: Item[]): { project: string; items: Item[]; types: {
   }).sort((a, b) => sumOf(b.items, 'done') - sumOf(a.items, 'done') || a.project.localeCompare(b.project));
 }
 
-/** a person's tickets, grouped by project and issue type, with the capacity each one burned */
+const NO_TEAM = 'Not on the sprint mapping page';
+/** the individual report's tickets by team sprint ("SOC Workflow · LP Sprint 5"), biggest burn first, unmapped last */
+function groupByTeamSprint(items: Item[]): { label: string; items: Item[] }[] {
+  const by = new Map<string, Item[]>();
+  for (const it of items) { const k = it.teamSprint || NO_TEAM; by.set(k, [...(by.get(k) ?? []), it]); }
+  return [...by.entries()].map(([label, xs]) => ({ label, items: xs }))
+    .sort((a, b) => +(a.label === NO_TEAM) - +(b.label === NO_TEAM) || sumOf(b.items, 'done') - sumOf(a.items, 'done') || a.label.localeCompare(b.label));
+}
+
+/** a person's tickets, grouped by project and issue type (the individual report: by team sprint first), with the capacity each one burned */
 function PersonTickets({ p, site }: { p: Person; site: string | null }) {
-  const groups = groupTickets(p.items);
   const share = (done: number) => (p.available > 0 ? pc(done / p.available) : '—');
+  /** the individual report tags each ticket with its team sprint; the team board's tickets are all its own */
+  const byTeam = p.items.some((it) => it.teamSprint !== undefined);
+  const sections = byTeam ? groupByTeamSprint(p.items) : [{ label: '', items: p.items }];
   const totals = (xs: Item[]) => (
     <>
       <td className="num">{d1(sumOf(xs, 'done'))} d</td><td className="num">{share(sumOf(xs, 'done'))}</td>
       <td className="num">{d1(sumOf(xs, 'committed'))} d</td><td className="num">{d1(sumOf(xs, 'remaining'))} d</td><td className="num">{d1(sumOf(xs, 'logged'))} d</td>
     </>
   );
+  const n = (k: number) => `${k} ticket${k === 1 ? '' : 's'}`;
   return (
-    <table className="list sub sr-tix">
+    <table className={'list sub sr-tix' + (byTeam ? ' by-team' : '')}>
       <thead><tr>
         <th>{p.name}'s tickets</th><th>Status</th><th className="num">Burned</th><th className="num" title="The ticket's burn as a share of their sprint capacity">% of cap.</th>
         <th className="num">Committed</th><th className="num">Left</th><th className="num">Logged</th>
       </tr></thead>
       <tbody>
-        {groups.map((g) => (
-          <Fragment key={g.project}>
-            <tr className="sr-tix-proj"><td colSpan={2}>{g.project} <span className="muted small">· {g.items.length} ticket{g.items.length === 1 ? '' : 's'}</span></td>{totals(g.items)}</tr>
-            {g.types.map((t) => (
-              <Fragment key={t.type}>
-                <tr className="sr-tix-type"><td colSpan={2}>{t.type} <span className="muted small">· {t.items.length}</span></td>{totals(t.items)}</tr>
-                {t.items.map((it) => (
-                  <tr key={it.key} className="sr-tix-row">
-                    <td><Key k={it.key} site={site} /> <span className="sr-tix-sum">{it.summary}</span>{it.container ? <span className="muted small" title="An Epic's own and aggregate estimates would double-count its tickets and pull in work outside the sprint"> · epic — not counted, its tickets in the sprint carry the estimate</span> : !it.estimated && <span className="muted small"> · no estimate</span>}</td>
-                    <td><span className={'rel-cat ' + it.cat}>{it.status}</span></td>
-                    <td className="num"><b>{d1(it.done)} d</b>{it.committed > 0 && (
-                      <span className="sr-tix-mini" title={`${d1(it.done)} of ${d1(it.committed)} d of its estimate burned`}><span style={{ width: `${Math.min(100, (it.done / it.committed) * 100)}%` }} /></span>
-                    )}</td><td className="num">{pc(it.burnedPct)}</td>
-                    <td className="num">{d1(it.committed)} d</td><td className="num">{d1(it.remaining)} d</td><td className="num">{d1(it.logged)} d</td>
-                  </tr>
+        {sections.map((sec) => (
+          <Fragment key={sec.label}>
+            {byTeam && (
+              <tr className="sr-tix-team"><td colSpan={2}>{sec.label} <span className="muted small">· {n(sec.items.length)}</span></td>{totals(sec.items)}</tr>
+            )}
+            {groupTickets(sec.items).map((g) => (
+              <Fragment key={g.project}>
+                <tr className="sr-tix-proj"><td colSpan={2}>{g.project} <span className="muted small">· {n(g.items.length)}</span></td>{totals(g.items)}</tr>
+                {g.types.map((t) => (
+                  <Fragment key={t.type}>
+                    <tr className="sr-tix-type"><td colSpan={2}>{t.type} <span className="muted small">· {t.items.length}</span></td>{totals(t.items)}</tr>
+                    {t.items.map((it) => (
+                      <tr key={it.key} className="sr-tix-row">
+                        <td><Key k={it.key} site={site} /> <span className="sr-tix-sum">{it.summary}</span>{it.container ? <span className="muted small" title="An Epic's own and aggregate estimates would double-count its tickets and pull in work outside the sprint"> · epic — not counted, its tickets in the sprint carry the estimate</span> : !it.estimated && <span className="muted small"> · no estimate</span>}</td>
+                        <td><span className={'rel-cat ' + it.cat}>{it.status}</span></td>
+                        <td className="num"><b>{d1(it.done)} d</b>{it.committed > 0 && (
+                          <span className="sr-tix-mini" title={`${d1(it.done)} of ${d1(it.committed)} d of its estimate burned`}><span style={{ width: `${Math.min(100, (it.done / it.committed) * 100)}%` }} /></span>
+                        )}</td><td className="num">{pc(it.burnedPct)}</td>
+                        <td className="num">{d1(it.committed)} d</td><td className="num">{d1(it.remaining)} d</td><td className="num">{d1(it.logged)} d</td>
+                      </tr>
+                    ))}
+                  </Fragment>
                 ))}
               </Fragment>
             ))}
           </Fragment>
         ))}
+        {byTeam && (
+          <tr className="sr-tix-total"><td colSpan={2}>Total{sections.length > 1 ? ` · all ${sections.length} team sprints` : ''} <span className="muted small">· {n(p.items.length)}</span></td>{totals(p.items)}</tr>
+        )}
       </tbody>
     </table>
   );
@@ -274,10 +302,13 @@ function ProjectStatus({ rows, title = 'Project' }: { rows: Counts[]; title?: st
 }
 
 /** capacity: total, already burned, remaining (not burned), and the estimate still to do against the capacity left from today */
-function CapacityTiles({ available, done, burnedPct, capacityLeft, remaining, availableLeft, leave, leaveNote, who }: {
+function CapacityTiles({ available, done, burnedPct, capacityLeft, remaining, availableLeft, leave, leaveNote, who, ot }: {
   available: number; done: number; burnedPct: number | null; capacityLeft: number; remaining: number; availableLeft: number;
   leave: string; leaveNote: string; who: string;
+  /** their overtime this sprint (absent: not read — the tile is left out) */
+  ot?: SprintOt | null;
 }) {
+  const withOt = ot ? available + otD(ot) : available;
   const over = remaining > availableLeft + 0.05;
   return (
     <div className="sr-cap-kpis">
@@ -286,6 +317,11 @@ function CapacityTiles({ available, done, burnedPct, capacityLeft, remaining, av
       <div className="ov-kpi"><span className="ov-kpi-l">Capacity remaining</span><span className={'ov-kpi-v' + (capacityLeft < 0 ? ' warn-text' : '')}>{d1(capacityLeft)} <small>d</small></span><span className="ov-kpi-s muted">total − burned · {d1(availableLeft)} d still ahead</span></div>
       <div className="ov-kpi"><span className="ov-kpi-l">Work remaining</span><span className={'ov-kpi-v' + (over ? ' warn-text' : '')}>{d1(remaining)} <small>d</small></span><span className="ov-kpi-s muted">{over ? `${d1(remaining - availableLeft)} d more than capacity ahead` : 'estimate left on open tickets'}</span></div>
       <div className="ov-kpi"><span className="ov-kpi-l">Leave</span><span className="ov-kpi-v">{leave}</span><span className="ov-kpi-s muted">{leaveNote}</span></div>
+      {ot && <div className="ov-kpi" title="Overtime logged in HR's Overtime Record for dates in this sprint; 1 d = 6 h">
+        <span className="ov-kpi-l">Overtime</span>
+        <span className={'ov-kpi-v' + (ot.hours > 0 && done > available + 0.05 ? ' warn-text' : '')}>{d1(ot.hours)} <small>h · {d1(otD(ot))} d</small></span>
+        <span className="ov-kpi-s muted">{ot.hours > 0 ? `capacity incl. OT ${d1(withOt)} d · burned ${pc(withOt > 0 ? done / withOt : null)} of it${ot.pending ? ` · ${d1(ot.pending)} h awaiting approval` : ''}` : 'none logged this sprint'}</span>
+      </div>}
     </div>
   );
 }
@@ -293,7 +329,7 @@ function CapacityTiles({ available, done, burnedPct, capacityLeft, remaining, av
 /** why this person's health is what it is, in plain words: the two checks the badge
  *  comes from (estimate left vs capacity ahead; work done vs capacity passed), then
  *  what lowers the numbers' reliability. Same thresholds as sprintHealth. */
-function HealthNote({ p, focus }: { p: Person; focus: string }) {
+function HealthNote({ p, focus, ot }: { p: Person; focus: string; ot?: SprintOt | null }) {
   const h = p.health;
   const workPct = p.committed > 0 ? p.done / p.committed : null;
   const timePct = p.available > 0 ? p.elapsed / p.available : null;
@@ -319,6 +355,12 @@ function HealthNote({ p, focus }: { p: Person; focus: string }) {
     if (h.status !== 'not-started') lines.push(`Work done ${pc(workPct)} of ${d1(p.committed)} d committed vs capacity passed ${pc(timePct)} — ${behind === null ? 'no estimate committed yet' : behind > 10 ? `${behind} points behind pace (more than 10 counts as at risk)` : behind > 0 ? `${behind} points behind, within the 10-point margin` : 'on or ahead of pace'}.`);
   }
   lines.push(`Capacity remaining ${d1(p.capacityLeft)} d = ${d1(p.available)} d capacity − ${d1(p.done)} d burned${p.capacityLeft < 0 ? ' — more estimate completed than capacity (estimates may be high, or extra hours worked)' : ''}.`);
+  if (ot && ot.hours > 0) {
+    const od = otD(ot), beyond = p.done - p.available;
+    lines.push(`Overtime this sprint: ${d1(ot.hours)} h (${d1(od)} d) over ${ot.entries} entr${ot.entries === 1 ? 'y' : 'ies'}, ${pc(p.available > 0 ? od / p.available : null)} on top of their ${d1(p.available)} d capacity`
+      + (beyond > 0.05 ? ` — burned is ${d1(beyond)} d beyond regular capacity, ${od >= beyond ? 'which the overtime covers' : `${d1(beyond - od)} d more than even the overtime explains (estimates may be high)`}.`
+        : p.remaining > p.availableLeft + 0.05 ? ' — the open work does not fit in regular capacity either, so more overtime would be needed to finish it; consider moving work instead.' : '.'));
+  }
   if (p.matched && p.leave > 0) lines.push(`Leave this sprint: ${d1(p.leave)} d (${dayList(p.leaveDates)}), which takes ${d1(p.present > 0 ? (p.leave * p.available) / p.present : p.leave * 0.8)} d off their capacity at ${focus} focus.`);
   if (!p.matched) lines.push('Not linked to BambooHR: leave is unknown, so capacity assumes every weekday — link them on the People board.');
   if (unest) lines.push(`${unest} ticket${unest === 1 ? ' has' : 's have'} no estimate, so the estimate left may be understated.`);
@@ -333,7 +375,11 @@ function HealthNote({ p, focus }: { p: Person; focus: string }) {
 
 /** one person's sprint in a panel on the right: health, days left, capacity, tickets. Esc or a click outside closes it */
 export type Hist = { data: SprintHistory | null; error: string | null };
-function PersonDrawer({ p, site, midSprint, focus, hist, today, onClose }: { p: Person; site: string | null; midSprint: boolean; focus: string; hist: Hist | null; today: string; onClose: () => void }) {
+function PersonDrawer({ p, site, midSprint, focus, hist, today, span, onClose }: { p: Person; site: string | null; midSprint: boolean; focus: string; hist: Hist | null; today: string; span?: { start: string; end: string }; onClose: () => void }) {
+  // the sprint's overtime per day, from the history read (its sprints end with this one)
+  const at = span && hist?.data ? hist.data.sprints.findIndex((s) => s.start === span.start && s.end === span.end) : -1;
+  const otNow = at >= 0 ? hist!.data!.overtime?.people[p.name]?.[at] ?? null : null;
+  const otLines = otNow?.lines ?? null;
   useEffect(() => {
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', key);
@@ -348,7 +394,8 @@ function PersonDrawer({ p, site, midSprint, focus, hist, today, onClose }: { p: 
           <div className="spacer" /><CopyButton />
           <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close" title="Close (Esc)">×</button>
         </div>
-        <PersonDetails p={p} site={site} midSprint={midSprint} focus={focus} hist={hist} today={today} />
+        <PersonDetails p={p} site={site} midSprint={midSprint} focus={focus} hist={hist} today={today} ot={otNow} />
+        {span && <SprintCalendar name={p.name} sprint={span} load={p} today={today} ot={otLines} site={site} />}
       </aside>
     </div>
   );
@@ -356,19 +403,23 @@ function PersonDrawer({ p, site, midSprint, focus, hist, today, onClose }: { p: 
 
 /** a person's sprint details: health, capacity, leave, due dates, burn by sprint, tickets.
  *  The side panel of the team board, and the person lookup's page. */
-export function PersonDetails({ p, site, midSprint, focus, hist, today, histNote = "this quarter's sprints on the mapping page, up to this one", scopeWord = 'in scope', showBurn = true }: {
+export function PersonDetails({ p, site, midSprint, focus, hist, today, histNote = "this quarter's sprints on the mapping page, up to this one", scopeWord = 'in scope', showBurn = true, ot }: {
   p: Person; site: string | null; midSprint: boolean; focus: string; hist: Hist | null; today: string; histNote?: string; scopeWord?: string;
+  /** their overtime in this sprint (absent: not read) */
+  ot?: SprintOt | null;
   /** the "Burn by sprint" section (the individual report shows it on its quarter tab instead) */
   showBurn?: boolean;
 }) {
   const due = personDue(p, today);
-  const rows = hist?.data?.people[p.name] ?? null;
+  // their burn rows, with HR's overtime per sprint when the history read it (as on the individual report)
+  const histOt = hist?.data?.overtime;
+  const rows: BurnRow[] | null = hist?.data?.people[p.name]?.map((r, i) => (histOt ? { ...r, ot: histOt.people[p.name]?.[i] ?? null } : r)) ?? null;
   return (
     <>
         <HealthStrip h={p.health} daysLeft={p.availableLeft} of={p.available} unit="Health" what="focused days left (after leave)" />
-        <HealthNote p={p} focus={focus} />
+        <HealthNote p={p} focus={focus} ot={ot} />
         <CapacityTiles available={p.available} done={p.done} burnedPct={p.burnedPct} capacityLeft={p.capacityLeft} remaining={p.remaining} availableLeft={p.availableLeft}
-          leave={p.matched ? `${d1(p.leave)} d` : '—'} leaveNote={p.matched ? `${pc(p.leavePct)} of ${d1(p.working)} working days` : 'not linked to BambooHR'} who={`(${d1(p.working)} working days − leave) × ${focus}`} />
+          leave={p.matched ? `${d1(p.leave)} d` : '—'} leaveNote={p.matched ? `${pc(p.leavePct)} of ${d1(p.working)} working days` : 'not linked to BambooHR'} who={`(${d1(p.working)} working days − leave) × ${focus}`} ot={ot} />
         <div className="sr-drawer-bar"><Bar working={p.working} leave={p.leave} present={p.present} available={p.available} done={p.done} elapsed={midSprint ? p.elapsed : undefined} /></div>
         {p.leaveDates.length > 0 && <p className="small"><b>Leave:</b> {dayList(p.leaveDates)}</p>}
         <DueWidgets due={due} site={site} flat />
@@ -378,6 +429,7 @@ export function PersonDetails({ p, site, midSprint, focus, hist, today, histNote
             : !rows ? <p className="muted small">No tickets {scopeWord} assigned to {p.name} in these sprints.</p>
             : <>
                 <SprintBurnChart rows={rows} />
+                {histOt?.error && <p className="warn-text small">{histOt.error}</p>}
                 <p className="small muted">Capacity = focused days after leave ({focus}). Committed = estimate of their tickets in the sprint. Burned: a past sprint counts a ticket when it was resolved within the sprint's dates (a carried-over ticket counts where it was finished); the current sprint counts as above (done: all, open: original − remaining). Tickets go by today's assignee; Epics are not counted.</p>
               </>}
         </Section>}
@@ -390,24 +442,43 @@ export function PersonDetails({ p, site, midSprint, focus, hist, today, histNote
   );
 }
 
-export function CapacitySection({ cap, midSprint, site = null, sprint, team, today, openName, onOpened }: {
+export function CapacitySection({ cap, midSprint, site = null, sprint, span, team, today, openName, onOpened }: {
   cap: Cap; midSprint: boolean; site?: string | null; sprint: string; team: SprintTeam; today: string;
+  /** the sprint's dates, for the person panel's calendar */
+  span?: { start: string; end: string };
   /** open this person's panel (from the due-date widgets); onOpened clears the request */
   openName?: string | null; onOpened?: () => void;
 }) {
   const t = cap.total;
   const [openKey, setOpenKey] = useState<string | null>(null);
-  // every person's sprint history, read once the first panel opens (one Jira search for all of them)
+  // every person's sprint history + overtime, read with the report (one Jira search for all of them):
+  // the table's Overtime column and the person panel's charts both use it
   const [hist, setHist] = useState<Hist | null>(null);
   const histFor = useRef('');
   useEffect(() => {
-    if (!openKey || histFor.current === sprint) return;
+    if (histFor.current === sprint) return;
     histFor.current = sprint;
     setHist(null);
     sprintApi.history(sprint, team).then((data) => { if (histFor.current === sprint) setHist({ data, error: null }); },
       (e: any) => { if (histFor.current === sprint) { setHist({ data: null, error: String(e?.message ?? e) }); histFor.current = ''; } });
-  }, [openKey, sprint, team]);
+  }, [sprint, team]);
   const keyOf = (p: Person) => p.name + '|' + (p.items[0]?.key ?? '');
+  // this sprint's overtime per person (null: not read yet / could not be read)
+  const otAt = span && hist?.data ? hist.data.sprints.findIndex((s) => s.start === span.start && s.end === span.end) : -1;
+  const otRead = otAt >= 0 && !!hist?.data?.overtime;
+  const otOf = (p: Person) => (otRead ? hist!.data!.overtime!.people[p.name]?.[otAt] ?? null : null);
+  const otTotal = otRead ? cap.people.reduce((a, p) => a + Math.max(0, otOf(p)?.hours ?? 0), 0) : 0;
+  const otPending = otRead ? cap.people.reduce((a, p) => a + (otOf(p)?.pending ?? 0), 0) : 0;
+  const otCell = (h: number, pending: number, available: number, done: number, bold = false) => {
+    const d = h / SPRINT_HOURS_PER_DAY, v = <>{d1(h)} h <span className="muted small">· {d1(d)} d</span></>;
+    return (
+      <td className={'num' + (h > 0 && done > available + 0.05 ? ' warn-text' : '')}
+        title={`${d1(h)} h overtime = ${d1(d)} d (6 h days), ${pc(available > 0 ? d / available : null)} on top of ${d1(available)} d capacity${pending ? ` · ${d1(pending)} h awaiting approval` : ''}${h > 0 && done > available + 0.05 ? ` · burned ${d1(done - available)} d beyond regular capacity` : ''}`}>
+        {h > 0 ? (bold ? <b>{v}</b> : v) : <span className="muted">—</span>}
+      </td>
+    );
+  };
+  const otPlaceholder = <td className="num muted small" title={hist?.data?.overtime?.error ?? (hist?.error ? `Could not read: ${hist.error}` : hist ? 'Overtime was not read' : 'Reading overtime…')}>{hist && !hist.data?.overtime?.error && !hist.error ? '' : hist ? 'N/A' : '…'}</td>;
   const opened = openKey ? cap.people.find((p) => keyOf(p) === openKey) ?? null : null;
   useEffect(() => {
     if (!openName) return;
@@ -440,7 +511,7 @@ export function CapacitySection({ cap, midSprint, site = null, sprint, team, tod
         <div className="rel-scroll">
           <table className="list sr-table">
             <thead><tr>
-              <th>Person</th><th>Health</th><th title="In-scope sprint tickets per project code (hover a line for in progress / open / done)">Tickets</th><th className="num">Leave</th><th className="num" title={`Focused days: (working days − leave) × ${focus}`}>Capacity</th>
+              <th>Person</th><th>Health</th><th title="In-scope sprint tickets per project code (hover a line for in progress / open / done)">Tickets</th><th className="num">Leave</th><th className="num" title={`Focused days: (working days − leave) × ${focus}`}>Capacity</th><th className="num" title="Overtime logged in HR's Overtime Record for dates in this sprint (1 d = 6 h); red when burned is beyond regular capacity">Overtime</th>
               <th className="num" title="Total Jira estimate on their in-scope sprint tickets (6-hour days, sub-tasks included, Epics not counted) = burned + work left; % = share of their capacity">Estimate</th>
               <th className="num">Burned</th><th className="num" title="Capacity − burned: focused days not yet used up by completed estimate">Capacity remaining</th><th className="num" title="Estimate left on open tickets">Work left</th><th className="num" title="Their focused days from today (after leave)">Days left</th><th>Leave vs burn</th>
             </tr></thead>
@@ -448,13 +519,20 @@ export function CapacitySection({ cap, midSprint, site = null, sprint, team, tod
               {cap.people.map((p: Person) => {
                 const k = keyOf(p);
                 const isOpen = openKey === k;
+                const others = p.otherTeams ?? [];
+                // on two teams: the same capacity carries both teams' estimates
+                const allEst = r1(p.committed + others.reduce((a, o) => a + o.committed, 0));
+                const over = allEst > p.available + 0.05;
                 return (
-                <tr key={k} className={'sr-person' + (isOpen ? ' open' : '')} onClick={() => setOpenKey(k)} title="Show the tickets they worked on">
-                  <td><span className="sr-person-name">{p.name}</span> <span className="caret" aria-hidden="true">›</span>{!p.matched && <span className="muted small" title="This Jira assignee is not linked to a BambooHR person: leave unknown, weekdays counted"> · leave unknown</span>}</td>
+                <Fragment key={k}>
+                <tr className={'sr-person' + (isOpen ? ' open' : '') + (others.length ? ' sr-multi' : '')} onClick={() => setOpenKey(k)} title="Show the tickets they worked on">
+                  <td><span className="sr-person-name">{p.name}</span> <span className="caret" aria-hidden="true">›</span>{!p.matched && <span className="muted small" title="This Jira assignee is not linked to a BambooHR person: leave unknown, weekdays counted"> · leave unknown</span>}
+                    {others.length > 0 && <span className={'sr-teams-tag' + (over ? ' warn' : '')} title={`Also has tickets in ${others.map((o) => o.team).join(', ')} over these dates: ${d1(allEst)} d of estimate across ${others.length + 1} teams on ${d1(p.available)} d of capacity`}>+{others.length} team{others.length === 1 ? '' : 's'}</span>}</td>
                   <td><HealthBadge h={p.health} /></td>
                   <td><TicketsCell rows={p.byProject} /></td>
                   <td className="num" title={p.leaveDates.length ? dayList(p.leaveDates) : undefined}>{p.matched ? `${d1(p.leave)} d` : '—'}</td>
                   <td className="num">{d1(p.available)} d</td>
+                  {otRead ? (() => { const o = otOf(p); return otCell(Math.max(0, o?.hours ?? 0), o?.pending ?? 0, p.available, p.done); })() : otPlaceholder}
                   <td className={'num' + (p.committed > p.available + 0.05 ? ' warn-text' : '')} title={p.committed > p.available + 0.05 ? `${d1(p.committed - p.available)} d more estimate than capacity` : undefined}>
                     {d1(p.committed)} d <span className="muted small">· {pc(p.available > 0 ? p.committed / p.available : null)}</span></td>
                   <td className="num">{d1(p.done)} d <span className="muted small">· {pc(p.burnedPct)}</span></td>
@@ -463,13 +541,30 @@ export function CapacitySection({ cap, midSprint, site = null, sprint, team, tod
                   <td className="num">{d1(p.availableLeft)} d</td>
                   <td className="sr-cap-cell"><Bar working={p.working} leave={p.leave} present={p.present} available={p.available} done={p.done} elapsed={midSprint ? p.elapsed : undefined} /></td>
                 </tr>
+                {others.map((o) => (
+                  <tr key={o.sprint} className="sr-other-team" title={`${p.name}'s tickets in ${o.team}'s ${o.sprint} (${o.start} – ${o.end}); not counted in this team's totals`}>
+                    <td><span className="sr-other-name"><span aria-hidden="true">↳ </span>{o.team}</span> <span className="muted small">{sprintName(o.sprint)}</span></td>
+                    <td />
+                    <td><TicketsCell rows={o.byProject} /></td>
+                    <td className="num muted">—</td>
+                    <td className="num muted small" title="One capacity, shared by both teams: shown on their row above">shared</td>
+                    <td className="num muted small" title="Overtime is per person: shown on their row above">shared</td>
+                    <td className="num">{d1(o.committed)} d <span className="muted small">· {pc(p.available > 0 ? o.committed / p.available : null)}</span></td>
+                    <td className="num">{d1(o.done)} d</td>
+                    <td />
+                    <td className="num">{d1(o.remaining)} d</td>
+                    <td />
+                    <td className={'small' + (over ? ' warn-text' : ' muted')}>All teams: {d1(allEst)} d estimate · {pc(p.available > 0 ? allEst / p.available : null)} of capacity</td>
+                  </tr>
+                ))}
+                </Fragment>
                 );
               })}
             </tbody>
             <tfoot><tr>
               <td><b>Total</b></td><td><HealthBadge h={cap.health} /></td>
               <td><TicketsCell rows={mergeCounts(cap.people.flatMap((p) => p.byProject))} bold /></td>
-              <td className="num"><b>{d1(t.leave)} d</b></td><td className="num"><b>{d1(t.available)} d</b></td>
+              <td className="num"><b>{d1(t.leave)} d</b></td><td className="num"><b>{d1(t.available)} d</b></td>{otRead ? otCell(otTotal, otPending, t.available, t.done, true) : otPlaceholder}
               <td className={'num' + (t.committed > t.available + 0.05 ? ' warn-text' : '')}><b>{d1(t.committed)} d</b> <span className="muted small">· {pc(t.loadPct)}</span></td>
               <td className="num"><b>{d1(t.done)} d</b> <span className="muted small">· {pc(t.burnedPct)}</span></td>
               <td className="num"><b>{d1(t.capacityLeft)} d</b></td><td className="num"><b>{d1(t.remaining)} d</b></td><td className="num"><b>{d1(t.availableLeft)} d</b></td><td />
@@ -485,9 +580,10 @@ export function CapacitySection({ cap, midSprint, site = null, sprint, team, tod
         {cap.unassigned.tickets > 0 && ` ${cap.unassigned.tickets} unassigned ticket${cap.unassigned.tickets === 1 ? '' : 's'} (${d1(cap.unassigned.committed)} d) count toward sprint health and work remaining, not anyone's burn or the Estimate total.`}
         {cap.unestimated > 0 && ` ${cap.unestimated} ticket${cap.unestimated === 1 ? ' has' : 's have'} no estimate.`}
         {t.matched < t.people && ` ${t.people - t.matched} assignee${t.people - t.matched === 1 ? ' is' : 's are'} not linked to BambooHR (link them on the People board).`}
+        {cap.people.some((p) => (p.otherTeams ?? []).length > 0) && ' Someone with tickets in another team’s sprint over the same dates gets a “+1 team” tag and a ↳ row per other team: its tickets, estimate, burned and work left (not in this team’s totals), with their estimate across all teams against their one capacity — red when it is more.'}
         {' '}Tickets column: tickets per project code (hover a line for in progress / open / done). Click a person for their details.
       </p>
-      {opened && <PersonDrawer key={openKey} p={opened} site={site} midSprint={midSprint} focus={focus} hist={hist} today={today} onClose={() => setOpenKey(null)} />}
+      {opened && <PersonDrawer key={openKey} p={opened} site={site} midSprint={midSprint} focus={focus} hist={hist} today={today} span={span} onClose={() => setOpenKey(null)} />}
     </>
   );
 }

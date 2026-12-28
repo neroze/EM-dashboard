@@ -2,10 +2,11 @@
 // sprint — capacity burned and not burned per sprint, projects and epics worked on, work by
 // type, impact highlights, leave (taken, planned, awaiting approval). Facts and planning
 // signals only: no score or rating of the person. Rules: backend/domain/sprintReport.ts personQuarter.
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import type { PersonSprintDetail } from '../api.ts';
 import { SprintBurnChart } from '../components/SprintBurnChart.tsx';
 import { Key, Section } from './SprintCapacity.tsx';
+import { QuarterOvertimeSection } from './Overtime.tsx';
 
 type Q = NonNullable<PersonSprintDetail['quarter']>;
 type Kind = keyof Q['impact'];
@@ -93,7 +94,9 @@ function ReviewEvidence({ q, name }: { q: Q; name: string }) {
     ] },
     { h: 'Availability', items: [lv.matched
       ? `Leave ${d1(lv.quarter.taken)} d taken, ${d1(lv.quarter.planned)} d planned${lv.pending.days ? `, ${d1(lv.pending.days)} d awaiting approval` : ''}`
-      : 'Not linked to BambooHR: leave unknown'] },
+      : 'Not linked to BambooHR: leave unknown',
+      ...(q.overtime ? [q.overtime.error && !q.overtime.total.entries ? 'Overtime: could not be read'
+        : `Overtime ${d1(q.overtime.total.hours)} h over ${q.overtime.total.entries} entr${q.overtime.total.entries === 1 ? 'y' : 'ies'}${q.overtime.total.byType.length ? ` (${q.overtime.total.byType.map((x) => `${x.type} ${d1(x.hours)} h`).join(', ')})` : ''}${q.overtime.total.pending ? `, ${d1(q.overtime.total.pending)} h awaiting approval` : ''}`] : [])] },
   ];
   return (
     <Section title="Quarter summary for your review" note="facts only — your assessment and development areas are yours to write">
@@ -150,6 +153,13 @@ function SprintLeave({ s, matched }: { s: QSprint; matched: boolean }) {
   );
 }
 
+/** a sprint's tickets by team sprint ("SOC Workflow · LP Sprint 5"), the order they came in; unmapped last */
+function teamGroups(items: QTicket[]): { label: string; items: QTicket[] }[] {
+  const by = new Map<string, QTicket[]>();
+  for (const t of items) { const k = t.teamSprint || 'Not on the sprint mapping page'; by.set(k, [...(by.get(k) ?? []), t]); }
+  return [...by.entries()].map(([label, xs]) => ({ label, items: xs })).sort((a, b) => +!a.items[0].teamSprint - +!b.items[0].teamSprint);
+}
+
 function SprintTicketsDrawer({ s, name, site, accountId, matched, onClose }: { s: QSprint; name: string; site: string | null; accountId: string | null; matched: boolean; onClose: () => void }) {
   useEffect(() => {
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -178,6 +188,7 @@ function SprintTicketsDrawer({ s, name, site, accountId, matched, onClose }: { s
           <div><span className="muted small">Committed</span><b>{d1(s.committed)} d</b><span className="muted small">{pc(s.committedPct)} of capacity</span></div>
           <div><span className="muted small">Burned</span><b>{d1(s.burned)} d</b><span className="muted small">{d1(s.notBurned)} d not burned</span></div>
           <div><span className="muted small">Moved</span><b>{s.movedIn} in · {s.movedOut} out</b><span className="muted small">from / to other sprints</span></div>
+          {s.ot && <div><span className="muted small">Overtime</span><b>{d1(s.ot.hours)} h</b><span className="muted small">{s.ot.entries ? `${s.ot.entries} entr${s.ot.entries === 1 ? 'y' : 'ies'}${s.ot.pending ? `, ${d1(s.ot.pending)} h awaiting` : ''}` : 'none logged'}</span></div>}
           {!s.current && <div><span className="muted small">Carried</span><b>{d1(s.carried)} d</b><span className="muted small">{carried.length} ticket{carried.length === 1 ? '' : 's'} not done here</span></div>}
         </div>
         <SprintLeave s={s} matched={matched} />
@@ -185,7 +196,11 @@ function SprintTicketsDrawer({ s, name, site, accountId, matched, onClose }: { s
           <div className="rel-scroll"><table className="ov-mini rel-tbl sq-tix">
             <thead><tr><th>Ticket</th><th>Summary</th><th>Type</th><th>Status</th><th>Sprints</th><th className="num">Estimate</th><th className="num">Remaining</th><th className="num">Committed</th><th className="num">Burned</th></tr></thead>
             <tbody>
-              {s.items.map((t) => (
+              {teamGroups(s.items).map((g) => (
+                <Fragment key={g.label}>
+                <tr className="sq-team-row"><td colSpan={7}><b>{g.label}</b> <span className="muted small">· {g.items.length} ticket{g.items.length === 1 ? '' : 's'}</span></td>
+                  <td className="num">{d1(g.items.reduce((a, t) => a + t.committed, 0))} d</td><td className="num"><b>{d1(g.items.reduce((a, t) => a + t.burned, 0))} d</b></td></tr>
+                {g.items.map((t) => (
                 <tr key={t.key}>
                   <td className="nowrap"><Key k={t.key} site={site} /></td>
                   <td className="sq-sum" title={t.summary}>{t.summary}</td>
@@ -197,6 +212,8 @@ function SprintTicketsDrawer({ s, name, site, accountId, matched, onClose }: { s
                   <td className="num">{d1(t.committed)} d</td>
                   <td className="num"><b>{d1(t.burned)} d</b></td>
                 </tr>
+                ))}
+                </Fragment>
               ))}
               <tr className="rel-total"><td colSpan={7}><b>Sprint</b></td><td className="num">{d1(s.committed)} d</td><td className="num"><b>{d1(s.burned)} d</b></td></tr>
             </tbody>
@@ -225,6 +242,8 @@ export function PersonQuarter({ q, name, site, accountId = null }: { q: Q; name:
         <Kpi l="Tickets done" v={q.work.done} s={`of ${q.work.tickets} · ${q.work.bugsFixed} bug${q.work.bugsFixed === 1 ? '' : 's'} fixed`} />
         <Kpi l="Leave" v={lv.matched ? <>{d1(lv.quarter.total)}<small> d</small></> : '—'}
           s={lv.matched ? `${d1(lv.quarter.taken)} taken · ${d1(lv.quarter.planned)} planned${lv.pending.days ? ` · ${d1(lv.pending.days)} awaiting approval` : ''}` : 'not linked to BambooHR'} warn={lv.pending.days > 0} />
+        {q.overtime && <Kpi l="Overtime" v={q.overtime.error && !q.overtime.total.entries ? '—' : <>{d1(q.overtime.total.hours)}<small> h</small></>}
+          s={q.overtime.error && !q.overtime.total.entries ? 'could not be read' : `${q.overtime.total.entries} entr${q.overtime.total.entries === 1 ? 'y' : 'ies'}${q.overtime.total.pending ? ` · ${d1(q.overtime.total.pending)} h awaiting approval` : ''}`} warn={q.overtime.total.pending > 0} />}
       </div>
 
       {q.prompts.length > 0 && (
@@ -236,7 +255,7 @@ export function PersonQuarter({ q, name, site, accountId = null }: { q: Q; name:
       <Section title="Burn by sprint" note="this quarter's sprints they had tickets in, up to the current one · click a sprint for its tickets">
         {q.sprints.length ? <>
           <SprintBurnChart rows={q.sprints} onPick={setPicked} />
-          <p className="small muted">Capacity = focused days after leave. Committed = estimate of their tickets in the sprint. Burned: a past sprint counts a ticket when it was resolved within the sprint's dates (a carried-over ticket counts where it was finished); the current sprint counts done tickets in full and open ones as original − remaining. Epics are not counted.</p>
+          <p className="small muted">Capacity = focused days after leave. Committed = estimate of their tickets in the sprint. Burned: a past sprint counts a ticket when it was resolved within the sprint's dates (a carried-over ticket counts where it was finished); the current sprint counts done tickets in full and open ones as original − remaining. Epics are not counted.{q.overtime ? ' Overtime = hours logged in HR’s Overtime Record with an OT date in the sprint, as days (÷ 6) so it reads against capacity; it is on top of capacity, not part of burned.' : ''}</p>
         </> : <p className="muted small">No sprints this quarter.</p>}
       </Section>
 
@@ -244,7 +263,7 @@ export function PersonQuarter({ q, name, site, accountId = null }: { q: Q; name:
         {q.sprints.length ? <>
           <SprintBars q={q} onPick={setPicked} />
           <div className="rel-scroll"><table className="ov-mini rel-tbl sq-sprints">
-            <thead><tr><th>Sprint</th><th>Dates</th><th className="num">Leave</th><th className="num">Capacity</th><th className="num">Committed</th><th className="num">Burned</th><th className="num">Not burned</th><th className="num">Carried</th><th className="num">Burned %</th><th className="num">Tickets</th><th className="num" title="Tickets moved in from an earlier sprint / moved on to a later one">Moved in · out</th></tr></thead>
+            <thead><tr><th>Sprint</th><th>Dates</th><th className="num">Leave</th><th className="num">Capacity</th><th className="num">Committed</th><th className="num">Burned</th><th className="num">Not burned</th><th className="num">Carried</th><th className="num">Burned %</th><th className="num">Tickets</th><th className="num" title="Tickets moved in from an earlier sprint / moved on to a later one">Moved in · out</th>{q.overtime && <th className="num" title="Overtime dated in the sprint (HR's Overtime Record)">Overtime</th>}</tr></thead>
             <tbody>
               {q.sprints.map((s, i) => (
                 <tr key={s.sprint} className={'sq-pick' + (s.current ? ' sq-cur' : '')} tabIndex={0} onClick={() => setPicked(i)} title={`Show ${name}'s tickets in ${s.label}`}
@@ -260,10 +279,11 @@ export function PersonQuarter({ q, name, site, accountId = null }: { q: Q; name:
                   <td className="num">{s.current ? <span className="muted">—</span> : `${d1(s.carried)} d`}</td>
                   <td className="num">{pc(s.burnedPct)}</td><td className="num">{s.tickets}</td>
                   <td className="num nowrap">{s.movedIn || s.movedOut ? <>{s.movedIn} · <span className={s.movedOut && !s.current ? 'warn-text' : ''}>{s.movedOut}</span></> : <span className="muted">—</span>}</td>
+                  {q.overtime && <td className="num nowrap">{s.ot?.entries ? `${d1(s.ot.hours)} h` : <span className="muted">—</span>}</td>}
                 </tr>
               ))}
               <tr className="rel-total"><td><b>Quarter</b></td><td /><td className="num">{d1(t.leave)} d</td><td className="num"><b>{d1(t.capacity)} d</b></td><td className="num">{d1(t.committed)} d</td>
-                <td className="num"><b>{d1(t.burned)} d</b></td><td className="num"><b>{d1(t.notBurned)} d</b></td><td className="num">{d1(t.carried)} d</td><td className="num">{pc(t.burnedPct)}</td><td className="num">{q.work.tickets}</td><td /></tr>
+                <td className="num"><b>{d1(t.burned)} d</b></td><td className="num"><b>{d1(t.notBurned)} d</b></td><td className="num">{d1(t.carried)} d</td><td className="num">{pc(t.burnedPct)}</td><td className="num">{q.work.tickets}</td><td />{q.overtime && <td className="num"><b>{d1(q.overtime.total.hours)} h</b></td>}</tr>
             </tbody>
           </table></div>
           <p className="small muted">Burned: a finished sprint counts a ticket's original estimate when it was resolved inside the sprint's dates; the current sprint counts done tickets in full and open ones as original − remaining. Not burned = capacity − burned (the current sprint: so far). Carried = committed but not finished in that sprint. Moved: tickets that came in from an earlier sprint · went on to a later one (Jira's Sprint field keeps every sprint a ticket was in).</p>
@@ -305,6 +325,8 @@ export function PersonQuarter({ q, name, site, accountId = null }: { q: Q; name:
         <p className="small muted">{IMPACT.find((x) => x.k === kind)!.note}</p>
         {q.impact[kind].length ? <div className="rel-scroll"><Tickets rows={q.impact[kind]} site={site} /></div> : <p className="muted small">None this quarter.</p>}
       </Section>
+
+      {q.overtime && <QuarterOvertimeSection ot={q.overtime} sprints={q.sprints} name={name} site={site} />}
 
       <Section title="Leave" note="working days off · BambooHR · type not shown">
         {!lv.matched ? <p className="muted small">{name} isn't linked to a BambooHR person, so leave is unknown.</p> : (

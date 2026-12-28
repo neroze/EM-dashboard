@@ -1,5 +1,5 @@
-// Customer-reported bug heatmap (Releases → Customer bugs). Pure: the project
-// registry (what counts as a customer bug, how versions group, per project),
+// Bug heatmap (Releases → Bugs). Pure: the project registry (what counts as a
+// customer-reported, internal or security bug, how versions group, per project),
 // the JQL behind every number, and the aggregation over normalized issues.
 //
 // The board never asks Jira per click: backend/bugHeatmap.ts syncs each
@@ -16,8 +16,21 @@
 
 export type Operator = '>' | '>=' | '<' | '<=' | '=' | '!=' | 'in' | 'not in' | 'is empty' | 'is not empty';
 export const OPERATORS: readonly Operator[] = ['>', '>=', '<', '<=', '=', '!=', 'in', 'not in', 'is empty', 'is not empty'];
-/** one condition a customer-reported bug meets; several are ANDed */
-export interface Criterion { field: string; operator: Operator; value?: string | number | (string | number)[] }
+/** one condition a bug of a type meets; several are ANDed. `orEmpty`: an issue with no value matches too
+ *  ("Zendesk Ticket Count <= 0" alone would skip every bug where the count was never filled in) */
+export interface Criterion { field: string; operator: Operator; value?: string | number | (string | number)[]; orEmpty?: boolean }
+
+/** the bug types the board counts. Customer, internal and security leave out the excluded labels (Snyk files
+ *  bugs with no Zendesk ticket); snyk is the other half of security: the same security criteria, and one of
+ *  the excluded labels (snyk_reported). Security + snyk = every Security = Yes bug, never one twice. A bug can
+ *  be of two types (a customer-reported security bug); counts are distinct bugs, so it counts once. */
+export type BugKind = 'customer' | 'internal' | 'security' | 'snyk';
+export const BUG_KINDS: readonly BugKind[] = ['customer', 'internal', 'security', 'snyk'];
+export const KIND_LABEL: Record<BugKind, string> = { customer: 'Customer reported', internal: 'Internal', security: 'Security', snyk: 'Security (Snyk)' };
+/** the registry criteria each type is built from (snyk shares security's) */
+const KIND_FIELD: Record<BugKind, 'customerReported' | 'internal' | 'security'> = { customer: 'customerReported', internal: 'internal', security: 'security', snyk: 'security' };
+/** the excluded labels: left out of these types, required by snyk */
+const LABEL_EXCLUDED: Record<BugKind, boolean> = { customer: true, internal: true, security: true, snyk: false };
 
 /** exact = the Jira version name; major_minor = "7.11" of "7.11.2.0"; major = "7";
  *  regex = the pattern's first capture group (or whole match). A name the strategy cannot read stays as it is. */
@@ -32,10 +45,14 @@ export interface ProjectConfig {
   enabled: boolean;
   issueTypes: string[];
   customerReported: Criterion[];
+  /** an internal bug: no Zendesk ticket */
+  internal: Criterion[];
+  /** a security bug: Security = Yes */
+  security: Criterion[];
   versionGrouping: { strategy: VersionStrategy; pattern?: string };
   /** Jira components, optionally renamed / merged (map: Jira name → board name) */
   componentGrouping: { strategy: 'jira_components'; map: Record<string, string> };
-  /** issues with any of these labels are not counted; versions / components matching these patterns get no row */
+  /** customer / internal bugs with any of these labels are not counted; versions / components matching these patterns get no row */
   exclude: { labels: string[]; versions: string[]; components: string[] };
   /** optional custom field holding severity (filterable when set) */
   severityField: string | null;
@@ -45,6 +62,8 @@ export interface ProjectConfig {
 export interface RegistryDefaults {
   issueTypes: string[];
   customerReported: Criterion[];
+  internal: Criterion[];
+  security: Criterion[];
   versionGrouping: VersionStrategy;
   dateField: DateField;
   /** only calendar quarters for now (Q1 = Jan–Mar) */
@@ -59,15 +78,20 @@ export interface RegistryDefaults {
 export interface Registry { projects: ProjectConfig[]; defaults: RegistryDefaults }
 
 /** as stored: project entries may leave out anything the defaults cover */
-export type RawProject = Partial<Omit<ProjectConfig, 'versionGrouping' | 'componentGrouping' | 'exclude' | 'customerReported'>> & {
+export type RawProject = Partial<Omit<ProjectConfig, 'versionGrouping' | 'componentGrouping' | 'exclude' | 'customerReported' | 'internal' | 'security'>> & {
   key: string;
   customerReported?: Criterion | Criterion[];
+  internal?: Criterion | Criterion[];
+  security?: Criterion | Criterion[];
   versionGrouping?: VersionStrategy | { strategy: VersionStrategy; pattern?: string };
   componentGrouping?: { strategy?: 'jira_components'; map?: Record<string, string> };
   exclude?: Partial<ProjectConfig['exclude']>;
 };
 
 export const ZENDESK_CRITERION: Criterion = { field: 'Zendesk Ticket Count', operator: '>', value: 0 };
+export const INTERNAL_CRITERION: Criterion = { field: 'Zendesk Ticket Count', operator: '<=', value: 0, orEmpty: true };
+/** "Security" is a Yes/No custom field (checked 2026-12-25: LP has 565 bugs with Security = Yes) */
+export const SECURITY_CRITERION: Criterion = { field: 'Security', operator: '=', value: 'Yes' };
 
 /** what a fresh install starts with (keys checked against Jira on 2026-12-09:
  *  there is no SOAR project — LP-SOAR is LPS) */
@@ -84,10 +108,12 @@ export const DEFAULT_REGISTRY = {
   defaults: {
     issueTypes: ['Bug'],
     customerReported: [ZENDESK_CRITERION],
+    internal: [INTERNAL_CRITERION],
+    security: [SECURITY_CRITERION],
     versionGrouping: 'exact',
     dateField: 'created',
     quarterType: 'calendar',
-    // Snyk files bugs too, and links no Zendesk ticket; kept out like the release board's "customer" count
+    // Snyk files bugs too, and links no Zendesk ticket; kept out of customer and internal (not security)
     excludeLabels: ['snyk_reported'],
     historyYears: 3,
     refreshMinutes: 60,
@@ -111,7 +137,8 @@ function cleanCriteria(v: unknown, path: string, errors: string[]): Criterion[] 
     const value = c?.value;
     if (needsValue && (value === undefined || value === null || value === '')) { errors.push(`${path}: "${field} ${operator}" needs a value`); continue; }
     if ((operator === 'in' || operator === 'not in') && !Array.isArray(value)) { errors.push(`${path}: "${operator}" takes a list of values`); continue; }
-    out.push(needsValue ? { field, operator, value: Array.isArray(value) ? value.map((x) => (typeof x === 'number' ? x : String(x))) : typeof value === 'number' ? value : String(value) } : { field, operator });
+    const orEmpty = c?.orEmpty === true && needsValue ? { orEmpty: true } : {};
+    out.push(needsValue ? { field, operator, value: Array.isArray(value) ? value.map((x) => (typeof x === 'number' ? x : String(x))) : typeof value === 'number' ? value : String(value), ...orEmpty } : { field, operator });
   }
   return out;
 }
@@ -143,6 +170,8 @@ export function cleanRegistry(raw: unknown): { registry: Registry; errors: strin
   const defaults: RegistryDefaults = {
     issueTypes: strs(d.issueTypes).length ? strs(d.issueTypes) : D.issueTypes,
     customerReported: cleanCriteria(d.customerReported, 'defaults.customerReported', errors) ?? D.customerReported,
+    internal: cleanCriteria(d.internal, 'defaults.internal', errors) ?? D.internal,
+    security: cleanCriteria(d.security, 'defaults.security', errors) ?? D.security,
     versionGrouping: cleanStrategy(d.versionGrouping, 'defaults.versionGrouping', errors)?.strategy ?? D.versionGrouping,
     dateField: dateOk(d.dateField) ? d.dateField : D.dateField,
     quarterType: 'calendar',
@@ -170,6 +199,8 @@ export function cleanRegistry(raw: unknown): { registry: Registry; errors: strin
       enabled: p.enabled !== false,
       issueTypes: strs(p.issueTypes).length ? strs(p.issueTypes) : defaults.issueTypes,
       customerReported: cleanCriteria(p.customerReported, `${at}.customerReported`, errors) ?? defaults.customerReported,
+      internal: cleanCriteria(p.internal, `${at}.internal`, errors) ?? defaults.internal,
+      security: cleanCriteria(p.security, `${at}.security`, errors) ?? defaults.security,
       versionGrouping: cleanStrategy(p.versionGrouping, `${at}.versionGrouping`, errors) ?? { strategy: defaults.versionGrouping },
       componentGrouping: { strategy: 'jira_components', map },
       exclude: {
@@ -184,9 +215,14 @@ export function cleanRegistry(raw: unknown): { registry: Registry; errors: strin
   return { registry: { projects, defaults }, errors };
 }
 
+/** how the sync reads and stores a project; bump it whenever that changes, so every project is re-read in full.
+ *  2: one search per bug type, rows carry their types (rows from an older sync have none and count as customer).
+ *  3: security split in two: security (not snyk_reported) and snyk (snyk_reported). */
+export const SYNC_FORMAT = 3;
+
 /** a stable fingerprint of what a project's synced rows depend on: when it changes the project is re-synced in full */
 export function syncHash(p: ProjectConfig, historyYears: number): string {
-  return JSON.stringify([p.issueTypes, p.customerReported, p.exclude.labels, p.severityField, p.dateField, historyYears]);
+  return JSON.stringify([SYNC_FORMAT, p.issueTypes, p.customerReported, p.internal, p.security, p.exclude.labels, p.severityField, p.dateField, historyYears]);
 }
 
 // ── versions & components ──────────────────────────────────────────────────
@@ -240,8 +276,10 @@ const matchesAny = (name: string, patterns: string[]) => patterns.some((p) => { 
 // ── issues ──────────────────────────────────────────────────────────────────
 
 export type BugCat = 'todo' | 'inprogress' | 'done';
-/** one synced customer-reported bug (versions / components are Jira's names, scoped by its project) */
+/** one synced bug (versions / components are Jira's names, scoped by its project) */
 export interface BugIssue {
+  /** the types it matched when synced; absent = customer (rows synced before types existed) */
+  kinds?: BugKind[];
   key: string; project: string; summary: string;
   status: string; cat: BugCat; priority: string | null; severity: string | null;
   /** YYYY-MM-DD of the project's dateField: what places it in a quarter */
@@ -257,10 +295,11 @@ export interface JiraField { id: string; name: string; custom: boolean; clauseNa
 export const q = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 const lit = (v: string | number) => (typeof v === 'number' ? String(v) : /^-?\d+(\.\d+)?$/.test(v) ? v : q(v));
 
-/** a field named in the registry (its name, or its id) → its JQL reference and its id; null = Jira has no such field */
+/** a field named in the registry (its name, or its id) → its JQL reference and its id; null = Jira has no such field.
+ *  The name wins: "Security" is the custom Yes/No field, while the id "security" is Jira's built-in Security Level. */
 export function resolveField(name: string, fields: JiraField[]): { ref: string; id: string } | null {
   const n = name.trim().toLowerCase();
-  const f = fields.find((x) => x.id.toLowerCase() === n) ?? fields.find((x) => x.name.trim().toLowerCase() === n);
+  const f = fields.find((x) => x.name.trim().toLowerCase() === n) ?? fields.find((x) => x.id.toLowerCase() === n);
   if (!f) return null;
   const num = f.id.match(/^customfield_(\d+)$/)?.[1];
   return { id: f.id, ref: num ? `cf[${num}]` : f.clauseNames?.[0] ?? f.id };
@@ -269,20 +308,35 @@ export function resolveField(name: string, fields: JiraField[]): { ref: string; 
 export const DATE_JQL: Record<DateField, string> = { created: 'created', resolved: 'resolved', updated: 'updated' };
 export const DATE_RAW: Record<DateField, string> = { created: 'created', resolved: 'resolutiondate', updated: 'updated' };
 
-/** the JQL that selects a project's customer-reported bugs (no date range); throws when a criterion's field is unknown */
-export function projectJql(p: ProjectConfig, fields: JiraField[]): string {
-  const parts = [`project = ${p.key}`, `issuetype in (${p.issueTypes.map(q).join(', ')})`];
-  for (const c of p.customerReported) {
+/** one bug type's conditions as JQL (ANDed; '' = none); throws when a criterion's field is unknown */
+export function kindJql(p: ProjectConfig, kind: BugKind, fields: JiraField[]): string {
+  const parts: string[] = [];
+  for (const c of p[KIND_FIELD[kind]]) {
     const f = resolveField(c.field, fields);
-    if (!f) throw new Error(`${p.key}: Jira has no field "${c.field}" (customer-reported criterion)`);
-    if (c.operator === 'is empty' || c.operator === 'is not empty') parts.push(`${f.ref} ${c.operator.toUpperCase()}`);
-    else if (c.operator === 'in' || c.operator === 'not in') parts.push(`${f.ref} ${c.operator.toUpperCase()} (${(c.value as (string | number)[]).map(lit).join(', ')})`);
-    else parts.push(`${f.ref} ${c.operator} ${lit(c.value as string | number)}`);
+    if (!f) throw new Error(`${p.key}: Jira has no field "${c.field}" (${KIND_LABEL[kind].toLowerCase()} criterion)`);
+    let x: string;
+    if (c.operator === 'is empty' || c.operator === 'is not empty') x = `${f.ref} ${c.operator.toUpperCase()}`;
+    else if (c.operator === 'in' || c.operator === 'not in') x = `${f.ref} ${c.operator.toUpperCase()} (${(c.value as (string | number)[]).map(lit).join(', ')})`;
+    else x = `${f.ref} ${c.operator} ${lit(c.value as string | number)}`;
+    parts.push(c.orEmpty ? `(${f.ref} IS EMPTY OR ${x})` : x);
   }
   // "labels not in (x)" alone would also drop every unlabelled issue
-  if (p.exclude.labels.length) parts.push(`(labels is EMPTY OR labels not in (${p.exclude.labels.map(q).join(', ')}))`);
+  if (LABEL_EXCLUDED[kind] && p.exclude.labels.length) parts.push(`(labels is EMPTY OR labels not in (${p.exclude.labels.map(q).join(', ')}))`);
+  // snyk: one of the excluded labels; with none configured no bug is one (valid JQL that matches nothing)
+  if (kind === 'snyk') parts.push(p.exclude.labels.length ? `labels in (${p.exclude.labels.map(q).join(', ')})` : 'labels is EMPTY AND labels is not EMPTY');
   return parts.join(' AND ');
 }
+
+/** the JQL that selects a project's bugs of the given types (no date range); throws when a criterion's field is unknown */
+export function projectJql(p: ProjectConfig, fields: JiraField[], kinds: readonly BugKind[] = ['customer']): string {
+  const parts = [`project = ${p.key}`, `issuetype in (${p.issueTypes.map(q).join(', ')})`];
+  const conds = [...new Set(kinds)].map((k) => kindJql(p, k, fields));
+  if (conds.length === 1) { if (conds[0]) parts.push(conds[0]); }
+  else if (conds.length > 1 && conds.every(Boolean)) parts.push(`(${conds.map((c) => `(${c})`).join(' OR ')})`);
+  return parts.join(' AND ');
+}
+/** a bug's types: what it matched when synced */
+export const kindsOf = (i: { kinds?: BugKind[] }): BugKind[] => i.kinds ?? ['customer'];
 
 export const rangeJql = (p: ProjectConfig, from: string, toExcl: string) => `${DATE_JQL[p.dateField]} >= "${from}" AND ${DATE_JQL[p.dateField]} < "${toExcl}"`;
 
@@ -316,11 +370,14 @@ export type Granularity = 'exact' | 'family';
 export interface HeatQuery {
   projects: string[];
   year: number;
-  /** 0 = the whole year (columns Q1–Q4); 1–4 = that quarter (columns its months) */
+  /** 0 = the whole year (columns Q1–Q4); 1–4 = that quarter (columns its months);
+   *  ALL_MONTHS (5) = the whole year by month (columns Jan–Dec) */
   quarter: number;
   /** the portfolio's rows */
   groupBy: Dim;
   granularity: Granularity;
+  /** the bug types counted (a bug of any of them); default customer */
+  kinds?: BugKind[];
   /** versions: a bug affecting several versions counts once, under the oldest one (where it was introduced) */
   earliest?: boolean;
   priority?: string[]; status?: string[]; severity?: string[];
@@ -334,9 +391,23 @@ export interface HeatRow { id: string; label: string; project: string; projectNa
   /** components view: the row's bugs counted per severity, most severe first; absent when none has one */
   severities?: SevCount[] }
 export interface SevCount { severity: string; n: number; open: number; rank: number; jql: string | null;
-  /** the same bugs per quarter (per month when one quarter is picked) */
+  /** the same bugs per quarter (per month when a quarter or the year by month is picked) */
   cols: { id: string; label: string; n: number; jql: string | null }[] }
-export interface IssueRow { key: string; project: string; summary: string; status: string; cat: BugCat; priority: string | null; severity: string | null; date: string; versions: string[]; components: string[] }
+export interface IssueRow { key: string; project: string; summary: string; status: string; cat: BugCat; priority: string | null; severity: string | null; date: string; versions: string[]; components: string[]; kinds: BugKind[] }
+/** some bugs split by status category (open = To Do), each part with the JQL for exactly those bugs */
+export interface StatusCounts {
+  total: number; todo: number; inprogress: number; done: number;
+  jql: { total: string | null; todo: string | null; inprogress: string | null; done: string | null };
+}
+/** the period's bugs by status: per month (the year's twelve, or a quarter's three) and per project */
+export interface StatusView {
+  months: ({ id: string; label: string } & StatusCounts)[];
+  /** every selected project that has synced (an unsynced one has no counts, not zeros) */
+  projects: ({ project: string; name: string } & StatusCounts)[];
+  all: StatusCounts;
+}
+export const STATUS_JQL: Record<BugCat, string> = { todo: 'statusCategory = "To Do"', inprogress: 'statusCategory = "In Progress"', done: 'statusCategory = Done' };
+
 export interface HeatView {
   level: Level; title: string;
   rowDim: Dim | null;
@@ -350,15 +421,26 @@ export interface HeatView {
   jql: string | null;
   facets: { priority: { value: string; n: number }[]; status: { value: string; n: number }[]; severity: { value: string; n: number }[] };
   years: number[];
+  /** the selection at a glance (distinct bugs; the open/all toggle left out): how many, how many still open,
+   *  and how many of each type — every type, picked or not, so the board can show what the others hold */
+  summary: { total: number; open: number; inprogress: number; done: number; kinds: Record<BugKind, number>;
+    /** each count's bugs in Jira (the open/all toggle left out, like the counts) */
+    jql?: { total: string | null; open: string | null; inprogress: string | null; done: string | null } };
+  /** the portfolio level only: the same bugs by status, per month and per project */
+  status?: StatusView;
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
 export const quarterOfDate = (d: string) => Math.floor((Number(d.slice(5, 7)) - 1) / 3) + 1;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-/** the period columns: Q1–Q4 of the year, or the three months of one quarter; `to` is exclusive */
+/** the `quarter` value that means the whole year with a column per month */
+export const ALL_MONTHS = 5;
+
+/** the period columns: Q1–Q4 of the year, the three months of one quarter, or all twelve months (ALL_MONTHS); `to` is exclusive */
 export function periodColumns(year: number, quarter: number): { id: string; label: string; from: string; to: string }[] {
   const end = (y: number, m: number) => (m > 12 ? `${y + 1}-01-01` : `${y}-${pad(m)}-01`);
+  if (quarter === ALL_MONTHS) return MONTHS.map((label, i) => ({ id: `${year}-${pad(i + 1)}`, label, from: `${year}-${pad(i + 1)}-01`, to: end(year, i + 2) }));
   if (!quarter) return [1, 2, 3, 4].map((n) => ({ id: `Q${n}`, label: `Q${n}`, from: `${year}-${pad(n * 3 - 2)}-01`, to: end(year, n * 3 + 1) }));
   return [0, 1, 2].map((i) => { const m = quarter * 3 - 2 + i; return { id: `${year}-${pad(m)}`, label: MONTHS[m - 1], from: `${year}-${pad(m)}-01`, to: end(year, m + 1) }; });
 }
@@ -374,10 +456,10 @@ export function colRange(year: number, col: string): { from: string; to: string 
 /** what the board's JQL needs from Jira's field list: each project's base JQL (null + error when it cannot be built) */
 export interface JqlContext { base: Map<string, string>; severityRef: Map<string, string | null> }
 
-export function jqlContext(projects: ProjectConfig[], fields: JiraField[]): { ctx: JqlContext; errors: Map<string, string> } {
+export function jqlContext(projects: ProjectConfig[], fields: JiraField[], kinds: readonly BugKind[] = ['customer']): { ctx: JqlContext; errors: Map<string, string> } {
   const base = new Map<string, string>(), severityRef = new Map<string, string | null>(), errors = new Map<string, string>();
   for (const p of projects) {
-    try { base.set(p.key, projectJql(p, fields)); } catch (e) { errors.set(p.key, e instanceof Error ? e.message : String(e)); }
+    try { base.set(p.key, projectJql(p, fields, kinds)); } catch (e) { errors.set(p.key, e instanceof Error ? e.message : String(e)); }
     severityRef.set(p.key, p.severityField ? resolveField(p.severityField, fields)?.ref ?? null : null);
   }
   return { ctx: { base, severityRef }, errors };
@@ -440,12 +522,15 @@ export function heatmap(issues: BugIssue[], projects: ProjectConfig[], query: He
   const scoped = scope.project ? sel.filter((p) => p.key === scope.project) : sel;
   const scopedKeys = new Set(scoped.map((p) => p.key));
   const yearFrom = `${query.year}-01-01`, yearTo = `${query.year + 1}-01-01`;
-  const qtr = query.quarter >= 1 && query.quarter <= 4 ? query.quarter : 0;
+  // the columns (0, a quarter or ALL_MONTHS); the period is the year unless one quarter is picked
+  const qtr = query.quarter >= 1 && query.quarter <= ALL_MONTHS ? query.quarter : 0;
   const colRangeScope = scope.col ? colRange(query.year, scope.col) : null;
-  const period = colRangeScope ?? (qtr ? { from: periodColumns(query.year, qtr)[0].from, to: periodColumns(query.year, qtr)[2].to } : { from: yearFrom, to: yearTo });
+  const period = colRangeScope ?? (qtr && qtr !== ALL_MONTHS ? { from: periodColumns(query.year, qtr)[0].from, to: periodColumns(query.year, qtr)[2].to } : { from: yearFrom, to: yearTo });
 
-  // the year's issues in the selected projects: what the facets count
-  const inYear = issues.filter((i) => scopedKeys.has(i.project) && i.date >= period.from && i.date < period.to);
+  // the year's issues of the chosen types in the selected projects: what the facets count
+  const kinds = new Set(query.kinds?.length ? query.kinds : ['customer']);
+  const inPeriod = issues.filter((i) => scopedKeys.has(i.project) && i.date >= period.from && i.date < period.to);
+  const inYear = inPeriod.filter((i) => kindsOf(i).some((k) => kinds.has(k)));
   const facet = (f: (i: BugIssue) => string | null) => {
     const n = new Map<string, number>();
     for (const i of inYear) { const v = f(i); if (v) n.set(v, (n.get(v) ?? 0) + 1); }
@@ -453,17 +538,17 @@ export function heatmap(issues: BugIssue[], projects: ProjectConfig[], query: He
   };
   const facets = { priority: facet((i) => i.priority), status: facet((i) => i.status), severity: facet((i) => i.severity) };
   const pri = new Set(query.priority ?? []), st = new Set(query.status ?? []), sev = new Set(query.severity ?? []);
-  const filtered = inYear.filter((i) => (!pri.size || pri.has(i.priority ?? '')) && (!st.size || st.has(i.status)) && (!sev.size || sev.has(i.severity ?? ''))
-    && (!scope.open || i.cat !== 'done'));
+  const passes = (i: BugIssue) => (!pri.size || pri.has(i.priority ?? '')) && (!st.size || st.has(i.status)) && (!sev.size || sev.has(i.severity ?? ''));
+  const filtered = inYear.filter((i) => passes(i) && (!scope.open || i.cat !== 'done'));
 
   // the filters as JQL (per project: severity is each project's own field)
-  const filterJql = (p: string) => {
+  const filterJql = (p: string, withOpen = true) => {
     const parts: string[] = [];
     if (pri.size) parts.push(`priority in (${[...pri].map(q).join(', ')})`);
     if (st.size) parts.push(`status in (${[...st].map(q).join(', ')})`);
     const sr = ctx.severityRef.get(p);
     if (sev.size && sr) parts.push(`${sr} in (${[...sev].map(q).join(', ')})`);
-    if (scope.open) parts.push('statusCategory != Done');
+    if (scope.open && withOpen) parts.push('statusCategory != Done');
     return parts;
   };
   // scope narrowing (version / component chosen higher up), applied to issues and JQL alike
@@ -477,7 +562,16 @@ export function heatmap(issues: BugIssue[], projects: ProjectConfig[], query: He
     return [...(namesOf.get(project) ?? [])].filter((v) => !matchesAny(v, p.exclude.versions) && compareVersions(versionKey(v, p, query.granularity), row) > 0).sort();
   };
   const scopeGroups = (i: BugIssue, dim: 'version' | 'component', want: string) => groupsOf(i, dim, cfg.get(i.project)!, query.granularity, earliest).filter((g) => label(g.id) === want);
-  const inScope = filtered.filter((i) => (!scope.version || scopeGroups(i, 'version', scope.version).length) && (!scope.component || scopeGroups(i, 'component', scope.component).length));
+  const scoped1 = (i: BugIssue) => (!scope.version || scopeGroups(i, 'version', scope.version).length > 0) && (!scope.component || scopeGroups(i, 'component', scope.component).length > 0);
+  const inScope = filtered.filter(scoped1);
+  // the summary: the same selection, before the open toggle; type counts before the type filter
+  const sumBase = inPeriod.filter((i) => passes(i) && scoped1(i));
+  const picked = sumBase.filter((i) => kindsOf(i).some((k) => kinds.has(k)));
+  const summary: HeatView['summary'] = {
+    total: picked.length, open: picked.filter((i) => i.cat !== 'done').length,
+    inprogress: picked.filter((i) => i.cat === 'inprogress').length, done: picked.filter((i) => i.cat === 'done').length,
+    kinds: Object.fromEntries(BUG_KINDS.map((k) => [k, sumBase.filter((i) => kindsOf(i).includes(k)).length])) as Record<BugKind, number>,
+  };
   const scopeJira = (dim: 'version' | 'component', want: string, project: string) => {
     const s = new Set<string>();
     for (const i of inScope) if (i.project === project) for (const g of scopeGroups(i, dim, want)) if (g.jira) s.add(g.jira);
@@ -488,11 +582,11 @@ export function heatmap(issues: BugIssue[], projects: ProjectConfig[], query: He
     ...(scope.component ? [scopeJira('component', scope.component, p)] : []),
   ];
   /** JQL for some projects' issues in a date range, plus extra per-project clauses */
-  const jqlFor = (keys: string[], from: string, to: string, extra: (p: string) => string[] = () => []): string | null => {
+  const jqlFor = (keys: string[], from: string, to: string, extra: (p: string) => string[] = () => [], withOpen = true): string | null => {
     const parts = keys.filter((k) => ctx.base.has(k)).map((k) => {
       const p = cfg.get(k)!;
       // projectJql always starts "project = K AND …": the rest is what combineJql may share between projects
-      const rest = [ctx.base.get(k)!.slice(`project = ${k} AND `.length), rangeJql(p, from, to), ...scopeJql(k), ...filterJql(k), ...extra(k)].join(' AND ');
+      const rest = [ctx.base.get(k)!.slice(`project = ${k} AND `.length), rangeJql(p, from, to), ...scopeJql(k), ...filterJql(k, withOpen), ...extra(k)].join(' AND ');
       return { project: k, rest };
     });
     if (!parts.length) return null;
@@ -500,14 +594,39 @@ export function heatmap(issues: BugIssue[], projects: ProjectConfig[], query: He
   };
 
   const viewJql = jqlFor(scoped.map((p) => p.key), period.from, period.to);
-  const base = { years, facets };
+  {
+    const keys = scoped.map((p) => p.key), sj = (c: string | null) => jqlFor(keys, period.from, period.to, () => (c ? [c] : []), false);
+    summary.jql = { total: sj(null), open: sj('statusCategory != Done'), inprogress: sj(STATUS_JQL.inprogress), done: sj(STATUS_JQL.done) };
+  }
+  const base = { years, facets, summary };
   const scopeTitle = [scope.project ? (cfg.get(scope.project)?.name ?? scope.project) : null, scope.version, scope.component, scope.col, scope.open ? 'open' : null].filter(Boolean).join(' · ');
 
   if (query.level === 'issues') {
-    const rows = inScope.map((i): IssueRow => ({ key: i.key, project: i.project, summary: i.summary, status: i.status, cat: i.cat, priority: i.priority, severity: i.severity, date: i.date, versions: i.versions, components: i.components }))
+    const rows = inScope.map((i): IssueRow => ({ key: i.key, project: i.project, summary: i.summary, status: i.status, cat: i.cat, priority: i.priority, severity: i.severity, date: i.date, versions: i.versions, components: i.components, kinds: kindsOf(i) }))
       .sort((a, b) => b.date.localeCompare(a.date) || b.key.localeCompare(a.key, undefined, { numeric: true }));
     const empty: HeatRow = { id: 'total', label: 'Total', project: '', projectName: '', cells: [], total: { value: rows.length, jql: viewJql } };
     return { ...base, level: 'issues', title: scopeTitle || 'Issues', rowDim: null, columns: [], rows: [], totals: empty, max: 0, issues: rows, jql: viewJql };
+  }
+
+  // by status: per month of the period and per project (the grid's filters and scope apply)
+  let status: StatusView | undefined;
+  if (query.level === 'portfolio') {
+    const counts = (list: BugIssue[], keys: string[], from: string, to: string): StatusCounts => ({
+      total: list.length,
+      todo: list.filter((i) => i.cat === 'todo').length, inprogress: list.filter((i) => i.cat === 'inprogress').length, done: list.filter((i) => i.cat === 'done').length,
+      jql: {
+        total: jqlFor(keys, from, to),
+        todo: jqlFor(keys, from, to, () => [STATUS_JQL.todo]), inprogress: jqlFor(keys, from, to, () => [STATUS_JQL.inprogress]), done: jqlFor(keys, from, to, () => [STATUS_JQL.done]),
+      },
+    });
+    const allKeys = scoped.map((p) => p.key);
+    const months = periodColumns(query.year, qtr && qtr !== ALL_MONTHS ? qtr : ALL_MONTHS)
+      .filter((c) => !colRangeScope || (c.from >= colRangeScope.from && c.to <= colRangeScope.to));
+    status = {
+      months: months.map((c) => ({ id: c.id, label: c.label, ...counts(inScope.filter((i) => i.date >= c.from && i.date < c.to), allKeys, c.from, c.to) })),
+      projects: scoped.filter((p) => loaded.has(p.key)).map((p) => ({ project: p.key, name: p.name, ...counts(inScope.filter((i) => i.project === p.key), [p.key], period.from, period.to) })),
+      all: counts(inScope, allKeys, period.from, period.to),
+    };
   }
 
   // rows × columns
@@ -599,15 +718,15 @@ export function heatmap(issues: BugIssue[], projects: ProjectConfig[], query: He
   };
   const max = Math.max(0, ...rows.flatMap((r) => r.cells.map((c) => c.value ?? 0)));
   const title = query.level === 'portfolio' ? `By ${rowDim}` : query.level === 'project' ? `${scopeTitle} · ${earliest ? 'earliest affected version' : 'affected versions'}` : `${scopeTitle || 'All projects'} · components`;
-  return { ...base, level: query.level, title, rowDim, columns: cols.map(({ id, label, from, to }) => ({ id, label, from, to })), rows, totals, max, issues: [], jql: viewJql };
+  return { ...base, status, level: query.level, title, rowDim, columns: cols.map(({ id, label, from, to }) => ({ id, label, from, to })), rows, totals, max, issues: [], jql: viewJql };
 }
 
 /** the view as a table for CSV / Excel */
 export function heatTable(v: HeatView): { headers: string[]; rows: (string | number)[][] } {
   if (v.level === 'issues') {
     return {
-      headers: ['Key', 'Project', 'Summary', 'Status', 'Priority', 'Severity', 'Date', 'Affected versions', 'Components'],
-      rows: v.issues.map((i) => [i.key, i.project, i.summary, i.status, i.priority ?? '', i.severity ?? '', i.date, i.versions.join(', '), i.components.join(', ')]),
+      headers: ['Key', 'Project', 'Type', 'Summary', 'Status', 'Priority', 'Severity', 'Date', 'Affected versions', 'Components'],
+      rows: v.issues.map((i) => [i.key, i.project, i.kinds.map((k) => KIND_LABEL[k]).join(', '), i.summary, i.status, i.priority ?? '', i.severity ?? '', i.date, i.versions.join(', '), i.components.join(', ')]),
     };
   }
   const head = v.rowDim === 'project' ? ['Project'] : ['Project', v.rowDim === 'version' ? 'Affected version' : 'Component'];
@@ -629,9 +748,10 @@ export function cleanQuery(raw: unknown, thisYear: number): HeatQuery {
   return {
     projects: list(r.projects),
     year: Number.isInteger(r.year) && r.year >= 2000 && r.year <= 2100 ? r.year : thisYear,
-    quarter: Number.isInteger(r.quarter) && r.quarter >= 0 && r.quarter <= 4 ? r.quarter : 0,
+    quarter: Number.isInteger(r.quarter) && r.quarter >= 0 && r.quarter <= ALL_MONTHS ? r.quarter : 0,
     groupBy: r.groupBy === 'version' || r.groupBy === 'component' ? r.groupBy : 'project',
     granularity: r.granularity === 'exact' ? 'exact' : 'family',
+    kinds: (() => { const k = list(r.kinds).filter((x): x is BugKind => (BUG_KINDS as readonly string[]).includes(x)); return k.length ? [...new Set(k)] : ['customer']; })(),
     earliest: r.earliest === true || undefined,
     priority: list(r.priority), status: list(r.status), severity: list(r.severity),
     level: r.level === 'project' || r.level === 'component' || r.level === 'issues' ? r.level : 'portfolio',

@@ -1,0 +1,87 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { hoursBetween, otEntryOf, otMonthsFor, otPeriod, otSummary, taskText, type OtEntry } from '../backend/domain/overtime.ts';
+import { historyOvertime, personSprint, type PersonIssue, type SprintHistory, type SprintRow } from '../backend/domain/sprintReport.ts';
+
+// column names as HR's "Overtime Record (December 2026)" database has them (ids are made up)
+const A = '712020:00000000-0000-4000-8000-000000000001', B = '5dc3d0e128be230df5800000';
+const row = (o: Partial<Record<string, string>>) => ({
+  'OT Date': '', 'OT Task': '', 'Name of Employee': '', 'Type of OT': '', 'Start time': '', 'End Time': '', 'OT in Hours': '', 'Recorded By': '', 'Approved By': '', ...o,
+} as Record<string, string>);
+
+test('otPeriod: pay month = 26th of the month before to the 25th, from either title', () => {
+  assert.deepEqual(otPeriod('December 2026 (26th November to 25th December)'), { month: '2026-12', from: '2026-11-26', to: '2026-12-25' });
+  assert.deepEqual(otPeriod('Overtime Record (Jan 2026)'), { month: '2026-01', from: '2025-12-26', to: '2026-01-25' });
+  assert.deepEqual(otPeriod('March 2026 ( 26th Feb to 25th March)'), { month: '2026-03', from: '2026-02-26', to: '2026-03-25' });
+  assert.equal(otPeriod('Shift notes'), null);
+});
+
+test('otMonthsFor: overlapping months plus later ones that may hold late entries', () => {
+  const ms = ['Oct 2026', 'Nov 2026', 'Dec 2026', 'Jan 2027', 'Mar 2027'].map((t) => ({ t, ...otPeriod(t)! }));
+  assert.deepEqual(otMonthsFor(ms, '2026-11-20', '2026-12-10').map((m) => m.t), ['Nov 2026', 'Dec 2026', 'Jan 2027']);
+});
+
+test('hoursBetween: HHMM, past midnight wraps', () => {
+  assert.equal(hoursBetween(1800, 100), 7);
+  assert.equal(hoursBetween(1900, 2300), 4);
+  assert.equal(hoursBetween(1730, 2000), 2.5);
+  assert.equal(hoursBetween(null, 2000), null);
+  assert.equal(hoursBetween(1790, 2000), null);
+});
+
+test('otEntryOf: reads a row, skips blanks, approval from Approved By, hours from times when blank', () => {
+  assert.deepEqual(otEntryOf(row({ 'OT Date': '2026-12-07', 'OT Task': 'Release build', 'Name of Employee': A, 'Type of OT': 'Evening', 'Start time': '1800', 'End Time': '0100', 'OT in Hours': '7', 'Approved By': B })),
+    { date: '2026-12-07', person: A, start: 1800, end: 100, hours: 7, task: 'Release build', type: 'Evening', approved: true });
+  assert.equal(otEntryOf(row({})), null);
+  const e = otEntryOf(row({ 'OT Date': '2026-12-08', 'Name of Employee': A, 'Start time': '1700', 'End Time': '2100' }))!;
+  assert.equal(e.hours, 4); assert.equal(e.approved, false); assert.equal(e.type, 'Other');
+  assert.equal(otEntryOf(row({ 'OT Date': '2026-10-19', 'Name of Employee': B, 'OT in Hours': '-6' }))!.hours, -6); // HR adjustment
+});
+
+test('taskText: Jira links become keys', () => {
+  assert.deepEqual(taskText('https://logpoint.atlassian.net/jira/browse/LP-79078 '), { text: 'LP-79078', keys: ['LP-79078'] });
+  assert.deepEqual(taskText('Perf test: https://logpoint.atlassian.net/browse/LP-78967 ; query LP-78966'), { text: 'Perf test: LP-78967 ; query LP-78966', keys: ['LP-78967', 'LP-78966'] });
+});
+
+const E = (date: string, hours: number, o: Partial<OtEntry> = {}): OtEntry => ({ date, hours, person: A, task: 't', type: 'Evening', start: null, end: null, approved: true, ...o });
+
+test('otSummary: one person, inclusive dates, approved vs awaiting, by type', () => {
+  const s = otSummary([E('2026-11-27', 4), E('2026-11-29', 11, { type: 'Weekend', approved: false }), E('2026-12-10', 3), E('2026-12-11', 5), E('2026-12-01', 9, { person: B })], A, '2026-11-27', '2026-12-10');
+  assert.equal(s.entries, 3); assert.equal(s.hours, 18); assert.equal(s.approved, 7); assert.equal(s.pending, 11); assert.equal(s.days, 3);
+  assert.deepEqual(s.byType, [{ type: 'Weekend', hours: 11, entries: 1 }, { type: 'Evening', hours: 7, entries: 2 }]);
+});
+
+test('personSprint: overtime in the current sprint and per quarter sprint, outside-sprint OT kept apart', () => {
+  const s1 = { id: '1', name: 'S1', start: '2026-11-27', end: '2026-12-10', state: 'closed' }, s2 = { id: '2', name: 'S2', start: '2026-12-11', end: '2026-12-24', state: 'active' };
+  const rows: SprintRow[] = [{ name: 'SOCWorkflow_Q4_26Sprint5', id: '1', start: '2026-11-27', end: '2026-12-10', team: 'soc' }, { name: 'SOCWorkflow_Q4_26Sprint6', id: '2', start: '2026-12-11', end: '2026-12-24', team: 'soc' }];
+  const issue = (key: string, ref: typeof s1): PersonIssue => ({
+    key, project: 'LP', summary: 'x', type: 'Task', isBug: false, status: 'Done', cat: 'done', components: ['Web Configuration'], labels: [],
+    assignee: { accountId: A, name: 'Pat', email: null }, origSec: 6 * 3600, remSec: 0, spentSec: 0, container: false, due: null,
+    sprintIds: [ref.id], sprintRefs: [ref], resolved: ref.start,
+  });
+  const ctx = { resolve: () => ({ id: null, name: 'Pat' }), day: () => ({ working: true, out: 0 }) } as any;
+  const ot = { person: A, source: { entries: [E('2026-12-01', 4), E('2026-12-15', 5, { approved: false }), E('2026-11-20', 2)], links: [], error: null } };
+  const p = personSprint([issue('LP-1', s1), issue('LP-2', s2)], rows, '2026-12-16', ctx, 'Pat', undefined, ot);
+  assert.equal(p.overtime?.sprint?.hours, 5);
+  assert.equal(p.overtime?.sprint?.pending, 5);
+  assert.deepEqual(p.quarter?.sprints.map((s) => s.ot?.hours), [4, 5]);
+  assert.equal(p.quarter?.overtime?.total.hours, 9);
+  assert.equal(p.quarter?.overtime?.outside.hours, 2); // 20 Nov: in Q4, before sprint 1 — shown apart, not in the total
+});
+
+test('historyOvertime: per person, one summary per team sprint, matched by account id', () => {
+  const burn = { capacity: 8, committed: 6, burned: 4, carried: 0, burnedPct: 0.5, committedPct: 0.75, tickets: 2, current: false };
+  const sprints = [{ name: 'S5', label: 'S5', start: '2026-11-27', end: '2026-12-10' }, { name: 'S6', label: 'S6', start: '2026-12-11', end: '2026-12-24' }];
+  const h: SprintHistory = { sprints, people: {
+    Ana: sprints.map((s) => ({ ...burn, sprint: s.name, label: s.label, start: s.start, end: s.end })),
+    Ben: sprints.map((s) => ({ ...burn, sprint: s.name, label: s.label, start: s.start, end: s.end })),
+    NoAccount: [],
+  } };
+  const src = { entries: [E('2026-12-01', 3), E('2026-12-15', 2), E('2026-12-16', 1.5, { approved: false }), E('2026-12-15', 4, { person: B }), E('2026-12-28', 9)], links: [], error: null };
+  const o = historyOvertime(h, new Map([['Ana', A], ['Ben', B]]), src);
+  assert.deepEqual(o.people.Ana.map((x) => x.hours), [3, 3.5]);
+  assert.equal(o.people.Ana[1].pending, 1.5);
+  assert.deepEqual(o.people.Ben.map((x) => x.hours), [0, 4]);
+  assert.equal(o.people.NoAccount, undefined);
+  assert.equal(o.error, null);
+});

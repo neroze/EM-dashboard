@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  cleanQuery, cleanRegistry, combineJql, compareVersions, DEFAULT_REGISTRY, heatmap, heatTable, jqlContext, NO_VERSION, projectJql, severityRank, versionGroup,
+  ALL_MONTHS, cleanQuery, cleanRegistry, combineJql, compareVersions, DEFAULT_REGISTRY, heatmap, heatTable, jqlContext, NO_VERSION, projectJql, resolveField, severityRank, versionGroup,
   type BugIssue, type HeatQuery, type JiraField,
 } from '../backend/domain/bugHeatmap.ts';
 
@@ -50,6 +50,32 @@ test('portfolio: distinct counts per quarter; a never-synced project is "–", n
   assert.deepEqual(v.totals.cells.map((c) => c.value), [1, 0, 0, 3]);
   assert.equal(v.rows[0].cells[3].jql,
     'project = LP AND issuetype in ("Bug") AND cf[10108] > 0 AND (labels is EMPTY OR labels not in ("snyk_reported")) AND created >= "2026-10-01" AND created < "2027-01-01" ORDER BY created DESC');
+});
+
+test('whole year by month: twelve month columns over the whole year; a month cell narrows to that month', () => {
+  const v = heatmap(ISSUES, registry.projects, Q({ quarter: ALL_MONTHS }), ctx, new Set(['LP', 'COS']), [2026]);
+  assert.deepEqual(v.columns.map((c) => c.label), ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']);
+  assert.deepEqual(v.rows[0].cells.map((c) => c.value), [0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0]);
+  assert.equal(v.rows[0].total.value, 3);
+  assert.match(v.rows[0].cells[11].jql!, /created >= "2026-12-01" AND created < "2027-01-01"/);
+  const oct = heatmap(ISSUES, registry.projects, Q({ quarter: ALL_MONTHS, level: 'issues', scope: { col: '2026-10' } }), ctx, new Set(['LP', 'COS']), [2026]);
+  assert.deepEqual(oct.issues.map((i) => i.key).sort(), ['COS-1', 'LP-1']);
+  assert.equal(cleanQuery({ quarter: ALL_MONTHS }, 2026).quarter, ALL_MONTHS);
+});
+
+test('status: per month of the year and per synced project, split by status category, with JQL', () => {
+  const v = heatmap(ISSUES, registry.projects, Q(), ctx, new Set(['LP', 'COS']), [2026]);
+  const st = v.status!;
+  assert.equal(st.months.length, 12);
+  assert.deepEqual(st.months.map((m) => m.total), [0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0]);
+  assert.deepEqual([st.months[1].done, st.months[9].todo], [1, 2]);
+  assert.deepEqual(st.projects.map((p) => [p.project, p.total, p.todo, p.inprogress, p.done]), [['LP', 3, 2, 0, 1], ['COS', 1, 1, 0, 0]]);
+  assert.deepEqual([st.all.total, st.all.todo, st.all.done], [4, 3, 1]);
+  assert.match(st.projects[0].jql.done!, /^project = LP AND .* AND statusCategory = Done ORDER BY/);
+  // one quarter picked: its three months
+  assert.deepEqual(heatmap(ISSUES, registry.projects, Q({ quarter: 4 }), ctx, new Set(['LP', 'COS']), [2026]).status!.months.map((m) => m.label), ['Oct', 'Nov', 'Dec']);
+  // only the portfolio carries it
+  assert.equal(heatmap(ISSUES, registry.projects, Q({ level: 'issues' }), ctx, new Set(['LP']), [2026]).status, undefined);
 });
 
 test('project level: version families count each issue once, rows newest first, JQL lists the exact versions', () => {
@@ -134,4 +160,62 @@ test('earliest affected version: a bug on 7.9.x, 7.10.x and 7.11.x counts once, 
   assert.deepEqual(list.issues.map((i) => i.key), ['LP-2']);
   assert.equal(cleanQuery({ earliest: true }, 2026).earliest, true);
   assert.equal(cleanQuery({ earliest: 'yes' }, 2026).earliest, undefined);
+});
+
+// ── bug types: customer reported, internal, security ──
+const KFIELDS: JiraField[] = [...FIELDS, { id: 'security', name: 'Security Level', custom: false, clauseNames: ['level'] }, { id: 'customfield_10500', name: 'Security', custom: true }];
+
+test('bug types: internal = no Zendesk ticket (or never filled in); security = Security Yes, not Snyk; snyk = Security Yes + snyk_reported', () => {
+  const lp = registry.projects[0];
+  assert.equal(projectJql(lp, KFIELDS, ['internal']),
+    'project = LP AND issuetype in ("Bug") AND (cf[10108] IS EMPTY OR cf[10108] <= 0) AND (labels is EMPTY OR labels not in ("snyk_reported"))');
+  assert.equal(projectJql(lp, KFIELDS, ['security']), 'project = LP AND issuetype in ("Bug") AND cf[10500] = "Yes" AND (labels is EMPTY OR labels not in ("snyk_reported"))');
+  assert.equal(projectJql(lp, KFIELDS, ['snyk']), 'project = LP AND issuetype in ("Bug") AND cf[10500] = "Yes" AND labels in ("snyk_reported")');
+  // several types: any of them
+  assert.equal(projectJql(lp, KFIELDS, ['customer', 'snyk']),
+    'project = LP AND issuetype in ("Bug") AND ((cf[10108] > 0 AND (labels is EMPTY OR labels not in ("snyk_reported"))) OR (cf[10500] = "Yes" AND labels in ("snyk_reported")))');
+  // no excluded labels configured: no bug is a Snyk one
+  assert.match(projectJql({ ...lp, exclude: { ...lp.exclude, labels: [] } }, KFIELDS, ['snyk']), /labels is EMPTY AND labels is not EMPTY$/);
+});
+
+test('resolveField: a field name wins over a built-in id ("Security" is not Security Level)', () => {
+  assert.equal(resolveField('Security', KFIELDS)!.ref, 'cf[10500]');
+  assert.equal(resolveField('security level', KFIELDS)!.id, 'security');
+});
+
+test('heatmap: counts only the picked bug types, a bug of two types once', () => {
+  const issues = [
+    bug('LP-10', '2026-10-02', [], [], { kinds: ['customer'] }),
+    bug('LP-11', '2026-10-03', [], [], { kinds: ['internal'] }),
+    bug('LP-12', '2026-10-04', [], [], { kinds: ['customer', 'security'] }),
+    bug('LP-13', '2026-10-05'), // synced before types: customer
+    bug('LP-14', '2026-10-06', [], [], { kinds: ['snyk'] }),
+  ];
+  const n = (kinds: HeatQuery['kinds']) => heatmap(issues, registry.projects, Q({ projects: ['LP'], kinds }), jqlContext(registry.projects, KFIELDS, kinds).ctx, new Set(['LP']), [2026]).rows[0].total.value;
+  assert.equal(n(undefined), 3);
+  assert.equal(n(['internal']), 1);
+  assert.equal(n(['security']), 1);
+  assert.equal(n(['customer', 'security']), 3);
+  assert.equal(n(['customer', 'internal', 'security']), 4);
+  assert.equal(n(['snyk']), 1);
+  assert.equal(n(['security', 'snyk']), 2);
+  assert.deepEqual(cleanQuery({ kinds: ['security', 'bogus', 'security'] }, 2026).kinds, ['security']);
+  assert.deepEqual(cleanQuery({}, 2026).kinds, ['customer']);
+});
+
+test('summary: the selection at a glance; type counts cover every type, not just the picked ones', () => {
+  const issues = [
+    bug('LP-20', '2026-10-02', [], [], { kinds: ['customer'] }),
+    bug('LP-21', '2026-10-03', [], [], { kinds: ['internal'], cat: 'done', status: 'Closed' }),
+    bug('LP-22', '2026-10-04', [], [], { kinds: ['customer', 'security'], cat: 'inprogress', status: 'In Progress' }),
+    bug('LP-23', '2025-10-04', [], [], { kinds: ['internal'] }), // another year
+  ];
+  const v = heatmap(issues, registry.projects, Q({ projects: ['LP'], kinds: ['customer'], level: 'issues', scope: { open: true } }), ctx, new Set(['LP']), [2026]);
+  const { jql, ...counts } = v.summary;
+  assert.deepEqual(counts, { total: 2, open: 2, inprogress: 1, done: 0, kinds: { customer: 2, internal: 1, security: 1, snyk: 0 } });
+  // each count's Jira link ignores the open toggle (like the counts) and adds its status
+  assert.doesNotMatch(jql!.total!, /statusCategory/);
+  assert.match(jql!.done!, /AND statusCategory = Done ORDER BY/);
+  assert.match(jql!.open!, /AND statusCategory != Done ORDER BY/);
+  assert.equal(v.issues.length, 2); // the open toggle narrows the list, not the summary
 });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   adfText, baseJql, buildReport, capacitySummary, projectCounts, sprintHealth, cellDate, classifySnyk, jqlLink, parseSprintMapping, resolveSprint, scopedJql, scopeOf, SCOPE_IDS, totalJql, exclusionReason, rollUpEstimate, historySprints, sprintHistory, sprintLabel, dueSummary, sprintDays, mergeSeries, boardSprintRows, sprintIdsOf, thisQuarter, quarterRange, personPeriods, personSprint, statusJql, statusLinks,
   type Got, type ReportInput, type ScopeId, type SprintIssue,
-  impactOf, personLeave,
+  impactOf, personLeave, ticketTeams,
 } from '../backend/domain/sprintReport.ts';
 import { changesSince, snapshotOf } from '../src/sprintChanges.ts';
 
@@ -536,4 +536,66 @@ test('sprint labels name the quarter when it is not this one', () => {
   assert.equal(sprintLabel('Team Sprint 6', 'edr', '2026-09-28', today), 'Q3 S6');   // no quarter in the name: its start date
   assert.equal(sprintLabel('Team Sprint 2', 'edr', '2026-10-20', today), 'S2');
   assert.equal(sprintLabel('Release hardening', 'edr', '2026-09-28', today), 'Release hardening');
+});
+
+test('ticketTeams: a ticket takes the team of the mapping-page sprint it is in, within the period', () => {
+  const rows = [
+    { name: 'SOC 1', id: '10', start: '2026-10-01', end: '2026-10-14', team: 'soc' as const },
+    { name: 'DP 1', id: '20', start: '2026-10-01', end: '2026-10-14', team: 'dp' as const },
+  ];
+  const period = { name: 'SOC 1', id: '10', ids: ['10', '20', '30'], start: '2026-10-01', end: '2026-10-14', team: 'any' as const };
+  const teamOf = ticketTeams(rows);
+  assert.deepEqual(teamOf(['10'], period), { team: 'SOC Workflow', teamSprint: 'SOC Workflow · SOC 1' });
+  assert.deepEqual(teamOf(['5', '20'], period), { team: 'Data Platform', teamSprint: 'Data Platform · DP 1' }); // an earlier sprint outside the period is ignored
+  assert.deepEqual(teamOf(['10', '20'], period), { team: 'SOC Workflow, Data Platform', teamSprint: 'SOC Workflow · SOC 1 + Data Platform · DP 1' });
+  assert.deepEqual(teamOf(['30'], period), { team: '', teamSprint: '' }); // a sprint not on the page
+});
+
+test('someone on two teams: their tickets in the other team\'s overlapping sprint, per person, outside the totals', () => {
+  const H = 6 * 3600, ann = { accountId: 'a1', name: 'Ann', email: null }, bo = { accountId: 'b1', name: 'Bo', email: null };
+  const DP6 = ROWS.find((r) => r.team === 'dp')!, AB6 = ROWS.find((r) => r.team === 'abrd')!;
+  const day = (_id: string, d: string) => ({ working: ![0, 6].includes(new Date(d + 'T00:00:00Z').getUTCDay()), out: 0 });
+  const cap = capacitySummary([
+    issue('LP-1', { components: ['UX Analytics'], cat: 'inprogress', assignee: ann, origSec: 4 * H, remSec: 1 * H }),
+    issue('COS-1', { cat: 'todo', assignee: bo, origSec: 2 * H }),
+  ], S6, '2026-12-16', {
+    resolve: (a) => ({ id: 'p-' + a.accountId, name: a.name ?? '?' }), day,
+    others: [
+      { sprint: DP6, issue: issue('LP-10', { components: ['Data Pipeline'], cat: 'done', assignee: ann, origSec: 2 * H, remSec: 0 }) },
+      { sprint: DP6, issue: issue('LP-11', { components: ['Data Analytics'], cat: 'todo', assignee: ann, origSec: 3 * H }) },
+      { sprint: DP6, issue: issue('LP-12', { components: ['UX Analytics'], assignee: ann, origSec: 9 * H }) },        // not Data Platform's scope: not counted
+      { sprint: AB6, issue: issue('SS-1', { cat: 'inprogress', assignee: ann, origSec: 2 * H, remSec: 1 * H }) },
+      { sprint: DP6, issue: issue('LP-13', { components: ['Data Pipeline'], assignee: { accountId: 'z9', name: 'Zed', email: null }, origSec: H }) }, // not on this team
+      { sprint: S6, issue: issue('LP-14', { components: ['UX Analytics'], assignee: ann, origSec: H }) },              // this team's own sprint: ignored
+    ],
+  });
+  const a = cap.people.find((p) => p.name === 'Ann')!, b = cap.people.find((p) => p.name === 'Bo')!;
+  assert.deepEqual(a.otherTeams.map((o) => [o.team, o.sprint, o.tickets, o.committed, o.done, o.remaining]), [
+    ['Data Platform', 'Data_Platform_2026_Q4_Sprint6', 2, 5, 2, 3],   // most estimate first
+    ['ABRD', 'ABRD_Q4_26Sprint6', 1, 2, 1, 1],
+  ]);
+  assert.deepEqual(a.otherTeams[0].byProject, [{ project: 'LP', done: 1, inprogress: 0, todo: 1, total: 2 }]);
+  assert.deepEqual(b.otherTeams, []);
+  assert.deepEqual([a.committed, cap.total.committed, cap.people.length], [4, 6, 2]); // this team's figures and totals unchanged, Zed not added
+});
+
+test('PLUG: DI_… sprints from board 304 (no table on the page), whole PLUG project', () => {
+  const board = [
+    { id: '8392', name: 'DI_Q4_26Sprint5', start: '2026-11-27T03:05:12.950Z', end: '2026-12-10T11:15:00.000Z' },
+    { id: '8393', name: 'DI_Q4_26Sprint6', start: '2026-12-11T11:03:17.087Z', end: '2026-12-24T11:15:00.000Z' },
+    { id: '8394', name: 'DI_Q4_26Sprint7', start: null, end: null }, // future, no dates yet: skipped
+    { id: '1', name: 'Some other board sprint', start: '2026-12-11T00:00:00Z', end: '2026-12-24T00:00:00Z' },
+  ];
+  const plug = boardSprintRows('plug', board, 'main');
+  assert.deepEqual(plug.map((r) => [r.name, r.id, r.start, r.end, r.team]), [
+    ['DI_Q4_26Sprint5', '8392', '2026-11-27', '2026-12-10', 'plug'], ['DI_Q4_26Sprint6', '8393', '2026-12-11', '2026-12-24', 'plug'],
+  ]);
+  assert.deepEqual(boardSprintRows('plug', board), []); // PLUG has no second series
+  const rows = thisQuarter(mergeSeries([...parseSprintMapping(PAGE), ...plug]), '2026-12-16');
+  const p6 = resolveSprint(rows, 'Sprint 6', '2026-12-16', 'plug')!;
+  assert.equal(p6.id, '8393');
+  assert.equal(resolveSprint(rows, 'Sprint 6', '2026-12-16', 'soc')?.id, '8570'); // other teams unchanged
+  assert.equal(scopedJql('sprintTask', 'PLUG', p6), 'project = PLUG AND sprint = 8393 AND issuetype != Bug AND issuetype in standardIssueTypes()');
+  assert.equal(scopeOf({ project: 'PLUG', components: ['Log Forwarder'] }, 'plug'), 'PLUG');
+  assert.equal(scopeOf({ project: 'SR', components: [] }, 'plug'), null);
 });

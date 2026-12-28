@@ -943,7 +943,7 @@ test('release: epic key filter and status categories', () => {
   assert.ok(RELEASE_EPIC_KEY.test('LP-78935'));
   assert.ok(!RELEASE_EPIC_KEY.test('LP-12345678'));
   assert.ok(!RELEASE_EPIC_KEY.test('XP-1'));
-  for (const k of ['COM-12', 'LSPM-3', 'COS-4815']) assert.ok(RELEASE_EPIC_KEY.test(k), k);
+  for (const k of ['COM-12', 'LPSM-3', 'COS-4815']) assert.ok(RELEASE_EPIC_KEY.test(k), k);
   assert.ok(!RELEASE_EPIC_KEY.test('COMX-1'));
   assert.ok(!RELEASE_EPIC_KEY.test('LP-1 OR 1=1'));
   assert.equal(catOf('done'), 'done');
@@ -1497,7 +1497,7 @@ test('release: quarter bounds', () => {
 });
 
 test('release schedule: product → Jira project, whole words, plugins never', () => {
-  const P = [{ name: 'Logpoint', project: 'LP' }, { name: 'Fleet', project: 'COM' }, { name: 'LPSM', project: 'LSPM' }, { name: 'AC', project: 'COS' }];
+  const P = [{ name: 'Logpoint', project: 'LP' }, { name: 'Fleet', project: 'COM' }, { name: 'LPSM', project: 'LPSM' }, { name: 'AC', project: 'COS' }];
   assert.equal(projectOf('Logpoint', P), 'LP');
   assert.equal(projectOf('Logpoint SIEM', P), 'LP');
   assert.equal(projectOf('fleet', P), 'COM');
@@ -1595,7 +1595,7 @@ test('quarterBugs: three groups per line and component, multi-component bugs und
   const b = (key: string, components: string[], labels: string[], zendesk: number, done = false): QuarterBug => ({ key, cat: done ? 'done' : 'todo', components: components.map((name) => ({ id: name === 'UI' ? '77' : null, name })), labels, zendesk });
   const q = quarterBugs([
     { product: 'Logpoint', project: 'LP', bugs: [b('LP-1', ['Search'], [], 1), b('LP-2', ['Search', 'UI'], [], 0, true), b('LP-3', [], ['snyk_reported'], 0), b('LP-4', ['UI'], [], 0)] },
-    { product: 'LPSM', project: 'LSPM', bugs: [], error: 'Jira refused' },
+    { product: 'LPSM', project: 'LPSM', bugs: [], error: 'Jira refused' },
   ], { from: '2026-10-01', to: '2026-12-31' });
   const lp = q.lines[0];
   assert.deepEqual([lp.total, lp.customer, lp.snyk, lp.internal, lp.open, lp.customerOpen], [4, 1, 1, 2, 3, 1]);
@@ -1655,7 +1655,12 @@ test('EDR line: schedule names map to EDR, Logpoint still to LP, epic keys and J
   assert.equal(projectOfEdr('LPAX', P), null);
   assert.ok(EPIC_KEY_EDR.test('EDR-4470'));
   assert.match(epicJqlEdr('EDR', '2026-12-08'), /^project = EDR AND issuetype = Epic/);
-  assert.equal(EPIC_KEY_HINT, 'A release epic key looks like LP-12345 (or COM-, LSPM-, COS-, EDR-).');
+  assert.equal(EPIC_KEY_HINT, 'A release epic key looks like LP-12345 (or COM-, LPSM-, COS-, EDR-).');
+  // LPSM's Jira project key is LPSM (it was mistyped LSPM, a project that does not exist)
+  assert.ok(EPIC_KEY_EDR.test('LPSM-264'));
+  assert.ok(!EPIC_KEY_EDR.test('LSPM-264'));
+  // IM is part of SIEM: a companion of LP, not its own release line
+  assert.ok(!EPIC_KEY_EDR.test('IM-223'));
 });
 
 import { bugTrend, trendIds, weekStarts } from '../src/bugGroups.ts';
@@ -1733,4 +1738,80 @@ test('release view: capacity burned per release and per person (logged, or the e
   assert.deepEqual(v.burn, { hours: 11, days: 1.8, pct: 73, people: 2 });
   assert.deepEqual(v.assignees.map((a) => [a.name, a.burnedH]), [['Ana', 9], ['Ben', 2], ['Unassigned', 0]]);
   assert.deepEqual(v.tasks.map((t) => t.burnedH), [6, 3, 2, 0]);
+});
+
+test('releaseChecks: missing fix version, Security = Yes (open first), customer bugs; mapper reads the fields', async () => {
+  const { releaseChecks } = await import('../backend/domain/release.ts');
+  const { mapReleaseTask, mapOutside } = await import('../backend/jira/releaseMappers.ts');
+  const st = (cat: string, name: string) => ({ name, statusCategory: { key: cat } });
+  const task = mapReleaseTask({ key: 'LP-1', fields: { summary: 'Build ISO', status: st('new', 'Open'), issuetype: { name: 'Task' }, fixVersions: [], customfield_10070: [{ value: 'Yes' }], customfield_10053: { value: 'Sev-1-High' } } })!;
+  const task2 = mapReleaseTask({ key: 'LP-2', fields: { summary: 'Patch', status: st('done', 'Closed'), issuetype: { name: 'Task' }, fixVersions: [{ id: '9', name: '8.0.0.1', releaseDate: '2027-01-06' }], customfield_10070: [{ value: 'No' }] } })!;
+  const bugDone = mapOutside({ key: 'LP-10', fields: { summary: 'Crash', status: st('done', 'Closed'), issuetype: { name: 'Bug' }, customfield_10108: 2, customfield_10070: [{ value: 'Yes' }], customfield_10053: { value: 'Sev-0-Critical' } } })!;
+  const bugOpen = mapOutside({ key: 'LP-11', fields: { summary: 'Login', status: st('indeterminate', 'In Review'), issuetype: { name: 'Bug' }, customfield_10108: 1 } })!;
+  const internal = mapOutside({ key: 'LP-12', fields: { summary: 'Typo', status: st('new', 'Open'), issuetype: { name: 'Bug' }, customfield_10108: null } })!;
+  assert.equal(task.security, true); assert.equal(task2.security, false); assert.equal(bugOpen.zendesk, 1); assert.equal(task.severity, 'Sev-1-High');
+  const c = releaseChecks([task, task2], [bugDone, bugOpen, internal]);
+  assert.deepEqual(c.noFixVersion.map((t) => t.key), ['LP-1']);
+  assert.deepEqual(c.security.map((t) => t.key), ['LP-1', 'LP-10']); // open first, then done
+  assert.equal(c.securityOpen, 1);
+  assert.deepEqual(c.customerBugs.map((t) => [t.key, t.status, t.zendesk]), [['LP-11', 'In Review', 1], ['LP-10', 'Closed', 2]]);
+  assert.equal(c.customerOpen, 1);
+  assert.equal(c.security[1].inEpic, false);
+});
+
+test('recent customer bugs: JQL (customer split, last N days), marked in / not in the release, newest first', async () => {
+  const { recentCustomerBugJql, recentBugs } = await import('../backend/domain/release.ts');
+  const { mapRecentBug } = await import('../backend/jira/releaseMappers.ts');
+  assert.match(recentCustomerBugJql('COM', 14), /^project = COM AND issuetype = Bug AND .*cf\[10108\] > 0 AND created >= -14d ORDER BY created DESC$/);
+  const jql = recentCustomerBugJql('LP', 14);
+  assert.match(jql, /^project in \(LP, IM\) AND issuetype = Bug AND .*cf\[10108\] > 0 AND created >= -14d ORDER BY created DESC$/);
+  assert.throws(() => recentCustomerBugJql('XX'));
+  const st = (cat: string, name: string) => ({ name, statusCategory: { key: cat } });
+  const a = mapRecentBug({ key: 'LP-5', fields: { summary: 'A', status: st('new', 'Open'), issuetype: { name: 'Bug' }, created: '2026-12-20T10:00:00.000+0545', fixVersions: [{ name: '8.0.0.1' }], customfield_10108: 1 } })!;
+  const b = mapRecentBug({ key: 'LP-6', fields: { summary: 'B', status: st('new', 'Open'), issuetype: { name: 'Bug' }, created: '2026-12-27T10:00:00.000+0545', fixVersions: [], customfield_10108: 3, customfield_10070: [{ value: 'Yes' }] } })!;
+  const c = mapRecentBug({ key: 'LP-7', fields: { summary: 'C', status: st('done', 'Closed'), issuetype: { name: 'Bug' }, created: '2026-12-22T10:00:00.000+0545', fixVersions: [{ name: '7.11.1.0' }], customfield_10108: 1 } })!;
+  assert.equal(b.security, true); assert.deepEqual(a.fixVersions, ['8.0.0.1']);
+  const r = recentBugs([a, b, c], '8.0.0.1', { days: 14, project: 'LP', jql });
+  assert.deepEqual(r.bugs.map((x) => [x.key, x.inRelease]), [['LP-6', false], ['LP-7', false], ['LP-5', true]]);
+  assert.equal(r.open, 2); assert.equal(r.notInRelease, 1);
+});
+
+import { companionJql, companionView, lineProjects, recentCustomerBugJql as recentJqlIm, recentBugs as recentBugsIm, releaseChecks as checksIm, type CompanionTicket } from '../backend/domain/release.ts';
+import { mapCompanion } from '../backend/jira/releaseMappers.ts';
+test('IM ships inside SIEM: companion tickets by status, in the checks and the recent customer bugs', () => {
+  assert.deepEqual(lineProjects('LP'), ['LP', 'IM']);
+  assert.deepEqual(lineProjects('COM'), ['COM']);
+  assert.match(recentJqlIm('LP', 14), /^project in \(LP, IM\) AND issuetype = Bug AND .* AND created >= -14d/);
+  assert.match(recentJqlIm('COM', 14), /^project = COM AND/);
+  assert.equal(companionJql('IM', '2026-10-01'), 'project = IM AND issuetype not in subTaskIssueTypes() AND (statusCategory != Done OR resolved >= "2026-10-01") ORDER BY key DESC');
+  assert.throws(() => companionJql('LP', '2026-10-01'));
+  assert.throws(() => companionJql('IM', 'x" OR 1=1'));
+  // mapper: newest active sprint, resolved date, project
+  const raw = (key: string, status: string, cat: string, extra: any = {}) => ({ key, fields: { summary: key + ' s', status: { name: status, statusCategory: { key: cat } }, issuetype: { name: extra.type ?? 'Task' }, assignee: null,
+    customfield_10020: extra.sprints ?? null, resolutiondate: extra.resolved ?? null, customfield_10070: extra.sec ? [{ value: 'Yes' }] : null, customfield_10108: extra.zd ?? null } });
+  const m = mapCompanion(raw('IM-5', 'In Review', 'indeterminate', { sprints: [{ name: 'M6 - Sprint 11', state: 'closed', startDate: '2026-09-01' }, { name: 'M6 - Sprint 12', state: 'active', startDate: '2026-10-13' }] }))!;
+  assert.equal(m.project, 'IM'); assert.equal(m.sprint, 'M6 - Sprint 12'); assert.equal(m.cat, 'inprogress'); assert.equal(m.status, 'In Review');
+  const t: CompanionTicket[] = [
+    m,
+    mapCompanion(raw('IM-9', 'To Do', 'new', { sec: true }))!,
+    mapCompanion(raw('IM-7', 'To Do', 'new', { type: 'Bug', zd: 2 }))!,
+    mapCompanion(raw('IM-2', 'Done', 'done', { resolved: '2026-11-03T10:00:00.000+0000' }))!,
+  ];
+  assert.equal(t[3].resolved, '2026-11-03');
+  const v = companionView({ project: 'IM', name: 'Incident Management' }, t, { jql: 'q', since: '2026-10-01' });
+  assert.deepEqual(v.tickets.map((x) => x.key), ['IM-5', 'IM-9', 'IM-7', 'IM-2']);
+  assert.deepEqual(v.byStatus.map((x) => [x.status, x.n]), [['In Review', 1], ['To Do', 2], ['Done', 1]]);
+  assert.deepEqual([v.open, v.inProgress, v.done, v.security, v.securityOpen, v.bugsOpen], [3, 1, 1, 1, 1, 1]);
+  // checks: IM tickets join security / customer bugs, marked with their project, never "missing fix version"
+  const ck = checksIm([], [], t);
+  assert.deepEqual(ck.security.map((x) => [x.key, x.companion]), [['IM-9', 'IM']]);
+  assert.deepEqual(ck.customerBugs.map((x) => x.key), ['IM-7']);
+  assert.equal(ck.noFixVersion.length, 0);
+  // recent bugs: an IM bug is n/a for the fix version, not "open and not in the release"
+  const rb = recentBugsIm([
+    { key: 'IM-7', summary: '', type: 'Bug', status: 'To Do', cat: 'todo', assigneeName: null, severity: null, zendesk: 2, inEpic: false, created: '2026-12-20', fixVersions: [], security: false },
+    { key: 'LP-1', summary: '', type: 'Bug', status: 'Open', cat: 'todo', assigneeName: null, severity: null, zendesk: 1, inEpic: false, created: '2026-12-21', fixVersions: [], security: false },
+  ], '8.0.0.1', { days: 14, project: 'LP', jql: 'q' });
+  assert.deepEqual(rb.bugs.map((b) => [b.key, b.inRelease, b.companion ?? null]), [['LP-1', false, null], ['IM-7', null, 'IM']]);
+  assert.equal(rb.open, 2); assert.equal(rb.notInRelease, 1);
 });

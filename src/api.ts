@@ -299,7 +299,7 @@ export interface RelAssigneeBurn { name: string; team: string; tasks: number; do
 export interface RelTeamBurn { team: string; tasks: number; done: number; burnedH: number; burnedD: number; estimateD: number; remainingD: number; loggedD: number; burnPct: number | null; releases: RelTeamBurnRelease[] }
 export interface RelCounts { total: number; done: number; inprogress: number; scheduled: number; todo: number }
 /** a product line with a release board: its Jira project holds the release epics */
-export interface RelProduct { id: string; name: string; project: string; aliases?: readonly string[] }
+export interface RelProduct { id: string; name: string; project: string; aliases?: readonly string[]; companions?: readonly { project: string; name: string }[] }
 export interface RelEpic { key: string; summary: string; status: string; cat: RelCat; created: string | null; dueDate: string | null }
 export interface RelFixVersion { id: string; name: string; releaseDate: string | null; released: boolean }
 export interface RelTask {
@@ -327,6 +327,12 @@ export interface ReleaseData {
   gaps: Record<RelGap, string[]>;
   tasks: RelTask[];
   outside: { version: string | null; incomplete: boolean; counts: RelCounts; tickets: { key: string; summary: string; status: string; cat: RelCat; type: string; assigneeName: string | null }[] };
+  /** release check lists: missing fix version, Security = Yes, customer-reported bugs */
+  checks?: import('../backend/domain/release.ts').ReleaseChecks;
+  /** customer-reported bugs created recently in the epic's project */
+  recentBugs?: import('../backend/domain/release.ts').RecentBugs;
+  /** companion projects shipped in this release with no fix versions of their own (IM for SIEM), by status */
+  companions?: import('../backend/domain/release.ts').CompanionView[];
 }
 
 export interface JiraStatus { configured: boolean; site: string | null; email: string | null }
@@ -380,7 +386,7 @@ export type {
 } from '../backend/domain/sprintReport.ts';
 import type { PersonSprintDetail as _PersonSprint, SprintHistory as _SprintHistory, SprintReport as _SprintReport, SprintRow as _SprintRow } from '../backend/domain/sprintReport.ts';
 export type { PersonSprintDetail } from '../backend/domain/sprintReport.ts';
-export type SprintTeam = 'soc' | 'dp' | 'abrd' | 'fleet' | 'edr';
+export type SprintTeam = 'soc' | 'dp' | 'abrd' | 'fleet' | 'edr' | 'plug';
 export interface SprintMappingData { jiraSite: string | null; sprints: _SprintRow[]; pageUrl: string; prompt: string; today: string; error: string | null }
 export const sprintApi = {
   mapping: () => call<SprintMappingData>('getSprintMapping'),

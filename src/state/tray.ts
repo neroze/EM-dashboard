@@ -10,7 +10,7 @@ import { addDays } from '../../backend/domain/dates.ts';
 import { upcomingClashes } from '../../backend/domain/dashboard.ts';
 import { defaultFilters, setState, type View } from './filters.ts';
 import { syncSummary } from './sync.ts';
-import type { ViewGroup } from '../components/ViewNav.tsx';
+import type { ViewGroup } from '../components/SideNav.tsx';
 
 export interface TrayActions {
   sync: () => void;

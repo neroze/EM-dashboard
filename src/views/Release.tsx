@@ -1,5 +1,5 @@
 // Release readiness: how ready one release is, live from Jira. A product line
-// (LP, COM, LSPM, COS, EDR) and then one "Release Activity" epic in its project are
+// (LP, COM, LPSM, COS, EDR) and then one "Release Activity" epic in its project are
 // picked at the top; every figure is
 // computed over that epic's children (backend/domain/release.ts holds the
 // definitions from the Requirements Baseline v1). Fetched on every open,
@@ -14,6 +14,7 @@ import { ReleaseSchedule } from './ReleaseSchedule.tsx';
 import { MultiSelect } from '../components/MultiSelect.tsx';
 import { Sortable } from '../components/Sortable.tsx';
 import { autoLayout, LAYOUT_RESET_EVENT } from '../state/layout.ts';
+import { useUi } from '../state/filters.ts';
 
 const PRODUCT_KEY = 'leave-radar.release.product';
 const NO_FILTER = { artifact: [] as string[], assignee: [] as string[], status: [] as string[] };
@@ -90,6 +91,81 @@ function Stack({ c, wide }: { c: RelCounts; wide?: boolean }) {
 }
 
 function Cat({ c }: { c: RelCat }) { return <span className={'rel-cat ' + c}>{CAT[c]}</span>; }
+
+/** scroll a board widget into view and flash it (widgets carry data-key from Sortable) */
+function goToWidget(key: string) {
+  const el = document.querySelector<HTMLElement>(`.rel-sort [data-key="${key}"]`);
+  if (!el) return;
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  el.classList.remove('rel-flash');
+  void el.offsetWidth; // restart the animation on a second click
+  el.classList.add('rel-flash');
+  setTimeout(() => el.classList.remove('rel-flash'), 1800);
+}
+
+type CheckRow = NonNullable<ReleaseData['checks']>['security'][number];
+/** a release check list: key, type, summary, severity, assignee, status (category + Jira's status name) */
+function CheckList({ rows, site, warnOpen, extra, empty }: { rows: CheckRow[]; site: string | null; warnOpen?: boolean; extra?: (t: CheckRow) => React.ReactNode; empty: string }) {
+  if (!rows.length) return <p className="muted small">{empty}</p>;
+  return (
+    <div className="rel-scroll"><table className="ov-mini rel-tbl rel-check">
+      <thead><tr><th>Key</th><th>Type</th><th>Summary</th><th>Severity</th>{extra && <th className="num">Zendesk</th>}<th>Assignee</th><th>Status</th><th>Where</th></tr></thead>
+      <tbody>{rows.map((t) => (
+        <tr key={t.key} className={warnOpen && t.cat !== 'done' ? 'rel-check-warn' : undefined}>
+          <td>{warnOpen && t.cat !== 'done' && <span className="rel-check-icon" aria-label="Open" title="Open: not done yet">⚠ </span>}<JiraKey k={t.key} site={site} /></td>
+          <td className="small muted">{t.type}</td>
+          <td className="rel-sum" title={t.summary}>{t.summary}</td>
+          <td className={'small' + (/sev-?[01]/i.test(t.severity ?? '') && t.cat !== 'done' ? ' warn-text' : '')}>{t.severity ?? <span className="muted">—</span>}</td>
+          {extra && <td className="num small">{extra(t)}</td>}
+          <td className="small">{t.assigneeName ?? <span className="muted">Unassigned</span>}</td>
+          <td><Cat c={t.cat} />{t.status && t.status.toLowerCase() !== CAT[t.cat].toLowerCase() && <div className="muted small">{t.status}</div>}</td>
+          <td className="small muted">{t.companion ? `${t.companion} sub-project` : t.inEpic ? 'epic task' : 'fix version'}</td>
+        </tr>
+      ))}</tbody>
+    </table></div>
+  );
+}
+
+type CompanionData = NonNullable<ReleaseData['companions']>[number];
+/** a companion project's tickets by status (IM for SIEM: it ships inside the release but keeps no fix versions) */
+function CompanionStatus({ c, site }: { c: CompanionData; site: string | null }) {
+  // filter: 'open' (default), 'all', or one Jira status name
+  const [f, setF] = useState<string>('open');
+  const rows = c.tickets.filter((t) => f === 'all' ? true : f === 'open' ? t.cat !== 'done' : (t.status || CAT[t.cat]) === f);
+  if (c.error) return <p className="warn-text small">Could not read {c.project}: {c.error}</p>;
+  return (
+    <>
+      <div className="rel-comp-bar">
+        <div className="seg small-seg wrap" role="group" aria-label={`Filter ${c.project} tickets by status`}>
+          <button type="button" className={'chip' + (f === 'open' ? ' on' : '')} onClick={() => setF('open')}>Open <b>{c.open}</b></button>
+          {c.byStatus.map((s) => (
+            <button key={s.status} type="button" className={'chip' + (f === s.status ? ' on' : '')} onClick={() => setF(s.status)} title={`${CAT[s.cat]} · ${s.n} ticket${s.n === 1 ? '' : 's'}`}>
+              <span className={'rel-comp-dot cat-' + s.cat} aria-hidden="true" />{s.status} <b>{s.n}</b></button>
+          ))}
+          <button type="button" className={'chip' + (f === 'all' ? ' on' : '')} onClick={() => setF('all')}>All <b>{c.tickets.length}{c.incomplete ? '+' : ''}</b></button>
+        </div>
+      </div>
+      {!rows.length ? <p className="muted small">{f === 'open' ? `No open ${c.project} ticket.` : 'None.'}</p>
+        : <div className="rel-scroll rel-comp-scroll"><table className="ov-mini rel-tbl rel-check">
+            <thead><tr><th>Key</th><th>Type</th><th>Summary</th><th>Severity</th><th>Assignee</th><th>Sprint</th><th>Status</th></tr></thead>
+            <tbody>{rows.map((t) => (
+              <tr key={t.key} className={t.cat !== 'done' && (t.security || /sev-?[01]/i.test(t.severity ?? '')) ? 'rel-check-warn' : undefined}>
+                <td className="nowrap"><JiraKey k={t.key} site={site} />{t.security && <span className="rel-tag-sec" title="Security = Yes">security</span>}</td>
+                <td className="small muted">{t.type}</td>
+                <td className="rel-sum" title={t.summary}>{t.summary}</td>
+                <td className={'small' + (/sev-?[01]/i.test(t.severity ?? '') && t.cat !== 'done' ? ' warn-text' : '')}>{t.severity ?? <span className="muted">—</span>}</td>
+                <td className="small">{t.assigneeName ?? <span className="muted">Unassigned</span>}</td>
+                <td className="small muted">{t.sprint ?? '—'}</td>
+                <td><Cat c={t.cat} />{t.status && t.status.toLowerCase() !== CAT[t.cat].toLowerCase() && <div className="muted small">{t.status}</div>}
+                  {t.cat === 'done' && t.resolved && <div className="muted small">{fmtShort(t.resolved)}</div>}</td>
+              </tr>
+            ))}</tbody>
+          </table></div>}
+      {site && <p className="small"><a href="#" className="jira-link" onClick={(e) => { e.preventDefault(); void tiny.app.shell.open(`https://${site}/issues/?jql=${encodeURIComponent(c.jql + ' ORDER BY status ASC, key DESC')}`).catch(() => {}); }}>Open in Jira ›</a>
+        <span className="muted"> · highlighted: open with Security = Yes or Sev-0/1</span></p>}
+    </>
+  );
+}
 
 function Section({ title, note, children, className, collapsible, defaultOpen = true }: {
   title: string; note?: React.ReactNode; children: React.ReactNode; className?: string;
@@ -204,6 +280,14 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
   const [burnOpen, setBurnOpen] = useState(false); // the capacity-burned detail panel
   const toggleGroup = (c: RelCat) => setClosedGroups((s) => { const x = new Set(s); if (x.has(c)) x.delete(c); else x.add(c); return x; });
   const seq = useRef(0); // only the latest fetch may land (epic switched mid-fetch)
+  // picking Releases / Capacity / Bugs (sidebar or menu) leaves an open epic: those parts live on the schedule
+  const relNav = useUi().relNav;
+  const navSeen = useRef(relNav);
+  useEffect(() => {
+    if (relNav === navSeen.current) return;
+    navSeen.current = relNav;
+    seq.current++; setData(null); setLoading(false); setErr(''); setEpic(null);
+  }, [relNav]);
 
   const epicSeq = useRef(0); // only the latest product's epic list may land
   const loadEpics = useCallback(async (prod: string) => {
@@ -298,6 +382,7 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
     && (!tf.assignee.length || tf.assignee.includes(t.assigneeId ?? NOBODY))
     && (!tf.status.length || tf.status.includes(t.status)));
   const filtered = shownTasks.length;
+  const ck = d.checks ?? null;
   const relLine = d.release.date
     ? `${fmtShort(d.release.date)} (${d.release.version!.name}) · ${d.release.daysTo! >= 0 ? `in ${d.release.daysTo} days` : `${-d.release.daysTo!} days ago`}`
     : 'no dated fix version';
@@ -307,6 +392,8 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
     { text: `Remaining ${n1(d.hours.remaining)} h (${n1(d.days.remaining)} d) · ${d.overdue.length} overdue` },
     { text: `Capacity burned ${n1(d.burn.days)} d (${n1(d.burn.hours)} h)${d.burn.pct === null ? '' : `, ${d.burn.pct}% of the estimate`}` },
     { text: `Release date ${relLine}` },
+    ...(d.companions ?? []).map((cp) => ({ text: cp.error ? `${cp.name} (${cp.project}): could not read` : `${cp.name} (${cp.project}, sub-project of ${d.epic.key.split('-')[0]}): ${cp.open} open (${cp.inProgress} in progress), ${cp.done} done this quarter — ${cp.byStatus.map((x) => `${x.status} ${x.n}`).join(', ')}` })),
+    ...(d.checks ? [{ text: `Security issues: ${d.checks.security.length} with Security = Yes, ${d.checks.securityOpen} open` }, { text: `Customer-reported bugs: ${d.checks.customerBugs.length}, ${d.checks.customerOpen} open` }, ...(d.recentBugs && !d.recentBugs.error ? [{ text: `New customer bugs (last ${d.recentBugs.days} days): ${d.recentBugs.bugs.length}, ${d.recentBugs.notInRelease} open not in the release` }] : []), { text: `Missing fix version: ${d.checks.noFixVersion.length} of ${c.total} epic tasks` }] : []),
   ];
 
   return (
@@ -315,6 +402,11 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
       {err && <div className="banner">{err}</div>}
       {burnOpen && <BurnDrawer d={d} site={site} onClose={() => setBurnOpen(false)} />}
       {d.incomplete && <div className="banner">This epic has more than 100 children: only the first 100 are counted, so every figure below is incomplete.</div>}
+      {ck && ck.securityOpen > 0 && (
+        <button type="button" className="banner rel-sec-banner" role="alert" onClick={() => goToWidget('security')} title="Go to the Security tickets widget">
+          ⚠ {ck.securityOpen} open security ticket{ck.securityOpen === 1 ? '' : 's'} (Security = Yes) in this release <span className="rel-sec-go">Show tickets ↓</span>
+        </button>
+      )}
 
       <div data-copy data-copy-list={copyList(headline)}>
         <div className="ov-kpis">
@@ -339,6 +431,41 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
             <span className={'ov-kpi-v' + (d.overdue.length ? ' warn-text' : '')}>{d.overdue.length}</span>
             <span className="ov-kpi-s muted">open tasks past their due date</span>
           </div>
+          {ck && <button type="button" className={'ov-kpi rel-kpi-btn' + (ck.securityOpen ? ' rel-kpi-warn' : '')} onClick={() => goToWidget('security')}
+            title="Tickets with Security = Yes in the release (epic tasks, fix version tickets and sub-projects such as IM) — go to the list">
+            <span className="ov-kpi-l">Security issues <span className="rel-kpi-more">list ›</span></span>
+            <span className={'ov-kpi-v' + (ck.securityOpen ? ' warn-text' : '')}>{ck.securityOpen ? <>⚠ {ck.securityOpen}</> : ck.security.length}</span>
+            <span className="ov-kpi-s muted">{ck.securityOpen ? `open of ${ck.security.length} with Security = Yes` : ck.security.length ? 'all done · Security = Yes' : 'none with Security = Yes'}</span>
+          </button>}
+          {ck && <button type="button" className={'ov-kpi rel-kpi-btn' + (ck.customerOpen ? ' rel-kpi-warn' : '')} onClick={() => goToWidget('customerBugs')}
+            title="Bugs in the release with a linked Zendesk ticket (epic tasks, fix version tickets and sub-projects such as IM) — go to the list">
+            <span className="ov-kpi-l">Customer bugs <span className="rel-kpi-more">list ›</span></span>
+            <span className={'ov-kpi-v' + (ck.customerOpen ? ' warn-text' : '')}>{ck.customerOpen || ck.customerBugs.length}</span>
+            <span className="ov-kpi-s muted">{ck.customerOpen ? `open of ${ck.customerBugs.length} customer-reported` : ck.customerBugs.length ? 'all done · customer-reported' : 'none customer-reported'}</span>
+          </button>}
+          {d.recentBugs && (() => { const rb = d.recentBugs!; return (
+            <button type="button" className={'ov-kpi rel-kpi-btn' + (rb.notInRelease ? ' rel-kpi-warn' : '')} onClick={() => goToWidget('recentBugs')}
+              title={`Customer-reported bugs created in ${rb.project} in the last ${rb.days} days, any fix version — go to the list`}>
+              <span className="ov-kpi-l">New customer bugs <span className="rel-kpi-more">list ›</span></span>
+              <span className={'ov-kpi-v' + (rb.error ? ' muted' : rb.notInRelease ? ' warn-text' : '')}>{rb.error ? '—' : `${rb.bugs.length}${rb.incomplete ? '+' : ''}`}</span>
+              <span className={'ov-kpi-s' + (rb.notInRelease ? ' warn-text' : ' muted')}>{rb.error ? 'could not read from Jira'
+                : `last ${rb.days} days · ${rb.notInRelease ? `${rb.notInRelease} open not in release` : rb.open ? `${rb.open} open, all in release` : rb.bugs.length ? 'all done' : 'none'}`}</span>
+            </button>); })()}
+          {(d.companions ?? []).map((cp) => (
+            <button key={cp.project} type="button" className={'ov-kpi rel-kpi-btn' + (cp.error ? '' : cp.securityOpen ? ' rel-kpi-warn' : '')} onClick={() => goToWidget('companion-' + cp.project)}
+              title={`${cp.name} (${cp.project}) is a sub-project of ${d.epic.key.split('-')[0]}, released with it; it keeps no fix versions, so this is its open tickets and those done since ${cp.since} — go to the list`}>
+              <span className="ov-kpi-l">{cp.name} <span className="rel-kpi-more">{cp.project} sub-project ›</span></span>
+              <span className={'ov-kpi-v' + (cp.error ? ' muted' : '')}>{cp.error ? '—' : `${cp.open}${cp.incomplete ? '+' : ''}`}</span>
+              <span className={'ov-kpi-s' + (cp.securityOpen ? ' warn-text' : ' muted')}>{cp.error ? 'could not read from Jira'
+                : `open · ${cp.inProgress} in progress · ${cp.done} done this quarter${cp.securityOpen ? ` · ⚠ ${cp.securityOpen} security` : ''}`}</span>
+            </button>
+          ))}
+          {ck && <button type="button" className={'ov-kpi rel-kpi-btn' + (ck.noFixVersion.length ? ' rel-kpi-warn' : '')} onClick={() => goToWidget('noFix')}
+            title="Release epic tasks with no fix version: not counted toward the release date — go to the list">
+            <span className="ov-kpi-l">Missing fix version <span className="rel-kpi-more">list ›</span></span>
+            <span className={'ov-kpi-v' + (ck.noFixVersion.length ? ' warn-text' : '')}>{ck.noFixVersion.length}</span>
+            <span className="ov-kpi-s muted">{ck.noFixVersion.length ? `of ${c.total} epic tasks · ${ck.noFixVersion.filter((t) => t.cat !== 'done').length} open` : 'every epic task has one'}</span>
+          </button>}
           <div className="ov-kpi">
             <span className="ov-kpi-l">Release date</span>
             {d.release.date ? <>
@@ -350,6 +477,8 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
         <div className="row rel-copy-row" data-nocopy><CopyButton title="Copy the headline as a bullet list" /></div>
       </div>
 
+      {/* above the grid: its widgets are absolutely placed, so anything after it can land among them */}
+      <p className="muted small rel-source">Live from Jira: the release epic’s children only (one level). Build numbers and artifacts are read from task summaries. Estimates in hours; days at 6 h a day.</p>
       <Sortable grid units maxCols={4} minCol={280} id={LAYOUT_ID} className="rel-sort" label="widget" items={[
         { key: 'progress', span: 1, node: (
           <Section title="Progress" note={`${c.total} tasks`}>
@@ -521,6 +650,57 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
             </div>
           </Section>
         ) },
+        ...(ck ? [
+        ...(d.companions ?? []).map((cp) => ({ key: 'companion-' + cp.project, span: 4, node: (
+          <Section title={`${cp.name} (${cp.project}) — ticket status`}
+            note={`sub-project of ${d.epic.key.split('-')[0]}, released with it · no fix versions, so open tickets + those done since ${fmtShort(cp.since)}${cp.error ? '' : ` · ${cp.open} open · ${cp.inProgress} in progress · ${cp.done} done${cp.bugsOpen ? ` · ${cp.bugsOpen} open bug${cp.bugsOpen === 1 ? '' : 's'}` : ''}${cp.incomplete ? ` · first ${cp.tickets.length}` : ''}`}`}>
+            <CompanionStatus c={cp} site={site} />
+          </Section>
+        ) })),
+        { key: 'security', span: 4, node: (
+          <Section title="Security tickets" note={`Security = Yes · ${ck.security.length} in the release${ck.securityOpen ? ` · ${ck.securityOpen} open` : ' · all done'} · epic tasks + fix version ${d.outside.version ?? '(unknown)'}`}>
+            {ck.securityOpen > 0 && <p className="warn-text small"><b>⚠ {ck.securityOpen} still open.</b> Security fixes should be done and verified before the release ships.</p>}
+            <CheckList rows={ck.security} site={site} warnOpen empty="No ticket in this release has Security = Yes." />
+          </Section>
+        ) },
+        { key: 'customerBugs', span: 4, node: (
+          <Section title="Customer-reported bugs" note={`bugs with a linked Zendesk ticket · ${ck.customerBugs.length} in the release${ck.customerOpen ? ` · ${ck.customerOpen} open` : ''}`}>
+            <CheckList rows={ck.customerBugs} site={site} warnOpen extra={(t) => t.zendesk} empty="No customer-reported bug in this release." />
+          </Section>
+        ) },
+        ...(d.recentBugs ? [{ key: 'recentBugs', span: 4, node: (() => { const rb = d.recentBugs!; return (
+          <Section title={`New customer-reported bugs — last ${rb.days} days`}
+            note={`${rb.project} · bugs with a linked Zendesk ticket created in the last ${rb.days} days, any fix version · ${rb.bugs.length}${rb.incomplete ? '+ (newest 100)' : ''}${rb.open ? ` · ${rb.open} open` : ''}${rb.notInRelease ? ` · ${rb.notInRelease} open not in ${d.outside.version ?? 'this release'}` : ''}`}>
+            {rb.error ? <p className="warn-text small">Could not read them: {rb.error}</p>
+              : !rb.bugs.length ? <p className="muted small">No customer-reported bug created in {rb.project} in the last {rb.days} days.</p>
+              : <div className="rel-scroll"><table className="ov-mini rel-tbl rel-check">
+                  <thead><tr><th>Created</th><th>Key</th><th>Summary</th><th>Severity</th><th className="num">Zendesk</th><th>Fix version</th><th>Assignee</th><th>Status</th></tr></thead>
+                  <tbody>{rb.bugs.map((t) => (
+                    <tr key={t.key} className={t.cat !== 'done' && !t.inRelease ? 'rel-check-warn' : undefined}>
+                      <td className="small nowrap">{t.created ? fmtShort(t.created.slice(0, 10)) : '—'}</td>
+                      <td><JiraKey k={t.key} site={site} />{t.security && <span className="rel-tag-sec" title="Security = Yes">security</span>}</td>
+                      <td className="rel-sum" title={t.summary}>{t.summary}</td>
+                      <td className={'small' + (/sev-?[01]/i.test(t.severity ?? '') && t.cat !== 'done' ? ' warn-text' : '')}>{t.severity ?? <span className="muted">—</span>}</td>
+                      <td className="num small">{t.zendesk}</td>
+                      <td className="small">{t.inRelease === null ? <span className="muted" title={`${t.companion} is a sub-project of ${d.epic.key.split('-')[0]}, released with it; it has no fix versions`}>{t.companion} sub-project</span>
+                        : t.inRelease ? <span className="rel-tag-in" title={`In this release's fix version ${d.outside.version}`}>✓ {d.outside.version}</span>
+                        : t.fixVersions.length ? <span title="Fix version is another release">{t.fixVersions.join(', ')}</span>
+                        : <span className={t.cat !== 'done' ? 'warn-text' : 'muted'}>none</span>}</td>
+                      <td className="small">{t.assigneeName ?? <span className="muted">Unassigned</span>}</td>
+                      <td><Cat c={t.cat} />{t.status && t.status.toLowerCase() !== CAT[t.cat].toLowerCase() && <div className="muted small">{t.status}</div>}</td>
+                    </tr>
+                  ))}</tbody>
+                </table></div>}
+            {site && <p className="small"><a href="#" className="jira-link" onClick={(e) => { e.preventDefault(); void tiny.app.shell.open(`https://${site}/issues/?jql=${encodeURIComponent(rb.jql + ' ORDER BY created DESC')}`).catch(() => {}); }}>Open this list in Jira ›</a>
+              <span className="muted"> · highlighted: open and not in this release’s fix version</span></p>}
+          </Section>
+        ); })() }] : []),
+        { key: 'noFix', span: 4, node: (
+          <Section title="Missing fix version" note={`release epic tasks with no fix version · ${ck.noFixVersion.length} of ${c.total} · not counted toward the release date`}>
+            <CheckList rows={ck.noFixVersion} site={site} empty="Every task in the epic has a fix version." />
+          </Section>
+        ) },
+        ] : []),
         { key: 'outside', span: 4, node: (
           <Section title="Outside the epic" collapsible
             note={d.outside.version
@@ -611,7 +791,6 @@ export function ReleaseBoard({ version = 0 }: { version?: number }) {
           </Section>
         ) },
       ]} />
-      <p className="muted small">Live from Jira: the release epic’s children only (one level). Build numbers and artifacts are read from task summaries. Estimates in hours; days at 6 h a day.</p>
     </div>
   );
 }

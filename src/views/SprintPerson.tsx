@@ -8,6 +8,8 @@ import { sprintApi, type PersonSprintDetail } from '../api.ts';
 import { CopyButton } from '../components/CopyButton.tsx';
 import { PersonDetails } from './SprintCapacity.tsx';
 import { PersonQuarter } from './SprintQuarter.tsx';
+import { SprintOvertime } from './Overtime.tsx';
+import { SprintCalendar } from './SprintCalendar.tsx';
 
 const PERSON_KEY = 'leave-radar.sprint.person';
 const TAB_KEY = 'leave-radar.sprint.person.tab';
@@ -116,8 +118,10 @@ export function SprintPerson() {
             {p.warnings.map((w) => <p key={w} className="warn-text small">{w}</p>)}
             {p.load
               ? <PersonDetails p={p.load} site={data!.jiraSite} midSprint={p.midSprint} focus={pc(p.focus)} today={p.asOf} scopeWord="(any project)"
-                  hist={{ data: p.history, error: null }} histNote="this quarter's sprints they had tickets in, up to this one" showBurn={false} />
+                  hist={{ data: p.history, error: null }} histNote="this quarter's sprints they had tickets in, up to this one" showBurn={false} ot={p.overtime?.sprint} />
               : <p className="muted">No tickets assigned to {p.name} in this sprint.</p>}
+            {p.load && <SprintCalendar name={p.name} sprint={p.sprint} load={p.load} today={p.asOf} ot={p.overtime?.sprint?.lines} site={data!.jiraSite} />}
+            {p.overtime && <SprintOvertime ot={p.overtime} name={p.name} site={data!.jiraSite} />}
           </>}
         </div>
         );

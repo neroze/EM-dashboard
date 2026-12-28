@@ -1,5 +1,5 @@
 // Sprint metrics report, under Releases, for SOC Workflow (WebApplication) or
-// Data Platform, ABRD, Fleet or EDR. The sprint is picked from the Sprint Mapping – Webx Confluence
+// Data Platform, ABRD, Fleet, EDR or PLUG (PLUG's sprints come from its Jira board, not the page). The sprint is picked from the Sprint Mapping – Webx Confluence
 // page (or typed: its exact name, or "Sprint 6" for this quarter of the chosen
 // team); every count is a live Jira query per scope of the sprint's team (SOC
 // Workflow: LP, LPSM, AAHC; Data Platform: DP) — backend/domain/sprintReport.ts holds the rules.
@@ -13,7 +13,7 @@ import { fmtAgo } from '../format.ts';
 import { CapacitySection, DueWidgets, InflowCheck } from './SprintCapacity.tsx';
 import { SprintPerson } from './SprintPerson.tsx';
 
-const TEAMS: { id: SprintTeam; label: string }[] = [{ id: 'soc', label: 'SOC Workflow' }, { id: 'dp', label: 'Data Platform' }, { id: 'abrd', label: 'ABRD' }, { id: 'fleet', label: 'Fleet' }, { id: 'edr', label: 'EDR' }];
+const TEAMS: { id: SprintTeam; label: string }[] = [{ id: 'soc', label: 'SOC Workflow' }, { id: 'dp', label: 'Data Platform' }, { id: 'abrd', label: 'ABRD' }, { id: 'fleet', label: 'Fleet' }, { id: 'edr', label: 'EDR' }, { id: 'plug', label: 'PLUG' }];
 const NAME_KEY = 'leave-radar.sprint.name';
 /** "8616" or "8616 + 8498" (a team's second sprint series merged in) */
 const idsOf = (s: { id: string; ids?: string[] }) => (s.ids ?? [s.id]).join(' + ');
@@ -372,7 +372,7 @@ export function SprintReportBoard({ version = 0 }: { version?: number }) {
 
           <Card title="Leave, capacity & inflow" note={r.capacity ? `${r.capacity.total.people} assignee${r.capacity.total.people === 1 ? '' : 's'} of in-scope sprint tickets` : undefined}>
             <InflowCheck checks={r.inflowChecks} />
-            {r.capacity ? <CapacitySection cap={r.capacity} midSprint={r.midSprint} site={site} sprint={r.sprint.name} team={r.sprint.team as SprintTeam} today={r.asOf} openName={openName} onOpened={() => setOpenName(null)} />
+            {r.capacity ? <CapacitySection cap={r.capacity} midSprint={r.midSprint} site={site} sprint={r.sprint.name} span={r.sprint} team={r.sprint.team as SprintTeam} today={r.asOf} openName={openName} onOpened={() => setOpenName(null)} />
               : <p className="muted small">Leave and capacity need the sprint issues from Jira and synced BambooHR leave — not available for this run.</p>}
           </Card>
 

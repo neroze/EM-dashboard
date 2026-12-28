@@ -9,12 +9,25 @@ export type View = 'dashboard' | 'myleaves' | 'longleave' | 'calendar' | 'list' 
 export type Zoom = 'week' | 'sprint' | 'month';
 /** List view: requests in the date range, or every draft requested up to today */
 export type ListMode = 'range' | 'drafts';
+/** Release readiness: which part is showing (a sub-menu of the board in the sidebar) */
+export type RelTab = 'releases' | 'capacity' | 'bugs';
+const REL_TAB_KEY = 'leave-radar.release.tab';
+const isRelTab = (x: unknown): x is RelTab => x === 'releases' || x === 'capacity' || x === 'bugs';
+const VIEWS: readonly View[] = ['dashboard', 'myleaves', 'longleave', 'calendar', 'list', 'capacity', 'projects', 'people', 'overview', 'release', 'talent', 'quarter', 'bugs', 'sprint', 'sprintperson'];
+const isView = (x: unknown): x is View => VIEWS.includes(x as View);
+/** the board open last, so the app reopens on it (per viewer; a URL hash still wins) */
+const VIEW_KEY = 'leave-radar.view';
+const savedView = (): View => { try { const v = localStorage.getItem(VIEW_KEY); return isView(v) ? v : 'dashboard'; } catch { return 'dashboard'; } };
+const savedRelTab = (): RelTab => { try { const t = localStorage.getItem(REL_TAB_KEY); return isRelTab(t) ? t : 'releases'; } catch { return 'releases'; } };
 
 export interface UiState {
   view: View;
   zoom: Zoom;
   sort: Sort;
   listMode: ListMode;
+  relTab: RelTab;
+  /** bumps each time a Readiness part is picked (even the one showing): the board closes an open release epic */
+  relNav: number;
   filters: UiFilters;
 }
 
@@ -73,7 +86,7 @@ export function resolvePreset(preset: string, today: string, sprints: SprintInfo
 // ---- store ------------------------------------------------------------------
 
 let state: UiState = {
-  view: 'dashboard', zoom: 'sprint', sort: { key: 'startDate', dir: 'asc' }, listMode: 'drafts',
+  view: savedView(), zoom: 'sprint', sort: { key: 'startDate', dir: 'asc' }, listMode: 'drafts', relTab: savedRelTab(), relNav: 0,
   filters: defaultFilters(new Date().toISOString().slice(0, 10)),
 };
 const subs = new Set<() => void>();
@@ -81,6 +94,7 @@ const emit = () => { for (const s of subs) s(); };
 
 export function getState() { return state; }
 export function setState(patch: Partial<UiState>) {
+  if (patch.view && patch.view !== state.view) { try { localStorage.setItem(VIEW_KEY, patch.view); } catch { /* not remembered */ } }
   state = { ...state, ...patch };
   writeHash();
   emit();
@@ -117,6 +131,12 @@ function sanitize(f: Partial<UiFilters>): Partial<UiFilters> {
   return out;
 }
 
+/** Release readiness on one part (Releases, Capacity or Bugs), remembered between runs */
+export function openRelTab(t: RelTab) {
+  try { localStorage.setItem(REL_TAB_KEY, t); } catch { /* not remembered */ }
+  setState({ view: 'release', relTab: t, relNav: state.relNav + 1 });
+}
+
 // ---- URL hash ---------------------------------------------------------------
 
 function writeHash() {
@@ -126,6 +146,7 @@ function writeHash() {
   p.set('z', state.zoom);
   p.set('s', `${state.sort.key}:${state.sort.dir}`);
   p.set('lm', state.listMode);
+  p.set('rt', state.relTab);
   p.set('f', JSON.stringify(state.filters));
   const h = '#' + p.toString();
   if (location.hash !== h) history.replaceState(null, '', h);
@@ -137,10 +158,12 @@ export function readHash(today: string, sprints: SprintInfo[]): boolean {
   const p = new URLSearchParams(location.hash.slice(1));
   const v = p.get('v'), z = p.get('z'), s = p.get('s');
   const patch: Partial<UiState> = {};
-  if (v === 'dashboard' || v === 'myleaves' || v === 'longleave' || v === 'calendar' || v === 'list' || v === 'capacity' || v === 'projects' || v === 'people' || v === 'overview' || v === 'release' || v === 'talent' || v === 'quarter' || v === 'bugs' || v === 'sprint' || v === 'sprintperson') patch.view = v;
+  if (isView(v)) patch.view = v;
   if (z === 'week' || z === 'sprint' || z === 'month') patch.zoom = z;
   const lm = p.get('lm');
   if (lm === 'range' || lm === 'drafts') patch.listMode = lm;
+  const rt = p.get('rt');
+  if (isRelTab(rt)) patch.relTab = rt;
   if (s) {
     const [key, dir] = s.split(':');
     patch.sort = { key: key as Sort['key'], dir: dir === 'desc' ? 'desc' : 'asc' };

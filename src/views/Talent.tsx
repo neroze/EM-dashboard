@@ -2,7 +2,7 @@
 // 3×3 (default) or 4×4 performance × potential matrix. Ratings live in the
 // backend (<data>/talent.json); every box, band and average is derived here
 // from backend/domain/talent.ts, so a placement is always explainable.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import { api, type TalentState } from '../api.ts';
 import {
   BANDS, boxesInMatrixOrder, boxRangeText, CRITERIA, fmtAvg, isLevel, LEVELS, levelLabel, levelShort, parseBox, place, rangeText,
@@ -17,6 +17,8 @@ type Sort = 'name' | 'box' | 'perf';
 type Show = 'all' | 'rated' | 'todo';
 type Placed = TalentEmployee & { p: Placement; team: string };
 type Row = { kind: 'rated'; e: Placed } | { kind: 'todo'; r: RosterPerson };
+/** what a drag out of the team panel carries */
+type PanelItem = { kind: 'rated'; id: string; name: string } | { kind: 'todo'; r: RosterPerson; name: string };
 interface Toast { text: string; undo?: { id: string; name: string; previous: Ratings; layout: Layout; from: string; to: string }; retry?: () => void }
 
 const errText = (e: unknown) => String((e as any)?.message ?? e).replace(/^Error:\s*/, '');
@@ -55,12 +57,15 @@ export function TalentBoard({ version }: { version: number }) {
   const [teamModal, setTeamModal] = useState<{ show: Show } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [hoverBox, setHoverBox] = useState('');
-  const [form, setForm] = useState<{ employee: TalentEmployee | null; person: RosterPerson | null } | null>(null);
+  const [form, setForm] = useState<{ employee: TalentEmployee | null; person: RosterPerson | null; box?: string } | null>(null);
   const [settingsTab, setSettingsTab] = useState<'' | 'grid' | 'weights' | 'export' | 'import'>('');
   const [moveFor, setMoveFor] = useState<string | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const [announce, setAnnounce] = useState('');
   const [dragId, setDragId] = useState<string | null>(null);
+  /** a pointer drag out of the team panel (not HTML5 drag and drop: the panel's overlay sits over the grid,
+   *  and WebKit keeps hit-testing it for the whole native drag even once it is made click-through) */
+  const [panelDrag, setPanelDrag] = useState<{ item: PanelItem; x: number; y: number } | null>(null);
   const [dropBox, setDropBox] = useState('');
   /** the box opened in the box detail modal */
   const [openBox, setOpenBox] = useState<string | null>(null);
@@ -193,6 +198,42 @@ export function TalentBoard({ version }: { version: number }) {
     setDropBox(''); setDragId(null);
     if (id) void requestMove(id, box);
   };
+  /** press on a team-panel row: past a few pixels of movement it becomes a drag; a box under the release takes the drop */
+  const startPanelDrag = useCallback((down: ReactPointerEvent, item: PanelItem) => {
+    if (down.button !== 0) return;
+    const x0 = down.clientX, y0 = down.clientY;
+    let live = false;
+    const boxAt = (x: number, y: number) => (document.elementFromPoint(x, y) as HTMLElement | null)?.closest<HTMLElement>('.tg-matrix [data-box]')?.dataset.box ?? '';
+    const move = (ev: PointerEvent) => {
+      if (!live && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 6) return;
+      live = true;
+      ev.preventDefault();
+      setPanelDrag({ item, x: ev.clientX, y: ev.clientY });
+      setDropBox(boxAt(ev.clientX, ev.clientY));
+    };
+    const stop = (ev: PointerEvent | KeyboardEvent) => {
+      if (ev instanceof KeyboardEvent && ev.key !== 'Escape') return;
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', stop);
+      document.removeEventListener('pointercancel', stop);
+      document.removeEventListener('keydown', stop, true);
+      if (!live) return;
+      // the release would click the row it started on: swallow that one click
+      const eat = (c: MouseEvent) => { c.stopPropagation(); c.preventDefault(); };
+      document.addEventListener('click', eat, { capture: true, once: true });
+      setTimeout(() => document.removeEventListener('click', eat, { capture: true }), 0);
+      if (ev instanceof KeyboardEvent) ev.stopPropagation(); // Esc cancels the drag, not the panel
+      const box = ev instanceof PointerEvent && ev.type === 'pointerup' ? boxAt(ev.clientX, ev.clientY) : '';
+      setPanelDrag(null); setDropBox('');
+      if (!box) return;
+      if (item.kind === 'todo') setForm({ employee: null, person: item.r, box });
+      else void again.current.requestMove(item.id, box);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', stop);
+    document.addEventListener('pointercancel', stop);
+    document.addEventListener('keydown', stop, true);
+  }, []);
 
   // ---- fit the rows to the window --------------------------------------------
   // The rows share the height left below the summary, after the column labels and
@@ -394,8 +435,14 @@ export function TalentBoard({ version }: { version: number }) {
       {teamModal && (
         <TeamModal data={data} layout={layout} level={level} placed={placed} unrated={unrated} outside={outside}
           initialShow={teamModal.show} box={boxFilter} onClearBox={() => setBoxFilter('')} onClose={closeTeam}
+          dragging={!!panelDrag} onPanelDrag={startPanelDrag}
           onOpen={(id) => setSelected(id)} onRate={(r) => setForm({ employee: null, person: r })}
           onMove={(id) => setMoveFor(id)} onDelete={(e) => void remove(e)} />
+      )}
+      {panelDrag && (
+        <div className="tg-drag-ghost" style={{ left: panelDrag.x, top: panelDrag.y }} aria-hidden="true">
+          {panelDrag.item.kind === 'todo' ? '+ ' : ''}{panelDrag.item.name}
+        </div>
       )}
       {openBox && (
         <BoxModal box={openBox} layout={layout} data={data} total={total} people={byBox.get(openBox) ?? []} level={level}
@@ -409,7 +456,7 @@ export function TalentBoard({ version }: { version: number }) {
         </ModalSheet>
       )}
       {form && (
-        <TalentForm data={data} layout={layout} employee={form.employee} person={form.person}
+        <TalentForm data={data} layout={layout} employee={form.employee} person={form.person} box={form.box}
           onClose={() => setForm(null)}
           onConflict={async () => { const d = await load(); return d?.employees.find((x) => x.id === form.employee?.id) ?? null; }}
           onSaved={async (e, created) => {
@@ -534,14 +581,14 @@ function MoveDialog({ e, layout, data, onClose, onPick }: { e: Placed; layout: L
   );
 }
 
-/** close on Escape only when this sheet is the topmost one (sheets stack: team → details → form) */
+/** close on Escape only when this sheet is the topmost one (sheets stack: team panel → details → form) */
 function useTopEscape(ref: RefObject<HTMLDivElement | null>, onClose: () => void) {
   const closeRef = useRef(onClose);
   useEffect(() => { closeRef.current = onClose; });
   useEffect(() => {
     const esc = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape') return;
-      const all = document.querySelectorAll('.sheet-backdrop');
+      const all = document.querySelectorAll('.sheet-backdrop, .tg-drawer-backdrop');
       if (all[all.length - 1] === ref.current) closeRef.current();
     };
     document.addEventListener('keydown', esc);
@@ -565,10 +612,12 @@ const SORTS: Record<Sort, (a: Placed, b: Placed) => number> = {
   perf: (a, b) => b.p.perf - a.p.perf || b.p.pot - a.p.pot || a.name.localeCompare(b.name),
 };
 
-/** the BambooHR team in a modal (FR-16 – FR-18): grouped by team; add people to the grid, find anyone on it */
-function TeamModal({ data, layout, level, placed, unrated, outside, initialShow, box, onClearBox, onClose, onOpen, onRate, onMove, onDelete }: {
+/** the BambooHR team in a side panel (FR-16 – FR-18): grouped by team; add people to the grid, find anyone on it */
+function TeamModal({ data, layout, level, placed, unrated, outside, initialShow, box, onClearBox, onClose, onOpen, onRate, onMove, onDelete, dragging, onPanelDrag }: {
   data: TalentState; layout: Layout; level: Level | ''; placed: Placed[]; unrated: RosterPerson[]; outside: TalentEmployee[];
   initialShow: Show; box: string; onClearBox: () => void; onClose: () => void;
+  /** a drag from this panel is under way: the panel steps aside so every box on the grid can take the drop */
+  dragging: boolean; onPanelDrag: (ev: ReactPointerEvent, item: PanelItem) => void;
   onOpen: (id: string) => void; onRate: (r: RosterPerson) => void; onMove: (id: string) => void; onDelete: (e: TalentEmployee) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -593,13 +642,13 @@ function TeamModal({ data, layout, level, placed, unrated, outside, initialShow,
   ];
 
   return (
-    <div ref={ref} className="sheet-backdrop" onMouseDown={(ev) => ev.target === ev.currentTarget && onClose()}>
-      <div className="sheet wide tg-sheet tg-modal" role="dialog" aria-modal="true" aria-labelledby="tg-team-title">
-        <header className="sheet-head">
+    <div ref={ref} className={'qp-drawer-backdrop tg-drawer-backdrop' + (dragging ? ' dragging' : '')} onMouseDown={(ev) => ev.target === ev.currentTarget && onClose()}>
+      <aside className="qp-drawer tg-drawer" role="dialog" aria-modal="true" aria-labelledby="tg-team-title">
+        <header className="qp-drawer-head">
           <h2 id="tg-team-title">Your team</h2>
           <span className="muted small">{placed.length} of {data.roster.length} on the grid</span>
           <div className="spacer" />
-          <button type="button" onClick={onClose}>Done</button>
+          <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close" title="Close (Esc)">×</button>
         </header>
         <div className="tg-team-bar">
           <input ref={search} type="search" placeholder="Search name or role" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search name or role" />
@@ -630,7 +679,8 @@ function TeamModal({ data, layout, level, placed, unrated, outside, initialShow,
                 <ul className="tg-rows">
                   {rows.map((x) => x.kind === 'rated' ? (
                     <li key={x.e.id} className="tg-rowi">
-                      <button type="button" className="tg-rowi-main" onClick={() => onOpen(x.e.id)} title="Open details">
+                      <button type="button" className="tg-rowi-main" onClick={() => onOpen(x.e.id)} title="Open details, or drag onto a box to move"
+                        onPointerDown={(ev) => onPanelDrag(ev, { kind: 'rated', id: x.e.id, name: x.e.name })}>
                         <span className={'tg-box-tag z-' + zoneOf(layout, x.e.p.box)}>{x.e.p.box}</span>
                         <span className="tg-rowi-name"><b>{x.e.name}</b><span className="muted small">{[x.e.role, levelLabel(x.e.level), data.copy[layout][x.e.p.box].title].filter(Boolean).join(' · ')}</span></span>
                         <span className="tg-rowi-avg small"><span>Perf <b>{fmtAvg(x.e.p.perf)}</b></span><span>Pot <b>{fmtAvg(x.e.p.pot)}</b></span></span>
@@ -639,9 +689,10 @@ function TeamModal({ data, layout, level, placed, unrated, outside, initialShow,
                     </li>
                   ) : (
                     <li key={x.r.bambooId} className="tg-rowi tg-rowi-todo">
-                      <span className="tg-rowi-main tg-static">
+                      <span className="tg-rowi-main tg-static tg-draggable" title="Drag onto a box to add to the grid there"
+                        onPointerDown={(ev) => onPanelDrag(ev, { kind: 'todo', r: x.r, name: x.r.name })}>
                         <span className="tg-box-tag tg-tag-none" aria-hidden="true">—</span>
-                        <span className="tg-rowi-name"><b>{x.r.name}</b><span className="muted small">Not on the grid yet</span></span>
+                        <span className="tg-rowi-name"><b>{x.r.name}</b><span className="muted small">Not on the grid yet · drag onto a box</span></span>
                       </span>
                       <button type="button" className="primary small tg-add" onClick={() => onRate(x.r)} aria-label={`Add ${x.r.name} to the grid`}>+ Add to grid</button>
                     </li>
@@ -669,7 +720,7 @@ function TeamModal({ data, layout, level, placed, unrated, outside, initialShow,
             </ul>
           </details>
         )}
-      </div>
+      </aside>
     </div>
   );
 }

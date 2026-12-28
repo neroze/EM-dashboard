@@ -1,4 +1,4 @@
-// Jira issue JSON → a customer-bug heatmap row. Pure.
+// Jira issue JSON → a bug heatmap row (its types are added by the sync). Pure.
 import { DATE_RAW, type DateField } from '../domain/bugHeatmap.ts';
 import type { BqIssueRow } from '../db/repo.ts';
 
@@ -33,6 +33,6 @@ export function mapBug(raw: any, project: string, dateField: DateField, severity
     key: raw.key, project, summary: str(f.summary, 300), status: str(f.status?.name, 60) || 'Unknown', cat,
     priority: display(f.priority), severity: severityId ? display(f[severityId]) : null,
     date, created: day(f.created), resolved: day(f.resolutiondate), updated: typeof f.updated === 'string' ? f.updated : null,
-    versions: [...versions.values()], components,
+    versions: [...versions.values()], components, kinds: [],
   };
 }

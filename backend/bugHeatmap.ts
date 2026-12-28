@@ -1,5 +1,7 @@
-// Customer-reported bug heatmap: the registry file, the Jira → SQLite sync and
-// the reads the board makes. The pure parts live in domain/bugHeatmap.ts.
+// Bug heatmap (customer-reported, internal, security): the registry file, the
+// Jira → SQLite sync and the reads the board makes. The pure parts live in
+// domain/bugHeatmap.ts. Each bug type is its own Jira search; a bug found by
+// several (a customer-reported security bug) is stored once, with every type.
 //
 // Sync: each enabled project on its own (one failing project never blocks the
 // others, and keeps its last good data, shown with its age). A run is full
@@ -10,8 +12,8 @@
 import { dataPath } from './config.ts';
 import * as repo from './db/repo.ts';
 import {
-  cleanQuery, cleanRegistry, DATE_JQL, DEFAULT_REGISTRY, heatmap, heatTable, jqlContext, projectJql, rangeJql, resolveField, syncHash,
-  type BugIssue, type HeatView, type ProjectStatus, type JiraField, type ProjectConfig, type Registry,
+  BUG_KINDS, cleanQuery, cleanRegistry, DATE_JQL, DEFAULT_REGISTRY, heatmap, heatTable, jqlContext, projectJql, rangeJql, resolveField, syncHash,
+  type BugIssue, type BugKind, type HeatView, type ProjectStatus, type JiraField, type ProjectConfig, type Registry,
 } from './domain/bugHeatmap.ts';
 import { toTableCsv, toTableXlsx } from './domain/export.ts';
 import { bugFields, mapBug } from './jira/bugMappers.ts';
@@ -83,18 +85,33 @@ async function syncProject(jira: ReturnType<typeof createJira>, fields: JiraFiel
   const now = new Date().toISOString();
   const prior = repo.bqSyncs().find((s) => s.project === p.key) ?? null;
   const hash = syncHash(p, registry.defaults.historyYears);
-  const full = forceFull || !prior?.lastOkAt || prior.configHash !== hash || !prior.lastFullAt || Date.now() - Date.parse(prior.lastFullAt) > FULL_EVERY_MS;
+  // untyped rows: an older sync wrote them (even under today's hash, e.g. mid-upgrade): only a full run types them
+  const full = forceFull || !prior?.lastOkAt || prior.configHash !== hash || !prior.lastFullAt || Date.now() - Date.parse(prior.lastFullAt) > FULL_EVERY_MS
+    || repo.bqUntyped(p.key) > 0;
   syncing.add(p.key);
   try {
-    const base = projectJql(p, fields);
+    const bases = BUG_KINDS.map((k) => [k, projectJql(p, fields, [k])] as const);
     const severity = p.severityField ? resolveField(p.severityField, fields) : null;
     if (p.severityField && !severity) throw new Error(`${p.key}: Jira has no field "${p.severityField}" (severityField)`);
     const from = `${firstYear()}-01-01`;
     // incremental: relative minutes, so the Jira user's time zone cannot shift the window (15 min overlap)
     const since = !full && prior?.lastOkAt ? ` AND updated >= -${Math.ceil((Date.now() - Date.parse(prior.lastOkAt)) / 60_000) + 15}m` : '';
-    const jql = `${base} AND ${DATE_JQL[p.dateField]} >= "${from}"${since} ORDER BY key ASC`;
-    const { issues: raw, more } = await jira.searchPage(jql, bugFields(p.dateField, severity?.id ?? null), PROJECT_CAP);
-    const rows = raw.map((r) => mapBug(r, p.key, p.dateField, severity?.id ?? null)).filter((r): r is repo.BqIssueRow => !!r);
+    // one search per type; a bug in several keeps one row with every type it matched (an incremental run
+    // sees all of a changed bug's types, so a type it no longer has is dropped then too)
+    const byKey = new Map<string, repo.BqIssueRow>();
+    let more = false;
+    for (const [kind, base] of bases) {
+      const jql = `${base} AND ${DATE_JQL[p.dateField]} >= "${from}"${since} ORDER BY key ASC`;
+      const got = await jira.searchPage(jql, bugFields(p.dateField, severity?.id ?? null), PROJECT_CAP);
+      more ||= got.more;
+      for (const r of got.issues) {
+        const row = byKey.get(String(r?.key)) ?? mapBug(r, p.key, p.dateField, severity?.id ?? null);
+        if (!row) continue;
+        if (!row.kinds.includes(kind)) row.kinds.push(kind);
+        byKey.set(row.key, row);
+      }
+    }
+    const rows = [...byKey.values()];
     repo.bqWrite(p.key, rows, full);
     issues = null;
     repo.bqSetSync({
@@ -116,7 +133,7 @@ export function syncBugs(app: TinyApp, opts: { projects?: string[]; full?: boole
   if (running) return running;
   running = (async () => {
     const j = await getJira(app);
-    if (!j) throw new Error('Connect Jira in Settings to sync customer bugs.');
+    if (!j) throw new Error('Connect Jira in Settings to sync bugs.');
     const jira = createJira(j.site, j.email, j.token, 60_000);
     let fields: JiraField[];
     try { fields = await freshFields(jira); }
@@ -158,14 +175,15 @@ export async function discover(app: TinyApp): Promise<NonNullable<typeof discove
 // ---- reads -----------------------------------------------------------------------
 
 function allIssues(): BugIssue[] {
-  if (!issues) issues = repo.bqIssues().map((r) => ({ key: r.key, project: r.project, summary: r.summary, status: r.status, cat: r.cat, priority: r.priority, severity: r.severity, date: r.date, created: r.created, resolved: r.resolved, versions: r.versions.map((v) => v.name), components: r.components }));
+  if (!issues) issues = repo.bqIssues().map((r) => ({ key: r.key, project: r.project, summary: r.summary, status: r.status, cat: r.cat, priority: r.priority, severity: r.severity, date: r.date, created: r.created, resolved: r.resolved, versions: r.versions.map((v) => v.name), components: r.components,
+    kinds: r.kinds.length ? r.kinds as BugKind[] : undefined }));
   return issues;
 }
 
 
 export function statuses(): ProjectStatus[] {
   const syncs = new Map(repo.bqSyncs().map((s) => [s.project, s]));
-  const { errors } = jqlContext(registry.projects, cachedFields());
+  const { errors } = jqlContext(registry.projects, cachedFields(), BUG_KINDS);
   const known = discovered && !discovered.error ? new Map(discovered.projects.map((p) => [p.key, p.name])) : null;
   return registry.projects.map((p) => {
     const s = syncs.get(p.key);
@@ -184,7 +202,7 @@ export function view(raw: unknown): HeatView {
   const query = cleanQuery(raw, new Date().getFullYear());
   // '*' = every enabled project (so projects added to the registry join the selection)
   if (query.projects.includes('*')) query.projects = registry.projects.filter((p) => p.enabled).map((p) => p.key);
-  const { ctx } = jqlContext(registry.projects, cachedFields());
+  const { ctx } = jqlContext(registry.projects, cachedFields(), query.kinds);
   const loaded = new Set(repo.bqSyncs().filter((s) => s.lastOkAt).map((s) => s.project));
   const all = allIssues();
   const years = new Set<number>();
@@ -195,7 +213,7 @@ export function view(raw: unknown): HeatView {
 
 export const isSyncing = () => running !== null;
 
-/** the local count vs Jira's for one project and year, with the keys that differ (sampled) */
+/** the local count vs Jira's for one project and year (every bug type), with the keys that differ (sampled) */
 export async function reconcile(app: TinyApp, project: string, year: number) {
   const p = registry.projects.find((x) => x.key === project);
   if (!p) throw new Error(`${project} is not in the registry.`);
@@ -205,7 +223,7 @@ export async function reconcile(app: TinyApp, project: string, year: number) {
   if (!j) throw new Error('Connect Jira in Settings.');
   const jira = createJira(j.site, j.email, j.token, 60_000);
   const fields = await freshFields(jira);
-  const jql = `${projectJql(p, fields)} AND ${rangeJql(p, range.from, range.to)}`;
+  const jql = `${projectJql(p, fields, BUG_KINDS)} AND ${rangeJql(p, range.from, range.to)}`;
   const { issues: raw, more } = await jira.searchPage(jql + ' ORDER BY key ASC', ['key'], PROJECT_CAP);
   const remote = new Set(raw.map((r) => String(r.key)));
   const local = new Set(allIssues().filter((i) => i.project === project && i.date >= range.from && i.date < range.to).map((i) => i.key));
@@ -216,7 +234,7 @@ export async function reconcile(app: TinyApp, project: string, year: number) {
 export async function exportView(query: unknown, format: 'csv' | 'xlsx', path: string) {
   if (typeof path !== 'string' || !path.startsWith('/')) throw new Error('Choose where to save the file.');
   const t = heatTable(view(query));
-  const bytes = format === 'xlsx' ? toTableXlsx(t.headers, t.rows, 'Customer bugs') : new TextEncoder().encode(toTableCsv(t.headers, t.rows));
+  const bytes = format === 'xlsx' ? toTableXlsx(t.headers, t.rows, 'Bugs') : new TextEncoder().encode(toTableCsv(t.headers, t.rows));
   await tjs.writeFile(path, bytes);
   return { path, rows: t.rows.length };
 }
