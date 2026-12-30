@@ -3109,3 +3109,26 @@ tr.sq-pick:hover td, tr.sq-pick:focus-visible td { background: var(--panel-2); }
 .pot-sub { margin: 10px 0 4px; font-size: 12.5px; font-weight: 600; }
 .pot-chip { display: inline-block; white-space: nowrap; padding: 1px 6px; margin: 1px 4px 1px 0; border-radius: 6px; background: var(--panel-2); }
 .pot-people td { vertical-align: top; }
+/* project details panel: its overtime */
+.pot-detail { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--line); }
+.pot-kpis { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 6px; }
+.pot-kpi { display: flex; flex-direction: column; min-width: 110px; padding: 6px 12px; border-radius: 8px; background: var(--panel-2); }
+.pot-kpi b { font-size: 18px; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.pot-kpi span { font-size: 11.5px; color: var(--muted); }
+.pot-kpi.warn b { color: var(--warn); }
+.pot-kpi-wide { flex: 1; min-width: 240px; }
+/* project details: the Overtime tile at the top links to the Overtime section */
+.pot-tile { text-align: left; font: inherit; color: inherit; cursor: pointer; }
+.pot-tile:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.pot-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.pot-go { color: var(--accent); }
+.pot-detail { scroll-margin-top: 70px; }
+/* sprint tags: one colour per sprint number (Sprint 1–6, then round again), tint + a solid edge, text stays text-coloured */
+.spr-tag { --spr: var(--muted); background: color-mix(in srgb, var(--spr) 15%, var(--panel)); box-shadow: inset 3px 0 0 var(--spr); padding-left: 8px; color: var(--text); }
+.spr-tag.spr-1 { --spr: #257de0; }
+.spr-tag.spr-2 { --spr: #f47230; }
+.spr-tag.spr-3 { --spr: #00a888; }
+.spr-tag.spr-4 { --spr: #d28e05; }
+.spr-tag.spr-5 { --spr: #e24d8b; }
+.spr-tag.spr-6 { --spr: #7b4bc4; }
+.spr-tag.spr-none { background: var(--panel-2); box-shadow: inset 3px 0 0 var(--line); color: var(--muted); }

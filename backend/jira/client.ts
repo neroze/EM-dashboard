@@ -330,6 +330,12 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       return out;
     },
 
+    /** one account's display name (null: Jira has none for it) */
+    async userName(accountId: string): Promise<string | null> {
+      const r = await request('GET', `user?accountId=${encodeURIComponent(accountId)}`);
+      return r?.displayName ? String(r.displayName) : null;
+    },
+
     /** people by name for a picker: active Atlassian accounts, display name and account id only */
     async searchUsers(query: string, max = 10): Promise<{ accountId: string; name: string }[]> {
       const q = query.trim().slice(0, 80);

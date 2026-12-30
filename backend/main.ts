@@ -515,6 +515,12 @@ export const api: Record<string, TinyApiHandler> = {
       keys: (Array.isArray(q?.keys) ? q.keys : []).slice(0, 5000).map((k) => str(k, 20)).filter((k) => /^[A-Z][A-Z0-9]{1,9}-\d{1,7}$/i.test(k)),
       sprints: (Array.isArray(q?.sprints) ? q.sprints : []).slice(0, 200).map((s) => ({ name: str(s?.name, 120), startDate: str(s?.startDate, 10), endDate: str(s?.endDate, 10) }))
         .filter((s) => s.name && /^\d{4}-\d{2}-\d{2}$/.test(s.startDate) && /^\d{4}-\d{2}-\d{2}$/.test(s.endDate)),
+      ticketSprints: Object.fromEntries(Object.entries(q?.ticketSprints && typeof q.ticketSprints === 'object' ? q.ticketSprints : {}).slice(0, 5000)
+        .filter(([k, v]) => /^[A-Z][A-Z0-9]{1,9}-\d{1,7}$/i.test(k) && Array.isArray(v))
+        .map(([k, v]) => [k, (v as any[]).slice(0, 30).map((s) => {
+          const day = (x: unknown) => { const d = str(x, 10); return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : null; };
+          return { name: str(s?.name, 120), startDate: day(s?.startDate), endDate: day(s?.endDate) };
+        }).filter((s) => s.name)])),
     }));
     try { return { jiraSite: j.site, ...(await projectsOvertime(createJira(j.site, j.email, j.token, 60_000), j.site, qs)) }; }
     catch (e) { return { jiraSite: j.site, projects: [], links: [], error: `Overtime could not be read — ${jiraFailure(e)}` }; }

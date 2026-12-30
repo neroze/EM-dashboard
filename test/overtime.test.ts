@@ -31,7 +31,7 @@ test('hoursBetween: HHMM, past midnight wraps', () => {
 
 test('otEntryOf: reads a row, skips blanks, approval from Approved By, hours from times when blank', () => {
   assert.deepEqual(otEntryOf(row({ 'OT Date': '2026-12-07', 'OT Task': 'Release build', 'Name of Employee': A, 'Type of OT': 'Evening', 'Start time': '1800', 'End Time': '0100', 'OT in Hours': '7', 'Approved By': B })),
-    { date: '2026-12-07', person: A, start: 1800, end: 100, hours: 7, task: 'Release build', type: 'Evening', approved: true });
+    { date: '2026-12-07', person: A, personName: null, start: 1800, end: 100, hours: 7, task: 'Release build', type: 'Evening', approved: true });
   assert.equal(otEntryOf(row({})), null);
   const e = otEntryOf(row({ 'OT Date': '2026-12-08', 'Name of Employee': A, 'Start time': '1700', 'End Time': '2100' }))!;
   assert.equal(e.hours, 4); assert.equal(e.approved, false); assert.equal(e.type, 'Other');
@@ -110,4 +110,29 @@ test('projectOvertime: entries mentioning a project key or its name, in its wind
   ]);
   // a short name is matched by key only
   assert.equal(projectOvertime(xs, { id: 'p2', name: 'LP', keys: [], from: '2026-01-01', to: '2026-12-31' }).entries, 0);
+});
+
+test('projectOvertime: an entry naming a ticket goes in that ticket\'s Jira sprint, even off the calendar', () => {
+  const e = (date: string, task: string): OtEntry => ({ date, task, person: A, type: 'Weekday', start: null, end: null, hours: 2, approved: true });
+  const cal = [{ name: 'Q4 Sprint 1', startDate: '2026-10-01', endDate: '2026-10-14' }];
+  const ticketSprints = {
+    'LP-7': [{ name: 'Q3 Sprint 6', startDate: '2026-09-10', endDate: '2026-09-24' }, { name: 'Q4 Sprint 2', startDate: '2026-10-15', endDate: '2026-10-28' }],
+    'LP-8': [{ name: 'SOC Sprint 3', startDate: '2026-10-01', endDate: '2026-10-14' }],
+  };
+  const ot = projectOvertime([
+    e('2026-09-20', 'LP-7 before the calendar'),   // the ticket's own sprint holds the date
+    e('2026-09-26', 'LP-7 in a gap'),              // no sprint holds it: the ticket's nearest
+    e('2026-10-03', 'LP-8 board naming'),          // the ticket's sprint wins over the calendar's
+    e('2026-10-04', 'LP-9 no sprint known'),       // calendar
+    e('2026-09-05', 'LP-9 nothing at all'),        // none
+  ], { id: 'p', name: 'x', keys: ['LP-7', 'LP-8', 'LP-9'], from: '2026-09-01', to: '2026-12-30', sprints: cal, ticketSprints });
+  assert.deepEqual(ot.lines.map((l) => [l.date, l.sprint]), [
+    ['2026-10-04', 'Q4 Sprint 1'], ['2026-10-03', 'SOC Sprint 3'], ['2026-09-26', 'Q3 Sprint 6'], ['2026-09-20', 'Q3 Sprint 6'], ['2026-09-05', null]]);
+  assert.deepEqual(ot.byPerson[0].sprints.map((s) => s.sprint), ['Q3 Sprint 6', 'Q4 Sprint 1', 'SOC Sprint 3', null]);
+});
+
+test('otEntryOf: Name of Employee keeps the name when the cell carries one besides the account id', () => {
+  const r = otEntryOf(row({ 'OT Date': '2026-10-05', 'OT Task': 'LP-1', 'Name of Employee': `${A} Asha Rai`, 'OT in Hours': '2' }))!;
+  assert.deepEqual([r.person, r.personName], [A, 'Asha Rai']);
+  assert.equal(otEntryOf(row({ 'OT Date': '2026-10-05', 'Name of Employee': B, 'OT in Hours': '2' }))!.personName, null);
 });

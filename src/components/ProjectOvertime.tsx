@@ -7,8 +7,9 @@
 //     by sprint: each sprint's done, over the sprints the project has tickets in) plus the
 //     overtime, against the capacity used so far (team time elapsed, after leave).
 // 1 day = 6 hours, as everywhere in the app. Rules: backend/domain/overtime.ts.
-import { Fragment, useEffect, useMemo, useState } from 'react';
-import { api, type ProjectHealth, type ProjectOt, type ProjectOtData, type ProjectOtQuery } from '../api.ts';
+import { Fragment, useState, type ReactNode } from 'react';
+import type { ProjectHealth, ProjectOt } from '../api.ts';
+import { jiraBurn, queryOf, useProjectOvertime, type OvertimeState } from '../state/projectOvertime.ts';
 import { fmtShort, sprintName } from '../format.ts';
 
 const n = (x: number) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
@@ -17,37 +18,22 @@ const pct = (x: number | null) => (x === null ? '—' : `${Math.round(x * 100)}%
 const ratio = (a: number, b: number) => (b > 0 ? a / b : null);
 const open = (u: string) => { void tiny.app.shell.open(u).catch(() => {}); };
 
-/** what the overtime is matched against: every Jira key of the project, its name, its window */
-function queryOf(p: ProjectHealth): ProjectOtQuery {
-  const h = p.health;
-  const keys = new Set<string>([p.key, ...p.linkedEpics.filter((e) => !e.excluded).map((e) => e.key), ...(h?.epics.map((e) => e.key) ?? []), ...(h?.tickets.map((t) => t.key) ?? [])]);
-  // from the project's start, or its first sprint with work in it when that's earlier
-  const first = h?.sprints.sprints.find((s) => s.tickets > 0 && s.state !== 'future')?.startDate;
-  const from = first && first < p.startDate ? first : p.startDate;
-  const sprints = (h?.sprints.sprints ?? []).map((s) => ({ name: s.name, startDate: s.startDate, endDate: s.endDate }));
-  return { id: p.id, name: p.name, keys: [...keys].filter(Boolean), from, to: p.today, sprints };
-}
-
-/** the projects' overtime, read once per set of projects (the backend caches HR's pages a few minutes) */
-function useProjectOvertime(projects: ProjectHealth[]): { data: (ProjectOtData & { jiraSite: string | null }) | null; err: string } {
-  const qs = useMemo(() => projects.filter((p) => p.health).map(queryOf), [projects]);
-  const key = JSON.stringify(qs);
-  const [got, setGot] = useState<{ key: string; data: (ProjectOtData & { jiraSite: string | null }) | null; err: string }>({ key: '', data: null, err: '' });
-  useEffect(() => {
-    if (!qs.length) return;
-    let live = true;
-    api.getProjectOvertime(qs)
-      .then((data) => { if (live) setGot({ key, data, err: '' }); })
-      .catch((e: any) => { if (live) setGot({ key, data: null, err: String(e?.message ?? e) }); });
-    return () => { live = false; };
-  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  return got.key === key ? { data: got.data, err: got.err } : { data: null, err: '' };
-}
-
-/** a project's Jira burn: estimate done and capacity elapsed over its sprints so far */
-function jiraBurn(p: ProjectHealth): { done: number; elapsed: number } {
-  const ss = (p.health?.sprints.sprints ?? []).filter((s) => s.tickets > 0 && s.state !== 'future');
-  return { done: ss.reduce((a, s) => a + s.done, 0), elapsed: ss.reduce((a, s) => a + s.elapsed, 0) };
+/** a sprint's colour slot from its number ("Q4 Sprint 3" → 3), so a sprint looks the same in every table;
+ *  null (outside every sprint) stays neutral */
+const sprintSlot = (sprint: string | null): number | null => {
+  if (!sprint) return null;
+  const m = /sprint\s*(\d+)/i.exec(sprint);
+  const k = m ? Number(m[1]) : [...sprint].reduce((a, c) => a + c.charCodeAt(0), 0);
+  return ((k - 1) % 6 + 6) % 6 + 1;
+};
+/** a sprint as a coloured tag, optionally with an amount after its name */
+function SprintTag({ sprint, children }: { sprint: string | null; children?: ReactNode }) {
+  const slot = sprintSlot(sprint);
+  return (
+    <span className={'pot-chip spr-tag' + (slot ? ` spr-${slot}` : ' spr-none')} title={sprint ?? 'Dated outside every sprint'}>
+      {sprint ? sprintName(sprint) : 'outside sprints'}{children ? <> {children}</> : null}
+    </span>
+  );
 }
 
 const sprintText = (sp: { sprint: string | null; hours: number }[]) => sp.map((x) => `${x.sprint ? sprintName(x.sprint) : 'outside sprints'} ${hrs(x.hours)}`).join(' · ');
@@ -64,7 +50,7 @@ function OtPeople({ ot }: { ot: ProjectOt }) {
             <td className="num"><b>{hrs(x.hours)}</b></td>
             <td className="num">{n(x.days)}<span className="muted"> d</span></td>
             <td className="num">{x.entries}</td>
-            <td className="small">{x.sprints.map((sp) => <span key={sp.sprint ?? '-'} className="pot-chip">{sp.sprint ? sprintName(sp.sprint) : 'outside sprints'} <b>{hrs(sp.hours)}</b></span>)}</td>
+            <td className="small">{x.sprints.map((sp) => <SprintTag key={sp.sprint ?? '-'} sprint={sp.sprint}><b>{hrs(sp.hours)}</b></SprintTag>)}</td>
             <td className="small nowrap">{x.pending ? <span className="warn-text">{hrs(x.pending)} awaiting</span> : <span className="muted">all approved</span>}</td>
           </tr>
         ))}
@@ -103,7 +89,7 @@ function PeopleAcross({ rows }: { rows: { name: string; ot: ProjectOt | null }[]
               <td className="num">{n(Math.round((x.hours / 6) * 100) / 100)}<span className="muted"> d</span></td>
               <td className="small">{[...x.projects].sort((a, b) => b[1] - a[1]).map(([name, h]) => <span key={name} className="pot-chip">{name} <b>{hrs(h)}</b></span>)}</td>
               <td className="small" title={sprintText([...x.sprints].map(([sprint, v]) => ({ sprint, hours: v.hours })))}>
-                {[...x.sprints].sort((a, b) => (a[0] === null ? 1 : b[0] === null ? -1 : a[1].first.localeCompare(b[1].first))).map(([sp, v]) => <span key={sp ?? '-'} className="pot-chip">{sp ? sprintName(sp) : 'outside sprints'} <b>{hrs(Math.round(v.hours * 100) / 100)}</b></span>)}
+                {[...x.sprints].sort((a, b) => (a[0] === null ? 1 : b[0] === null ? -1 : a[1].first.localeCompare(b[1].first))).map(([sp, v]) => <SprintTag key={sp ?? '-'} sprint={sp}><b>{hrs(Math.round(v.hours * 100) / 100)}</b></SprintTag>)}
               </td>
               <td className="small nowrap">{x.pending ? <span className="warn-text">{hrs(x.pending)} awaiting</span> : <span className="muted">all approved</span>}</td>
             </tr>
@@ -122,7 +108,7 @@ function OtLines({ ot, site }: { ot: ProjectOt; site: string | null }) {
         {ot.lines.map((l, i) => (
           <tr key={i}>
             <td className="nowrap small">{fmtShort(l.date)}</td>
-            <td className="nowrap small muted">{l.sprint ? sprintName(l.sprint) : '—'}</td>
+            <td className="nowrap small">{l.sprint ? <SprintTag sprint={l.sprint} /> : <span className="muted">—</span>}</td>
             <td className="nowrap small">{l.name ?? <span className="muted">unknown</span>}</td>
             <td className="pot-task" title={l.task}>
               {l.keys.map((k) => (site
@@ -140,6 +126,89 @@ function OtLines({ ot, site }: { ot: ProjectOt; site: string | null }) {
     </table>
   );
 }
+
+/** one project's overtime, for its details panel: totals with Jira burned + overtime, by person (by sprint), every entry */
+export function ProjectOvertimeDetail({ p, state }: { p: ProjectHealth; state: OvertimeState }) {
+  const { data, err } = state;
+  const ot = data?.projects.find((x) => x.id === p.id) ?? null;
+  const j = jiraBurn(p);
+  const from = queryOf(p).from;
+  const total = j.done + (ot?.days ?? 0);
+  return (
+    <section className="pot-detail" id={overtimeAnchor(p.id)} data-copy>
+      <h4 className="grid-title">Overtime <span className="muted small">HR’s Overtime Record entries whose task names this project (a Jira key of its idea, epics or tickets, or its name) · since {fmtShort(from)} · 1 d = 6 h</span></h4>
+      {(err || data?.error) && <p className="warn-text small">{err || data?.error}</p>}
+      {!data && !err ? <div className="muted small">Reading the Overtime Record…</div> : !ot || !ot.entries ? (
+        <p className="muted small">No overtime mentions this project since {fmtShort(from)}.</p>
+      ) : (
+        <>
+          <div className="pot-kpis">
+            <div className="pot-kpi"><b>{hrs(ot.hours)}</b><span>{n(ot.days)} d overtime</span></div>
+            <div className="pot-kpi"><b>{ot.entries}</b><span>entries · {ot.people} {ot.people === 1 ? 'person' : 'people'}</span></div>
+            <div className={'pot-kpi' + (ot.pending ? ' warn' : '')}><b>{ot.pending ? hrs(ot.pending) : 'all'}</b><span>{ot.pending ? 'awaiting approval' : 'approved'}</span></div>
+            <div className="pot-kpi pot-kpi-wide" title="Estimate burned in Jira in the project's sprints so far + overtime, against the capacity used (team time elapsed, after leave)">
+              <b>{n(total)} d</b><span>burned incl. overtime · {n(j.done)} d Jira + {n(ot.days)} d OT{j.elapsed > 0 ? ` · ${pct(ratio(total, j.elapsed))} of ${n(j.elapsed)} d capacity used` : ''}</span>
+              <Bar jira={j.done} ot={ot.days} of={j.elapsed} />
+            </div>
+          </div>
+          <h4 className="pot-sub">By person</h4>
+          <OtPeople ot={ot} />
+          <h4 className="pot-sub">Entries</h4>
+          <OtLines ot={ot} site={data?.jiraSite ?? null} />
+        </>
+      )}
+      {data && data.links.length > 0 && (
+        <p className="muted small" data-nocopy>Source: {data.links.map((l, i) => <span key={l.url}>{i > 0 && ' · '}<a href={l.url} className="jira-link" onClick={(e) => { e.preventDefault(); open(l.url); }}>{l.title}</a></span>)}</p>
+      )}
+    </section>
+  );
+}
+
+/** the project details panel's top tile: overtime, and the total burned with it; a click scrolls to the Overtime section */
+export function OvertimeTile({ p, state }: { p: ProjectHealth; state: OvertimeState }) {
+  const { data, err } = state;
+  const ot = data?.projects.find((x) => x.id === p.id) ?? null;
+  const j = jiraBurn(p);
+  const total = j.done + (ot?.days ?? 0);
+  const go = () => document.getElementById(overtimeAnchor(p.id))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  return (
+    <button type="button" className="cap-tile pot-tile" onClick={go} title="Go to the Overtime section below">
+      <span className="cap-l">Overtime burned <span className="pot-go">↓</span></span>
+      {!data && !err ? <span className="muted small">Reading the Overtime Record…</span>
+        : err || (!ot && data?.error) ? <span className="warn-text small">Overtime could not be read · see below</span>
+        : !ot || !ot.entries ? <><span className="cap-v">0<small> days</small></span><span className="muted small">no overtime mentions this project</span></>
+        : <>
+          <span className="cap-v">{n(ot.days)}<small> days · {hrs(ot.hours)}</small></span>
+          <span className="muted small">{ot.entries} entries · {ot.people} {ot.people === 1 ? 'person' : 'people'}{ot.pending ? <span className="warn-text"> · {hrs(ot.pending)} awaiting</span> : ''}</span>
+          <span className="small"><b>{n(total)} d</b> <span className="muted">burned incl. Jira ({n(j.done)} d){j.elapsed > 0 ? ` · ${pct(ratio(total, j.elapsed))} of capacity used` : ''}</span></span>
+        </>}
+    </button>
+  );
+}
+
+/** the top tile beside Delivered: delivered estimate + overtime days, with the parts; a click scrolls to the Overtime section */
+export function DeliveredOvertimeTile({ p, state }: { p: ProjectHealth; state: OvertimeState }) {
+  const h = p.health!;
+  const { data, err } = state;
+  const ot = data?.projects.find((x) => x.id === p.id) ?? null;
+  const otDays = ot?.days ?? 0;
+  const sum = h.delivered + otDays;
+  const go = () => document.getElementById(overtimeAnchor(p.id))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  return (
+    <button type="button" className="cap-tile pot-tile" onClick={go}
+      title="Estimate of finished tickets (Delivered) plus the overtime days logged against the project (6 h = 1 d) — go to the Overtime section">
+      <span className="cap-l">Delivered + overtime <span className="pot-go">↓</span></span>
+      {!data && !err ? <span className="muted small">Reading the Overtime Record…</span> : <>
+        <span className="cap-v">{n(sum)}<small> days</small></span>
+        <span className="small"><span className="pot-sw pot-jira" />{n(h.delivered)} d delivered <span className="muted">+</span> <span className="pot-sw pot-ot" />{n(otDays)} d overtime{ot?.hours ? <span className="muted"> ({hrs(ot.hours)})</span> : ''}</span>
+        <Bar jira={h.delivered} ot={otDays} of={0} />
+        {(err || (!ot && data?.error)) && <span className="warn-text small">overtime could not be read · see below</span>}
+      </>}
+    </button>
+  );
+}
+
+const overtimeAnchor = (id: string) => `pot-${id.replace(/[^\w-]/g, '_')}`;
 
 /** Jira burned + overtime, scaled to the larger of the two and the capacity used (the tick) */
 function Bar({ jira, ot, of }: { jira: number; ot: number; of: number }) {

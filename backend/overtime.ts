@@ -62,7 +62,8 @@ function cellText(v: any, f?: Field): string {
   if (typeof v !== 'object') return String(v);
   if (Array.isArray(v)) return v.map((x) => cellText(x, f)).filter(Boolean).join(', ');
   if (typeof v.plain === 'string') return v.plain;
-  if (typeof v.accountId === 'string') return v.accountId;
+  // a user: its id, and its name when the API gives one (the entry keeps both)
+  if (typeof v.accountId === 'string') { const nm = v.displayName ?? v.publicName ?? v.name; return typeof nm === 'string' && nm.trim() ? `${v.accountId} ${nm.trim()}` : v.accountId; }
   if (Array.isArray(v.accountIds)) return v.accountIds.map(String).join(', ');
   if (typeof v.label === 'string') return v.label;
   if (typeof v.id === 'string' && f?.options.has(v.id)) return f.options.get(v.id)!;
@@ -116,7 +117,24 @@ export async function projectsOvertime(jira: Jira, site: string, qs: ProjectOtQu
   if (!ok.length) return { projects: [], links: [], error: null };
   const from = ok.reduce((a, q) => (q.from < a ? q.from : a), ok[0].from), to = ok.reduce((a, q) => (q.to > a ? q.to : a), ok[0].to);
   const src = await overtimeFor(jira, site, from, to);
-  // names for the people who logged it (a failed lookup leaves them unnamed, not the overtime unread)
-  const names = await jira.userNames(src.entries.map((e) => e.person)).catch(() => new Map<string, string>());
-  return { projects: ok.map((q) => projectOvertime(src.entries, q, (a) => names.get(a) ?? null)), links: src.links, error: src.error };
+  // names for the people who logged it: the Name of Employee cell's own name, else Jira (bulk, then one by one);
+  // a failed lookup leaves them unnamed (and says why), never the overtime unread
+  const names = new Map<string, string>();
+  for (const e of src.entries) if (e.personName && !names.has(e.person)) names.set(e.person, e.personName);
+  const missing = [...new Set(src.entries.map((e) => e.person))].filter((a) => !names.has(a));
+  let nameErr: string | null = null;
+  if (missing.length) {
+    try { for (const [a, nm] of await jira.userNames(missing)) names.set(a, nm); }
+    catch (e) { nameErr = msg(e); }
+    const still = missing.filter((a) => !names.has(a)).slice(0, 60);
+    for (let i = 0; i < still.length; i += 5) {
+      await Promise.all(still.slice(i, i + 5).map(async (a) => {
+        try { const nm = await jira.userName(a); if (nm) names.set(a, nm); }
+        catch (e) { nameErr ??= msg(e); }
+      }));
+    }
+  }
+  const unnamed = missing.filter((a) => !names.has(a)).length;
+  const errors = [src.error, unnamed ? `${unnamed} ${unnamed === 1 ? 'person' : 'people'} could not be named from Jira${nameErr ? ` (${nameErr})` : ''}` : null].filter(Boolean);
+  return { projects: ok.map((q) => projectOvertime(src.entries, q, (a) => names.get(a) ?? null)), links: src.links, error: errors.length ? errors.join(' · ') : null };
 }

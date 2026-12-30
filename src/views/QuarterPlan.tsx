@@ -17,18 +17,26 @@ const n = (x: number) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
 const pct = (x: number | null) => (x === null ? 'no capacity' : `${Math.round(x * 100)}%`);
 const qLabel = (q: string) => { const m = /^(\d{4})-Q([1-4])$/.exec(q); return m ? `Q${m[2]} ${m[1]}` : q; };
 const RISK_WORD: Record<Risk, string> = { green: 'On track', amber: 'At risk', red: 'Over capacity' };
+/** the risk's word for a project: work but no capacity is a staffing gap, not over-commitment */
+const fitWord = (p: Pick<ProjectFit, 'risk' | 'load' | 'members'>) =>
+  p.load === null ? (p.members.length ? 'No capacity' : 'Unstaffed') : RISK_WORD[p.risk];
+const fitTip = (p: Pick<ProjectFit, 'risk' | 'load' | 'members'>) =>
+  p.load === null ? (p.members.length ? 'Has work, but its members have no capacity this quarter' : 'Has work, but no one is assigned: add members') : RISK_WORD[p.risk];
 const FLAG_ICON: Record<PlanFlag['kind'], string> = {
-  'over-capacity': '■', 'at-risk': '▲', unestimated: '?', 'over-allocated': '%', 'sprint-dip': '↓', 'estimate-change': 'Δ',
+  'over-capacity': '■', unstaffed: '○', 'at-risk': '▲', unestimated: '?', 'over-allocated': '%', 'sprint-dip': '↓', 'estimate-change': 'Δ',
 };
 const FLAG_WORD: Record<PlanFlag['kind'], string> = {
-  'over-capacity': 'Over capacity', 'at-risk': 'At risk', unestimated: 'Unestimated epic', 'over-allocated': 'Over-allocated member',
+  'over-capacity': 'Over capacity', unstaffed: 'Unstaffed', 'at-risk': 'At risk', unestimated: 'Unestimated epic', 'over-allocated': 'Over-allocated member',
   'sprint-dip': 'Sprint dip', 'estimate-change': 'Estimate change',
 };
 function readQuarter(): string | null { try { return localStorage.getItem(QUARTER_KEY); } catch { return null; } }
 function keepQuarter(q: string) { try { localStorage.setItem(QUARTER_KEY, q); } catch { /* not remembered */ } }
 
-function RiskBadge({ risk, load }: { risk: Risk; load?: number | null }) {
-  return <span className={'band ' + risk} title={RISK_WORD[risk]}>{load !== undefined ? pct(load) : RISK_WORD[risk]}</span>;
+function RiskBadge({ risk, load, word, tip }: { risk: Risk; load?: number | null; word?: string; tip?: string }) {
+  return <span className={'band ' + risk} title={tip ?? word ?? RISK_WORD[risk]}>{load !== undefined ? pct(load) : word ?? RISK_WORD[risk]}</span>;
+}
+function FitBadge({ p, load }: { p: ProjectFit; load?: boolean }) {
+  return <RiskBadge risk={p.risk} load={load ? p.load : undefined} word={fitWord(p)} tip={fitTip(p)} />;
 }
 
 function JiraKey({ k, site }: { k: string; site: string | null }) {
@@ -135,7 +143,7 @@ function ProjectDetail({ p, data, act, onClose }: { p: ProjectFit; data: Quarter
         <div><b>{p.estimateSource === null ? '—' : `${n(p.estimate)} d`}</b><span>Estimate{p.highLevelInUse ? ' (high-level)' : ''}</span></div>
         <div><b>{n(p.capacity)} d</b><span>Capacity</span></div>
         <div><b className={p.gap < 0 ? 'warn-text' : undefined}>{p.gap > 0 ? '+' : ''}{n(p.gap)} d</b><span>Gap</span></div>
-        <div><RiskBadge risk={p.risk} load={p.load} /><span>{RISK_WORD[p.risk]}</span></div>
+        <div><FitBadge p={p} load /><span>{fitWord(p)}</span></div>
       </div>
 
       <h4>High-level estimate</h4>
@@ -304,7 +312,7 @@ function PersonDetail({ x, data, act, onOpenProject }: {
                 <td className="num">{n(b.days)} d</td>
                 <td className="num">{x.actual > 0 ? `${Math.round((b.days / x.actual) * 100)}%` : '—'}</td>
                 <td className="num">{f ? (f.estimateSource === null ? <span className="qp-unest">No estimate</span> : `${n(f.estimate)} d`) : '—'}</td>
-                <td>{f && <RiskBadge risk={f.risk} load={f.load} />}</td>
+                <td>{f && <FitBadge p={f} load />}</td>
               </tr>
             );
           })}
@@ -673,7 +681,7 @@ export function QuarterPlanView({ version }: { version: number }) {
                   <td className="num">{n(p.capacity)} d</td>
                   <td className={'num' + (p.gap < 0 ? ' warn-text' : '')}>{p.gap > 0 ? '+' : ''}{n(p.gap)} d</td>
                   <td className="num">{pct(p.load)}</td>
-                  <td><RiskBadge risk={p.risk} /></td>
+                  <td><FitBadge p={p} /></td>
                 </tr>
               </Fragment>
             ))}

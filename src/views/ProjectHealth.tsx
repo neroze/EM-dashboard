@@ -2,7 +2,7 @@
 // the team's real availability (BambooHR leave). Everyone works at 100%;
 // estimates are 6-hour days. Shows only "days of leave" per person — never
 // the leave type.
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { holdPosition, restorePosition } from '../scrollAnchor.ts';
 import { api, type BandName, type Finish, type ForecastReport, type LeaveDate, type ProjectHealth, type ProjectInput, type ProjectsData, type ScopeRow, type ScopeSource, type SprintScopeData, type ReportEpicRow } from '../api.ts';
 import { fmtAgo, fmtRange, fmtShort, leaveRanges, sprintName } from '../format.ts';
@@ -13,7 +13,8 @@ import { forgetProjectUi, newProject, PROJECT_OPEN_KEY, saveProjectInput } from 
 import { baselineText, driftWarn, liveSprint, progressText, sprintPace } from '../burn.ts';
 import { SprintNow } from '../components/SprintNow.tsx';
 import { ProjectEditor } from '../components/ProjectEditor.tsx';
-import { ProjectOvertime } from '../components/ProjectOvertime.tsx';
+import { DeliveredOvertimeTile, OvertimeTile, ProjectOvertime, ProjectOvertimeDetail } from '../components/ProjectOvertime.tsx';
+import { useProjectOvertime, type OvertimeState } from '../state/projectOvertime.ts';
 
 const n = (x: number | null | undefined) => (x === null || x === undefined ? '—' : Number.isInteger(x) ? String(x) : x.toFixed(1));
 const pct = (x: number | null) => (x === null ? '—' : `${Math.round(x * 100)}%`);
@@ -175,6 +176,32 @@ export function ProjectHealthView({ version, onRed }: { version: number; onRed?:
   );
 }
 
+/** the epics' own original estimates (set on each epic in Jira, not its tickets' sum), summed; against the
+ *  tickets' estimate now, and how much of it delivered + overtime covers */
+function EpicEstimateTile({ p, ot }: { p: ProjectHealth; ot?: OvertimeState }) {
+  const h = p.health!;
+  const live = h.epics;
+  const withEst = live.filter((e) => e.estimateDays != null && e.estimateDays > 0);
+  const total = withEst.reduce((a, e) => a + (e.estimateDays ?? 0), 0);
+  const tickets = h.totals.current;
+  const otDays = ot?.data?.projects.find((x) => x.id === p.id)?.days ?? 0;
+  const covered = h.delivered + otDays;
+  const diff = tickets - total;
+  return (
+    <div className="cap-tile" title="Each epic's own Original Estimate in Jira, added up (not the sum of its tickets)">
+      <span className="cap-l">Epics’ estimate</span>
+      {!h.baseline.fetched ? <span className="muted small">Refresh from Jira to read the epics’ estimates</span>
+        : !withEst.length ? <><span className="cap-v">—</span><span className="muted small">no estimate set on any of the {live.length} epics</span></>
+        : <>
+          <span className="cap-v">{n(total)}<small> days</small></span>
+          <span className="muted small">{withEst.length} of {live.length} epics estimated{withEst.length < live.length ? <span className="warn-text"> · {live.length - withEst.length} without</span> : ''}</span>
+          <span className={'small ' + (diff > total * 0.1 ? 'warn-text' : 'muted')}>tickets now {n(tickets)} d{Math.abs(diff) >= 0.05 ? ` (${diff > 0 ? '+' : '−'}${n(Math.abs(diff))} d)` : ', the same'}</span>
+          <span className="small"><b>{pct(total > 0 ? covered / total : null)}</b> <span className="muted">covered by delivered{otDays ? ' + overtime' : ''} ({n(covered)} d)</span></span>
+        </>}
+    </div>
+  );
+}
+
 /** the calendar sprints the project window falls in: "Q4 Sprint 4", or "Q4 Sprint 1 → Sprint 4" */
 function windowSprints(p: ProjectHealth): string | null {
   const cal = p.health?.sprints.sprints ?? [];
@@ -238,6 +265,9 @@ function ProjectDrawer(props: {
 }) {
   const { p, jiraUrl, onClose, onEdit, onRemove, onRefresh } = props;
   const h = p.health;
+  // the project's overtime, read once for the top tile and the Overtime section
+  const one = useMemo(() => [p], [p]);
+  const ot = useProjectOvertime(one);
   const body = useRef<HTMLElement>(null);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -272,7 +302,8 @@ function ProjectDrawer(props: {
         </div>
         <div className="project-card-body project-drawer-body">
           {p.error && <div className="banner">{p.error}</div>}
-          {h ? <ProjectBody {...props} /> : <div className="empty">No Jira data yet — refresh once Jira is connected.</div>}
+          {h ? <ProjectBody {...props} ot={ot} /> : <div className="empty">No Jira data yet — refresh once Jira is connected.</div>}
+          {h && <ProjectOvertimeDetail p={p} state={ot} />}
         </div>
       </aside>
     </div>
@@ -339,8 +370,10 @@ function CardBurn({ p }: { p: ProjectHealth }) {
   );
 }
 
-function ProjectBody({ p, people, jiraUrl, onChanged }: {
+function ProjectBody({ p, people, jiraUrl, onChanged, ot }: {
   p: ProjectHealth; people: ProjectsData['people']; jiraUrl: (k: string) => string; onChanged: () => void;
+  /** the project's overtime (the drawer reads it): its tile here links to the Overtime section */
+  ot?: OvertimeState;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const h = p.health!;
@@ -407,6 +440,9 @@ function ProjectBody({ p, people, jiraUrl, onChanged }: {
             ? 'Needs some of the window to pass: it compares delivered work with capacity used.'
             : `Nothing delivered since ${fmtShort(pf)} yet.`}</span>}
         </div>
+        {ot && <OvertimeTile p={p} state={ot} />}
+        {ot && <DeliveredOvertimeTile p={p} state={ot} />}
+        <EpicEstimateTile p={p} ot={ot} />
       </div>
       </div>
 

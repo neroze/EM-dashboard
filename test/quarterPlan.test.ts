@@ -202,3 +202,12 @@ test('a project with no estimate at all is flagged', () => {
   assert.equal(v.team.unestimatedProjects, 1);
   assert.ok(v.flags.some((x) => x.kind === 'unestimated' && x.projectId === 'p' && !x.epicKey));
 });
+
+test('work with no one assigned is flagged unstaffed, not over capacity', () => {
+  const p = { ...proj('p', [], []), estimateDays: 12 };
+  const v = quarterView({ quarter: '2026-Q4', settings: S, calendar: cal(6), projects: [p], epics: {}, people, leave: [] });
+  const f = v.projects[0];
+  assert.deepEqual([f.estimate, f.capacity, f.gap, f.load], [12, 0, -12, null]);
+  assert.ok(v.flags.some((x) => x.kind === 'unstaffed' && x.projectId === 'p' && /no one assigned/.test(x.text)));
+  assert.ok(!v.flags.some((x) => x.kind === 'over-capacity'));
+});

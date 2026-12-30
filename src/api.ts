@@ -156,6 +156,8 @@ export interface PTicket {
   originalDays: number | null; remainingDays: number | null;
   sprint: { name: string; state: 'active' | 'future' | 'closed'; startDate: string | null; endDate: string | null } | null;
   rank: number; finish: Finish;
+  /** every sprint the ticket has been in (absent on older snapshots) */
+  sprints?: { name: string; state: 'active' | 'future' | 'closed'; startDate: string | null; endDate: string | null }[];
   /** Jira issue type (Story, Task, Bug, Sub-task…); absent until the next refresh */
   type?: string; subtask?: boolean;
 }

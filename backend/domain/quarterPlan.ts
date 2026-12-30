@@ -227,7 +227,7 @@ export interface PersonFit extends PersonCapacity {
   capped: number; unallocatedCapped: number;
   sprints: PersonSprint[];
 }
-export type FlagKind = 'over-capacity' | 'at-risk' | 'unestimated' | 'over-allocated' | 'sprint-dip' | 'estimate-change';
+export type FlagKind = 'over-capacity' | 'unstaffed' | 'at-risk' | 'unestimated' | 'over-allocated' | 'sprint-dip' | 'estimate-change';
 export interface Flag { kind: FlagKind; text: string; projectId?: string; personId?: string; epicKey?: string; sprint?: string; changeId?: string }
 export interface QuarterView {
   quarter: string; label: string; settings: PlanSettings;
@@ -329,7 +329,10 @@ export function quarterView(input: {
   const pct = (x: number | null) => (x === null ? 'no capacity' : `${Math.round(x * 100)}%`);
   const flags: Flag[] = [];
   for (const p of fits) {
-    if (p.risk === 'red' && p.estimate > EPS) flags.push({ kind: 'over-capacity', projectId: p.id, text: `${p.name}: load ${pct(p.load)} — ${Math.abs(p.gap)} d over capacity` });
+    if (p.load === null) flags.push({ kind: 'unstaffed', projectId: p.id, text: p.members.length
+      ? `${p.name}: ${p.estimate} d of work, but its ${p.members.length === 1 ? 'member has' : `${p.members.length} members have`} no capacity this quarter`
+      : `${p.name}: ${p.estimate} d of work and no one assigned — add members` });
+    else if (p.risk === 'red' && p.estimate > EPS) flags.push({ kind: 'over-capacity', projectId: p.id, text: `${p.name}: load ${pct(p.load)} — ${Math.abs(p.gap)} d over capacity` });
     else if (p.risk === 'amber') flags.push({ kind: 'at-risk', projectId: p.id, text: `${p.name}: load ${pct(p.load)}` });
     if (p.estimateSource === null) flags.push({ kind: 'unestimated', projectId: p.id, text: `${p.name} has no estimate: link an estimated epic or enter a high-level estimate` });
     for (const e of p.epics) if (e.unestimated) flags.push({ kind: 'unestimated', projectId: p.id, epicKey: e.key, text: `${e.key}${e.summary ? ' ' + e.summary : ''} (${p.name}) has no Jira or manual estimate` });
