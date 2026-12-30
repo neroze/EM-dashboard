@@ -3094,3 +3094,18 @@ tr.sq-pick:hover td, tr.sq-pick:focus-visible td { background: var(--panel-2); }
 .hm-st-go { font-size: 10px; margin-left: 2px; opacity: .55; }
 .hm-st-n:hover .hm-st-go { opacity: 1; }
 .hm-st-cap { caption-side: bottom; text-align: left; padding-top: 6px; }
+
+/* Overview / Projects: overtime by project + total capacity burn (Jira + overtime) */
+.pot-table .pot-none td { color: var(--muted); cursor: default; }
+.pot-lines { width: 100%; font-size: 12.5px; }
+.pot-lines td, .pot-lines th { padding: 3px 6px; }
+.pot-task { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pot-key { margin-right: 6px; font-size: 11.5px; }
+.pot-bar { position: relative; display: flex; gap: 2px; height: 6px; border-radius: 4px; background: var(--panel-2); margin-top: 3px; }
+.pot-bar i { display: block; height: 100%; border-radius: 3px; }
+.pot-jira { background: var(--series-1); }
+.pot-ot { background: var(--series-2); }
+.pot-sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; vertical-align: -1px; margin-right: 3px; }
+.pot-sub { margin: 10px 0 4px; font-size: 12.5px; font-weight: 600; }
+.pot-chip { display: inline-block; white-space: nowrap; padding: 1px 6px; margin: 1px 4px 1px 0; border-radius: 6px; background: var(--panel-2); }
+.pot-people td { vertical-align: top; }

@@ -16,6 +16,8 @@ import * as P from './projects.ts';
 import * as R from './releases.ts';
 import * as BH from './bugHeatmap.ts';
 import * as SR from './sprintReport.ts';
+import { projectsOvertime } from './overtime.ts';
+import type { ProjectOtQuery } from './domain/overtime.ts';
 import { SPRINT_MAPPING_URL, SPRINT_PROMPT } from './domain/sprintReport.ts';
 import type { HeatQuery } from './domain/bugHeatmap.ts';
 import * as TG from './talent.ts';
@@ -192,8 +194,16 @@ function manualSquads(list: string[], map: Record<string, string>): string[] {
 }
 
 /** the employees whose API keys the selected teams use — "me" */
+/** My Leaves is ONE person: the app user. Other teams may run on a colleague's
+ *  key (e.g. the Data Platform lead's), so their key owners are not "me". The
+ *  user is the owner of the first configured team's key (the original install),
+ *  whatever teams are selected. */
 function keyOwnerIds(): string[] {
-  return [...new Set(T.selectedIds().map((t) => teamSetting<string | null>(t, 'myEmployeeId', null)).filter((x): x is string => !!x))];
+  for (const t of T.teams()) {
+    const id = teamSetting<string | null>(t.id, 'myEmployeeId', null);
+    if (id) return [id];
+  }
+  return [];
 }
 
 /** who made a Talent Grid change: the signed-in key owner's BambooHR name, else "You" */
@@ -303,9 +313,9 @@ export const api: Record<string, TinyApiHandler> = {
     return Q.overlaps(filters, threshold);
   },
   /** mine: only the API key owner's own leave (My Leaves) */
-  getDashboard: async ({ filters, mine }: { filters: Partial<Filters>; mine?: boolean }) => { await whenReady(); return Q.dashboard(filters, mine ? keyOwnerIds() : undefined); },
+  getDashboard: async ({ filters, mine }: { filters: Partial<Filters>; mine?: boolean }) => { await whenReady(); return Q.dashboard(mine ? {} : filters, mine ? keyOwnerIds() : undefined); },
   getYearSummary: async ({ filters, year, mine }: { filters: Partial<Filters>; year: number; mine?: boolean }) => {
-    await whenReady(); return Q.year(filters, Number(year), mine ? keyOwnerIds() : undefined);
+    await whenReady(); return Q.year(mine ? {} : filters, Number(year), mine ? keyOwnerIds() : undefined);
   },
   getLongLeave: async ({ filters, year }: { filters: Partial<Filters>; year: number }) => { await whenReady(); return Q.longLeave(filters, Number(year)); },
   getLongLeaveCoverage: async ({ filters }: { filters: Partial<Filters> }) => { await whenReady(); return Q.longLeaveCoverage(filters); },
@@ -492,6 +502,23 @@ export const api: Record<string, TinyApiHandler> = {
     catch (e) { throw new Error(jiraFailure(e)); }
   },
   /** one person's sprint details, any team and any project (this quarter's sprints) */
+  /** overtime per project (Overview / Projects boards): HR's records whose task mentions the project, by person
+   *  and sprint. The page sends each project's keys, name, window and sprint calendar. */
+  getProjectOvertime: async ({ projects }: { projects?: ProjectOtQuery[] } = {}, app) => {
+    const j = await getJira(app);
+    if (!j) return { jiraSite: null, projects: [], links: [], error: 'Connect Jira in Settings to read overtime.' };
+    const bad = SR.checkSite(j.site);
+    if (bad) return { jiraSite: j.site, projects: [], links: [], error: bad };
+    const str = (x: unknown, max: number) => String(x ?? '').slice(0, max);
+    const qs: ProjectOtQuery[] = (Array.isArray(projects) ? projects : []).slice(0, 100).map((q) => ({
+      id: str(q?.id, 80), name: str(q?.name, 120), from: str(q?.from, 10), to: str(q?.to, 10),
+      keys: (Array.isArray(q?.keys) ? q.keys : []).slice(0, 5000).map((k) => str(k, 20)).filter((k) => /^[A-Z][A-Z0-9]{1,9}-\d{1,7}$/i.test(k)),
+      sprints: (Array.isArray(q?.sprints) ? q.sprints : []).slice(0, 200).map((s) => ({ name: str(s?.name, 120), startDate: str(s?.startDate, 10), endDate: str(s?.endDate, 10) }))
+        .filter((s) => s.name && /^\d{4}-\d{2}-\d{2}$/.test(s.startDate) && /^\d{4}-\d{2}-\d{2}$/.test(s.endDate)),
+    }));
+    try { return { jiraSite: j.site, ...(await projectsOvertime(createJira(j.site, j.email, j.token, 60_000), j.site, qs)) }; }
+    catch (e) { return { jiraSite: j.site, projects: [], links: [], error: `Overtime could not be read — ${jiraFailure(e)}` }; }
+  },
   getPersonSprint: async ({ accountId, name }: { accountId: string; name?: string }, app) => {
     const j = await getJira(app);
     if (!j) throw new Error('Connect Jira in Settings to look people up.');

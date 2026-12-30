@@ -140,3 +140,82 @@ export interface QuarterOvertime {
   links: OtSource['links'];
   error: string | null;
 }
+
+// ── overtime by project ───────────────────────────────────────────────────
+// A project's OT = the entries whose task mentions the project: one of its Jira keys (the idea,
+// its epics, their tickets) or its name as a phrase. Dated from the project's start to `to`.
+// Each entry is placed in the sprint its date falls in (the project's sprint calendar), and the
+// hours are grouped by person (named by the caller from their Atlassian account).
+
+/** the app's rule everywhere: 1 day = 6 hours */
+export const OT_HOURS_PER_DAY = 6;
+
+export interface OtSprint { name: string; startDate: string; endDate: string }
+export interface ProjectOtQuery { id: string; name: string; keys: string[]; from: string; to: string;
+  /** the project's sprint calendar, to say which sprint each entry falls in */
+  sprints?: OtSprint[] }
+export interface ProjectOtLine { date: string; task: string; keys: string[]; type: string; hours: number; approved: boolean;
+  /** why it counts here: a Jira key of the project, or its name */
+  match: 'key' | 'name';
+  /** Atlassian account id, and the name the caller found for it (null: unknown) */
+  person: string; name: string | null;
+  /** the sprint its date falls in; null: between sprints / outside the calendar */
+  sprint: string | null }
+export interface ProjectOtPerson {
+  person: string; name: string | null;
+  hours: number; days: number; pending: number; entries: number;
+  /** their hours per sprint, in calendar order; sprint null = outside every sprint */
+  sprints: { sprint: string | null; hours: number; entries: number }[];
+}
+export interface ProjectOt {
+  id: string;
+  hours: number; days: number; approved: number; pending: number; entries: number;
+  /** how many different people logged it */
+  people: number;
+  /** most hours first */
+  byPerson: ProjectOtPerson[];
+  lines: ProjectOtLine[];
+}
+export interface ProjectOtData { projects: ProjectOt[]; links: OtSource['links']; error: string | null }
+
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** a name too short or too generic to look for in free text matches by key only */
+const nameRe = (name: string): RegExp | null => {
+  const t = name.trim();
+  return t.length >= 4 ? new RegExp(`(^|[^\\p{L}\\p{N}])${esc(t).replace(/\s+/g, '\\s+')}($|[^\\p{L}\\p{N}])`, 'iu') : null;
+};
+
+/** one project's OT among the entries (newest first), grouped by person; nameOf names an account id */
+export function projectOvertime(xs: OtEntry[], p: ProjectOtQuery, nameOf: (person: string) => string | null = () => null): ProjectOt {
+  const cal = [...(p.sprints ?? [])].sort((a, b) => a.startDate.localeCompare(b.startDate));
+  const sprintOf = (d: string) => cal.find((s) => s.startDate <= d && d <= s.endDate)?.name ?? null;
+  const keys = new Set(p.keys.map((k) => k.toUpperCase()));
+  const byName = nameRe(p.name);
+  const lines: ProjectOtLine[] = [];
+  const people = new Set<string>();
+  let hours = 0, approved = 0;
+  for (const e of xs) {
+    if (e.date < p.from || e.date > p.to) continue;
+    const t = taskText(e.task);
+    const match = t.keys.some((k) => keys.has(k)) ? 'key' : byName && byName.test(e.task) ? 'name' : null;
+    if (!match) continue;
+    lines.push({ date: e.date, task: t.text, keys: t.keys, type: e.type, hours: e.hours, approved: e.approved, match, person: e.person, name: nameOf(e.person), sprint: sprintOf(e.date) });
+    people.add(e.person);
+    hours += e.hours; if (e.approved) approved += e.hours;
+  }
+  lines.sort((a, b) => b.date.localeCompare(a.date));
+  const order = new Map(cal.map((s, i) => [s.name, i]));
+  const byPerson = [...people].map((person): ProjectOtPerson => {
+    const mine = lines.filter((l) => l.person === person);
+    const sp = new Map<string | null, { sprint: string | null; hours: number; entries: number }>();
+    for (const l of mine) { const x = sp.get(l.sprint) ?? { sprint: l.sprint, hours: 0, entries: 0 }; x.hours += l.hours; x.entries++; sp.set(l.sprint, x); }
+    const h = mine.reduce((a, l) => a + l.hours, 0);
+    return {
+      person, name: nameOf(person), hours: r2(h), days: r2(h / OT_HOURS_PER_DAY), entries: mine.length,
+      pending: r2(mine.filter((l) => !l.approved).reduce((a, l) => a + l.hours, 0)),
+      sprints: [...sp.values()].map((x) => ({ ...x, hours: r2(x.hours) }))
+        .sort((a, b) => (a.sprint === null ? 1 : b.sprint === null ? -1 : (order.get(a.sprint) ?? 0) - (order.get(b.sprint) ?? 0))),
+    };
+  }).sort((a, b) => b.hours - a.hours || (a.name ?? '~').localeCompare(b.name ?? '~'));
+  return { id: p.id, hours: r2(hours), days: r2(hours / OT_HOURS_PER_DAY), approved: r2(approved), pending: r2(hours - approved), entries: lines.length, people: people.size, byPerson, lines };
+}

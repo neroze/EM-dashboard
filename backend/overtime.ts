@@ -4,7 +4,7 @@
 // as Jira. Kept in memory for a few minutes so flipping between people doesn't re-read HR's
 // pages; never written to disk.
 import { createJira, JiraError } from './jira/client.ts';
-import { otEntryOf, otMonthsFor, otPeriod, OT_SPACE_ID, OT_YEAR_PAGES, OT_YEAR_TITLE, type OtEntry, type OtSource } from './domain/overtime.ts';
+import { otEntryOf, otMonthsFor, otPeriod, OT_SPACE_ID, OT_YEAR_PAGES, OT_YEAR_TITLE, projectOvertime, type OtEntry, type OtSource, type ProjectOtData, type ProjectOtQuery } from './domain/overtime.ts';
 
 type Jira = ReturnType<typeof createJira>;
 const TTL = 10 * 60_000;
@@ -108,4 +108,15 @@ export async function overtimeFor(jira: Jira, site: string, from: string, to: st
     links: need.map((d) => ({ title: d.title, url: `https://${site}/wiki/spaces/HREMEA/database/${d.id}` })),
     error: errors.length ? `Overtime could not be fully read — ${errors.slice(0, 3).join('; ')}${errors.length > 3 ? ` (+${errors.length - 3} more)` : ''}` : null,
   };
+}
+
+/** each project's OT: one read of HR's databases over every project's window */
+export async function projectsOvertime(jira: Jira, site: string, qs: ProjectOtQuery[]): Promise<ProjectOtData> {
+  const ok = qs.filter((q) => /^\d{4}-\d{2}-\d{2}$/.test(q.from) && /^\d{4}-\d{2}-\d{2}$/.test(q.to) && q.from <= q.to);
+  if (!ok.length) return { projects: [], links: [], error: null };
+  const from = ok.reduce((a, q) => (q.from < a ? q.from : a), ok[0].from), to = ok.reduce((a, q) => (q.to > a ? q.to : a), ok[0].to);
+  const src = await overtimeFor(jira, site, from, to);
+  // names for the people who logged it (a failed lookup leaves them unnamed, not the overtime unread)
+  const names = await jira.userNames(src.entries.map((e) => e.person)).catch(() => new Map<string, string>());
+  return { projects: ok.map((q) => projectOvertime(src.entries, q, (a) => names.get(a) ?? null)), links: src.links, error: src.error };
 }

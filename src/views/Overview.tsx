@@ -13,6 +13,7 @@ import { fmtRange, fmtShort, sprintName } from '../format.ts';
 import { CopyButton } from '../components/CopyButton.tsx';
 import { JiraLink, SprintNow } from '../components/SprintNow.tsx';
 import { ProjectEditor } from '../components/ProjectEditor.tsx';
+import { ProjectOvertime } from '../components/ProjectOvertime.tsx';
 
 const n = (x: number) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
 const pct = (x: number | null) => (x === null ? '—' : `${Math.round(x * 100)}%`);
@@ -298,6 +299,7 @@ export function OverviewView({ version, onOpenProject }: { version: number; onOp
         </tbody>
       </table>
       <SprintBurn projects={shown} filtered={filter !== 'all'} />
+      <ProjectOvertime projects={shown} filtered={filter !== 'all'} />
       {editor}
       <p className="muted small">Progress = estimate done of the tickets’ estimate now; the tick on the bar is the baseline. Click a project for what needs attention, its epics and the sprints ahead.</p>
     </div>

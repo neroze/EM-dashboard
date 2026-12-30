@@ -23,6 +23,8 @@ export function toFilters(f: UiFilters): Filters {
 }
 
 export type { HeatCell, HeatQuery, HeatRow, HeatView, IssueRow, Registry, BugProjectStatus };
+import type { ProjectOt, ProjectOtData, ProjectOtQuery } from '../backend/domain/overtime.ts';
+export type { ProjectOt, ProjectOtData, ProjectOtQuery };
 export interface BugHeatmapData { jiraSite: string | null; syncing: boolean; projects: BugProjectStatus[]; registry: Registry; view: HeatView }
 export interface BugReconcile { project: string; year: number; jql: string; jira: number; local: number; incomplete: boolean; missing: string[]; extra: string[]; missingCount: number; extraCount: number }
 
@@ -73,6 +75,7 @@ export const api = {
   getResourceUsage: () => call<ResourceUsage>('getResourceUsage'),
   signOut: () => call<{ ok: boolean }>('signOut'),
   getProjects: () => call<ProjectsData>('getProjects'),
+  getProjectOvertime: (projects: ProjectOtQuery[]) => call<ProjectOtData & { jiraSite: string | null }>('getProjectOvertime', { projects }),
   getAllocation: () => call<AllocationData>('getAllocation'),
   saveProject: (p: ProjectInput) => call<{ id: string; warning: string | null }>('saveProject', p),
   deleteProject: (id: string) => call<{ ok: boolean }>('deleteProject', { id }),

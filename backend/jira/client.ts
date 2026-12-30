@@ -318,6 +318,18 @@ export function createJira(site: string, email: string, token: string, timeoutMs
       return { tickets: issues.map(mapOutside).filter((t): t is OutsideTicket => !!t), incomplete: more };
     },
 
+    /** display names for account ids (Jira's bulk user lookup, 90 a request); unknown ids are left out */
+    async userNames(ids: string[]): Promise<Map<string, string>> {
+      const out = new Map<string, string>();
+      const list = [...new Set(ids.filter((x) => /^[\w:-]{10,128}$/.test(x)))];
+      for (let i = 0; i < list.length; i += 90) {
+        const qs = list.slice(i, i + 90).map((a) => `accountId=${encodeURIComponent(a)}`).join('&');
+        const r = await request('GET', `user/bulk?${qs}&maxResults=90`);
+        for (const u of Array.isArray(r?.values) ? r.values : []) if (u?.accountId && u.displayName) out.set(String(u.accountId), String(u.displayName));
+      }
+      return out;
+    },
+
     /** people by name for a picker: active Atlassian accounts, display name and account id only */
     async searchUsers(query: string, max = 10): Promise<{ accountId: string; name: string }[]> {
       const q = query.trim().slice(0, 80);

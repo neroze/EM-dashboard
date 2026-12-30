@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { hoursBetween, otEntryOf, otMonthsFor, otPeriod, otSummary, taskText, type OtEntry } from '../backend/domain/overtime.ts';
+import { hoursBetween, otEntryOf, otMonthsFor, otPeriod, otSummary, projectOvertime, taskText, type OtEntry } from '../backend/domain/overtime.ts';
 import { historyOvertime, personSprint, type PersonIssue, type SprintHistory, type SprintRow } from '../backend/domain/sprintReport.ts';
 
 // column names as HR's "Overtime Record (December 2026)" database has them (ids are made up)
@@ -84,4 +84,30 @@ test('historyOvertime: per person, one summary per team sprint, matched by accou
   assert.deepEqual(o.people.Ben.map((x) => x.hours), [0, 4]);
   assert.equal(o.people.NoAccount, undefined);
   assert.equal(o.error, null);
+});
+
+test('projectOvertime: entries mentioning a project key or its name, in its window; hours, days, approval, people', () => {
+  const e = (date: string, task: string, hours: number, person = A, approved = true): OtEntry => ({ date, task, person, type: 'Weekday', start: null, end: null, hours, approved });
+  const xs = [
+    e('2026-10-05', 'Hotfix https://x.atlassian.net/browse/LP-120 parser', 3),
+    e('2026-10-06', 'Nested JSON search release prep', 2, B, false),
+    e('2026-10-07', 'LP-999 unrelated', 4),
+    e('2026-09-01', 'LP-120 before the start', 5),
+    e('2026-10-08', 'json work, no name', 1),
+  ];
+  const ot = projectOvertime(xs, { id: 'p1', name: 'Nested JSON', keys: ['LP-100', 'lp-120'], from: '2026-10-01', to: '2026-12-30' });
+  assert.deepEqual(ot.lines.map((l) => [l.date, l.match]), [['2026-10-06', 'name'], ['2026-10-05', 'key']]);
+  assert.deepEqual([ot.hours, ot.days, ot.approved, ot.pending, ot.entries, ot.people], [5, 0.83, 3, 2, 2, 2]);
+  assert.equal(ot.lines[1].task, 'Hotfix LP-120 parser');
+  // by person and sprint
+  const cal = [{ name: 'Q4 Sprint 1', startDate: '2026-10-01', endDate: '2026-10-05' }, { name: 'Q4 Sprint 2', startDate: '2026-10-07', endDate: '2026-10-20' }];
+  const xs2 = [...xs, e('2026-10-09', 'LP-100 follow-up', 2)];
+  const named = projectOvertime(xs2, { id: 'p1', name: 'Nested JSON', keys: ['LP-100', 'LP-120'], from: '2026-10-01', to: '2026-12-30', sprints: cal }, (a) => (a === A ? 'Asha' : null));
+  assert.deepEqual(named.lines.map((l) => [l.date, l.sprint, l.name]), [['2026-10-09', 'Q4 Sprint 2', 'Asha'], ['2026-10-06', null, null], ['2026-10-05', 'Q4 Sprint 1', 'Asha']]);
+  assert.deepEqual(named.byPerson.map((x) => [x.name, x.hours, x.entries, x.pending, x.sprints.map((s) => [s.sprint, s.hours])]), [
+    ['Asha', 5, 2, 0, [['Q4 Sprint 1', 3], ['Q4 Sprint 2', 2]]],
+    [null, 2, 1, 2, [[null, 2]]],
+  ]);
+  // a short name is matched by key only
+  assert.equal(projectOvertime(xs, { id: 'p2', name: 'LP', keys: [], from: '2026-01-01', to: '2026-12-31' }).entries, 0);
 });

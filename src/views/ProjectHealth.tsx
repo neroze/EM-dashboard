@@ -13,6 +13,7 @@ import { forgetProjectUi, newProject, PROJECT_OPEN_KEY, saveProjectInput } from 
 import { baselineText, driftWarn, liveSprint, progressText, sprintPace } from '../burn.ts';
 import { SprintNow } from '../components/SprintNow.tsx';
 import { ProjectEditor } from '../components/ProjectEditor.tsx';
+import { ProjectOvertime } from '../components/ProjectOvertime.tsx';
 
 const n = (x: number | null | undefined) => (x === null || x === undefined ? '—' : Number.isInteger(x) ? String(x) : x.toFixed(1));
 const pct = (x: number | null) => (x === null ? '—' : `${Math.round(x * 100)}%`);
@@ -155,6 +156,7 @@ export function ProjectHealthView({ version, onRed }: { version: number; onRed?:
           onEdit={() => setEdit(editOf(p))}
           onRemove={() => remove(p)} onRefresh={() => refresh(p.id)} onChanged={load} />
       ))}
+      {data.projects.length > 0 && <ProjectOvertime projects={data.projects} />}
 
       {shownP && (
         <ProjectDrawer p={shownP} people={data.people} jiraUrl={jiraUrl} onClose={() => openOnly(null)}
