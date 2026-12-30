@@ -14,14 +14,21 @@ import { TeamTag } from '../components/TeamColor.tsx';
 
 const QUARTER_KEY = 'leave-radar.quarter-plan.quarter';
 const n = (x: number) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
-const pct = (x: number | null) => (x === null ? 'no capacity' : `${Math.round(x * 100)}%`);
+// a load that rounds to 100% but isn't exactly 100% keeps a decimal, so it never reads as 100% beside "Over capacity"
+const pct = (x: number | null) => {
+  if (x === null) return 'no capacity';
+  const v = x * 100;
+  return Math.round(v) === 100 && Math.abs(v - 100) > 0.001 ? `${(Math.trunc(v * 10) / 10 === 100 ? v.toFixed(2) : (Math.trunc(v * 10) / 10).toFixed(1))}%` : `${Math.round(v)}%`;
+};
 const qLabel = (q: string) => { const m = /^(\d{4})-Q([1-4])$/.exec(q); return m ? `Q${m[2]} ${m[1]}` : q; };
 const RISK_WORD: Record<Risk, string> = { green: 'On track', amber: 'At risk', red: 'Over capacity' };
-/** the risk's word for a project: work but no capacity is a staffing gap, not over-commitment */
-const fitWord = (p: Pick<ProjectFit, 'risk' | 'load' | 'members'>) =>
-  p.load === null ? (p.members.length ? 'No capacity' : 'Unstaffed') : RISK_WORD[p.risk];
-const fitTip = (p: Pick<ProjectFit, 'risk' | 'load' | 'members'>) =>
-  p.load === null ? (p.members.length ? 'Has work, but its members have no capacity this quarter' : 'Has work, but no one is assigned: add members') : RISK_WORD[p.risk];
+type FitLike = Pick<ProjectFit, 'risk' | 'load' | 'members' | 'estimateSource'>;
+/** the risk's word for a project: no estimate is nothing to measure yet; work but no capacity is a staffing gap, not over-commitment */
+const fitWord = (p: FitLike) =>
+  p.estimateSource === null ? 'No estimate' : p.load === null ? (p.members.length ? 'No capacity' : 'Unstaffed') : RISK_WORD[p.risk];
+const fitTip = (p: FitLike) =>
+  p.estimateSource === null ? 'No estimate yet: link an estimated epic or enter a high-level estimate'
+    : p.load === null ? (p.members.length ? 'Has work, but its members have no capacity this quarter' : 'Has work, but no one is assigned: add members') : RISK_WORD[p.risk];
 const FLAG_ICON: Record<PlanFlag['kind'], string> = {
   'over-capacity': '■', unstaffed: '○', 'at-risk': '▲', unestimated: '?', 'over-allocated': '%', 'sprint-dip': '↓', 'estimate-change': 'Δ',
 };
@@ -36,8 +43,12 @@ function RiskBadge({ risk, load, word, tip }: { risk: Risk; load?: number | null
   return <span className={'band ' + risk} title={tip ?? word ?? RISK_WORD[risk]}>{load !== undefined ? pct(load) : word ?? RISK_WORD[risk]}</span>;
 }
 function FitBadge({ p, load }: { p: ProjectFit; load?: boolean }) {
-  return <RiskBadge risk={p.risk} load={load ? p.load : undefined} word={fitWord(p)} tip={fitTip(p)} />;
+  if (p.estimateSource === null) return <span className="band grey" title={fitTip(p)}>{fitWord(p)}</span>;
+  return <RiskBadge risk={p.risk} load={load && p.load !== null ? p.load : undefined} word={fitWord(p)} tip={fitTip(p)} />;
 }
+/** gap and load mean nothing without an estimate; load without capacity is what the risk explains */
+const gapCell = (p: ProjectFit) => (p.estimateSource === null ? <span className="muted">—</span> : <>{p.gap > 0 ? '+' : ''}{n(p.gap)} d</>);
+const loadCell = (p: ProjectFit) => (p.estimateSource === null || p.load === null ? <span className="muted" title={fitTip(p)}>—</span> : pct(p.load));
 
 function JiraKey({ k, site }: { k: string; site: string | null }) {
   if (!site) return <>{k}</>;
@@ -142,7 +153,7 @@ function ProjectDetail({ p, data, act, onClose }: { p: ProjectFit; data: Quarter
       <div className="qp-drawer-stats">
         <div><b>{p.estimateSource === null ? '—' : `${n(p.estimate)} d`}</b><span>Estimate{p.highLevelInUse ? ' (high-level)' : ''}</span></div>
         <div><b>{n(p.capacity)} d</b><span>Capacity</span></div>
-        <div><b className={p.gap < 0 ? 'warn-text' : undefined}>{p.gap > 0 ? '+' : ''}{n(p.gap)} d</b><span>Gap</span></div>
+        <div><b className={p.gap < 0 && p.estimateSource !== null ? 'warn-text' : undefined}>{gapCell(p)}</b><span>Gap</span></div>
         <div><FitBadge p={p} load /><span>{fitWord(p)}</span></div>
       </div>
 
@@ -443,12 +454,12 @@ function SortHead<T>({ cols, sort, onSort }: { cols: Col<T>[]; sort: SortState; 
 }
 const FIT_COLS: Col<ProjectFit>[] = [
   { key: 'name', label: 'Project', value: (p) => p.name.toLowerCase() },
-  { key: 'epics', label: 'Epics', num: true, value: (p) => p.epicCount },
-  { key: 'estimate', label: 'Total estimate', num: true, value: (p) => (p.estimateSource === null ? -1 : p.estimate) },
-  { key: 'capacity', label: 'Project capacity', num: true, value: (p) => p.capacity },
-  { key: 'gap', label: 'Gap', num: true, value: (p) => p.gap },
-  { key: 'load', label: 'Load', num: true, value: (p) => loadKey(p.load) },
-  { key: 'risk', label: 'Risk', num: true, left: true, value: (p) => RISK_RANK[p.risk] * 1e6 + Math.min(loadKey(p.load), 1e5) },
+  { key: 'epics', label: 'Epics', num: true, value: (p) => p.epicCount, title: 'Epics linked to the project (unestimated ones in brackets)' },
+  { key: 'estimate', label: 'Total estimate', num: true, value: (p) => (p.estimateSource === null ? -1 : p.estimate), title: "The epics' estimates (Jira, else manual) once any has one; until then the project's high-level estimate" },
+  { key: 'capacity', label: 'Project capacity', num: true, value: (p) => p.capacity, title: "Each member's actual capacity this quarter (after leave) × their allocation %" },
+  { key: 'gap', label: 'Gap', num: true, value: (p) => (p.estimateSource === null ? Number.MAX_VALUE : p.gap), title: 'Project capacity − total estimate (— with no estimate)' },
+  { key: 'load', label: 'Load', num: true, value: (p) => (p.estimateSource === null ? -1 : loadKey(p.load)), title: 'Total estimate ÷ project capacity' },
+  { key: 'risk', label: 'Risk', num: true, left: true, value: (p) => (p.estimateSource === null ? 0.5e6 : RISK_RANK[p.risk] * 1e6 + Math.min(loadKey(p.load), 1e5)) },
 ];
 const PEOPLE_COLS: Col<PersonFit>[] = [
   { key: 'name', label: 'Member', value: (x) => x.name.toLowerCase() },
@@ -679,8 +690,8 @@ export function QuarterPlanView({ version }: { version: number }) {
                   <td className="num">{p.estimateSource === null ? <span className="qp-unest">No estimate</span> : `${n(p.estimate)} d`}
                     <div className="muted small">{p.highLevelInUse ? 'High-level estimate' : p.estimateSource === 'epics' ? `Jira ${n(p.jiraEstimate)} · Manual ${n(p.manualEstimate)}` : 'add a high-level estimate or epics'}</div></td>
                   <td className="num">{n(p.capacity)} d</td>
-                  <td className={'num' + (p.gap < 0 ? ' warn-text' : '')}>{p.gap > 0 ? '+' : ''}{n(p.gap)} d</td>
-                  <td className="num">{pct(p.load)}</td>
+                  <td className={'num' + (p.gap < 0 && p.estimateSource !== null ? ' warn-text' : '')}>{gapCell(p)}</td>
+                  <td className="num">{loadCell(p)}</td>
                   <td><FitBadge p={p} /></td>
                 </tr>
               </Fragment>

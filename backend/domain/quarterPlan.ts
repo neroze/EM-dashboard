@@ -326,7 +326,12 @@ export function quarterView(input: {
   const projectCapacity = r2(fits.reduce((a, p) => a + p.capacity, 0));
   const projectLoad = loadOf(estimate, projectCapacity);
 
-  const pct = (x: number | null) => (x === null ? 'no capacity' : `${Math.round(x * 100)}%`);
+  // a load that rounds to 100% but isn't exactly 100% keeps a decimal, so it never reads as 100% beside "Over capacity"
+  const pct = (x: number | null) => {
+    if (x === null) return 'no capacity';
+    const v = x * 100;
+    return Math.round(v) === 100 && Math.abs(v - 100) > 0.001 ? `${(Math.trunc(v * 10) / 10 === 100 ? v.toFixed(2) : (Math.trunc(v * 10) / 10).toFixed(1))}%` : `${Math.round(v)}%`;
+  };
   const flags: Flag[] = [];
   for (const p of fits) {
     if (p.load === null) flags.push({ kind: 'unstaffed', projectId: p.id, text: p.members.length
