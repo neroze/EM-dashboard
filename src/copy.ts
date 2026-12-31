@@ -13,7 +13,7 @@ const GLYPHS = /[▸▾●▲■⧉✓]/g;
  *  data (epic keys, quarter cards) and are kept. Charts give their numbers
  *  through data-copy-table instead (see blocks). */
 function skip(el: Element): boolean {
-  if (el.closest('[data-nocopy]') || el.matches('select, input, textarea, svg, [aria-hidden="true"], .copy-btn, .chip, .seg, .sel-btn, .sel-pop')) return true;
+  if (el.closest('[data-nocopy]') || el.matches('select, input, textarea, svg, [aria-hidden="true"], .copy-btn, .shot-wrap, .chip, .seg, .sel-btn, .sel-pop')) return true;
   if (el.tagName === 'BUTTON' && el.classList.contains('link') && !el.hasAttribute('data-copy-keep') && !el.closest('td, th, h1, h2, h3, h4')) return true;
   const s = getComputedStyle(el);
   return s.display === 'none' || s.visibility === 'hidden';

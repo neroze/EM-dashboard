@@ -13,6 +13,7 @@ import { ListModeSwitch, TeamFlow } from '../components/PeopleFlow.tsx';
 import { useListMode } from '../state/listMode.ts';
 import { TeamTag } from '../components/TeamColor.tsx';
 import { useTeamGroups } from '../teamColors.ts';
+import { smoothPath } from '../smoothPath.ts';
 
 export type Q = 1 | 2 | 3 | 4;
 type Metric = 'days' | 'requests';
@@ -331,7 +332,7 @@ function LineChart({ months, metric, sel, year, today }: { months: MonthSummary[
   const bw = iw / 12;
   const x = (i: number) => P.l + bw * i + bw / 2;
   const y = (v: number) => P.t + ih - (v / yMax) * ih;
-  const path = (k: 'leave' | 'wfh') => months.map((m, i) => `${i ? 'L' : 'M'}${x(i)},${y(val(m, k))}`).join(' ');
+  const path = (k: 'leave' | 'wfh') => smoothPath(months.map((m, i) => [x(i), y(val(m, k))]));
   const nowYear = Number(today.slice(0, 4)), nowMonth = Number(today.slice(5, 7)) - 1;
   const todayX = nowYear === year ? P.l + bw * nowMonth + bw * ((Number(today.slice(8, 10)) - 1) / 31) : null;
 

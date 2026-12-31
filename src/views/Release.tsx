@@ -15,6 +15,7 @@ import { MultiSelect } from '../components/MultiSelect.tsx';
 import { Sortable } from '../components/Sortable.tsx';
 import { autoLayout, LAYOUT_RESET_EVENT } from '../state/layout.ts';
 import { useUi } from '../state/filters.ts';
+import { ShotButton } from '../components/ShotButton.tsx';
 
 const PRODUCT_KEY = 'leave-radar.release.product';
 const NO_FILTER = { artifact: [] as string[], assignee: [] as string[], status: [] as string[] };
@@ -209,6 +210,7 @@ function BurnDrawer({ d, site, onClose }: { d: ReleaseData; site: string | null;
           </div>
           <div className="spacer" />
           <CopyButton />
+          <ShotButton within=".qp-drawer" what="this panel" compact />
           <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close" title="Close (Esc)">×</button>
         </div>
         <div className="qp-drawer-stats">

@@ -17,6 +17,9 @@ import { HeatTrend } from '../components/HeatTrend.tsx';
 import { MultiSelect } from '../components/MultiSelect.tsx';
 import { Select } from '../components/Select.tsx';
 import { ALL_MONTHS, severityRank } from '../../backend/domain/bugHeatmap.ts';
+import { ShotButton } from '../components/ShotButton.tsx';
+import { SplitGutter } from '../components/SplitGutter.tsx';
+import { useSplit } from '../state/split.ts';
 
 /** a hover note in place of a paragraph under a pane */
 const Info = ({ text }: { text: string }) => <span className="bq-info" title={text} aria-label={text} tabIndex={0}>ⓘ</span>;
@@ -100,6 +103,8 @@ function usePane(q: HeatQuery | null, version: number, tick: number) {
 /** `version` bumps after the app-wide Sync */
 export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
   const [prefs, setPrefsState] = useState<Prefs>(readPrefs);
+  // the heatmap | detail columns: the left one's share, dragged by the divider and remembered
+  const split = useSplit('leave-radar.bugSplit', 45);
   const setPrefs = (patch: Partial<Prefs>) => setPrefsState((p) => { const n = { ...p, ...patch }; keepPrefs(n); return n; });
   const [sel, setSel] = useState<Sel>({});
   const [openOnly, setOpenOnly] = useState(false);
@@ -354,6 +359,7 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
               ))}
               <button type="button" className="link small" onClick={() => pick({})} title="Clear the selection (Esc steps back one)">Clear all</button>
             </> : <span className="small muted">All {selected.length === enabled.length ? 'projects' : `${selected.length} selected projects`} · {period} — click the heatmap to narrow</span>}
+            <ShotButton compact what="the bug summary" />
           </div>
           {summary && (
             <div className="bq-stats">
@@ -383,7 +389,7 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
             </div>
           )}
         </div>
-        <div className="bq-split">
+        <div className="bq-split" style={split.style}>
           {/* ── left: the portfolio, always on screen ── */}
           <section className="rel-card bq-port" data-copy>
             <header className="rel-card-h">
@@ -391,6 +397,7 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
               <Info text="Click a cell, row or total to narrow the panes on the right; Esc steps back. Counts are distinct bugs: one bug in two rows counts once in the totals." />
               <div className="spacer" />
               {pv?.jql && site && <button type="button" className="link small" onClick={() => openJql(pv.jql!)} title={pv.jql}>Jira ↗</button>}
+              <ShotButton compact what="the bug heatmap" />
             </header>
             <Heatmap columns={pv!.columns} rows={pv!.rows} totals={pv!.totals} max={pv!.max} dim={port.loading}
               rowHead={pv!.rowDim === 'project' ? 'Project' : pv!.rowDim === 'version' ? (prefs.granularity === 'family' ? 'Version family' : 'Version') : 'Component'}
@@ -413,6 +420,7 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
           </section>
 
           {/* ── right: everything narrowed to the selection ── */}
+          <SplitGutter split={split} label="Resize the heatmap and detail columns" />
           <div className="bq-detail">
             {sel.project && (
               <section className="rel-card" data-copy>
@@ -421,6 +429,7 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
                   {sel.component && <span className="muted small">with component {sel.component}</span>}
                   <Info text={verTab === 'all' ? 'Click a version to narrow the components and bugs. A bug that affects several versions is counted in each of them, so rows can add up to more than the total.'
                     : 'Click a version to narrow the components and bugs. Each bug counts once, under the oldest version it affects (a bug on 7.9.x, 7.10.x and 7.11.x sits under 7.9 only), so rows add up to the total. Jira links leave out bugs that also hit an older version.'} />
+                  <ShotButton compact what="the versions" />
                 </header>
                 <div className="rs-tabs bq-vtabs" role="tablist" aria-label="How versions are counted" data-nocopy>
                   <button type="button" role="tab" aria-selected={verTab === 'all'} className={'rs-tab' + (verTab === 'all' ? ' on' : '')} onClick={() => pickVerTab('all')}
@@ -454,6 +463,7 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
               <header className="rel-card-h">
                 <h3>Components</h3>
                 <Info text={(sel.component ? 'Click it again to clear. ' : 'Click one to see its bugs. ') + 'The darker part of a bar is the open bugs; each severity count opens those bugs in Jira.'} />
+                <ShotButton compact what="Components" />
               </header>
               <ComponentBars view={comps.data?.view ?? null} dim={comps.loading} selected={sel.component && sel.project ? rowId(sel.project, sel.component) : null}
                 multi={!sel.project && selected.length > 1} openJql={openJql}
@@ -471,6 +481,7 @@ export function BugHeatmapBoard({ version = 0 }: { version?: number }) {
                 <input className="narrow-input" placeholder="Search bugs" value={issueQ} onChange={(e) => { setIssueQ(e.target.value); setIssueMax(ISSUE_PAGE); }} aria-label="Search these bugs" />
                 {bugs.data?.view.jql && site && <button type="button" className="link small" onClick={() => openJql(bugs.data!.view.jql!)} title={bugs.data.view.jql}>Jira ↗</button>}
                 {bugs.data?.view.jql && <button type="button" className="link small" onClick={() => void navigator.clipboard?.writeText(bugs.data!.view.jql!).catch(() => {})} title="Copy the JQL for exactly these bugs">Copy JQL</button>}
+                <ShotButton compact what="the bug list" />
               </header>
               <div className={'rel-scroll bq-bugs' + (bugs.loading ? ' hm-dim' : '')}>
                 <table className="ov-mini rel-tbl bq-issues">

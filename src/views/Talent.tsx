@@ -12,6 +12,7 @@ import { CONFLICT, TalentForm } from './TalentForm.tsx';
 import { TeamGroup } from '../components/TeamColor.tsx';
 import { useTeamGroups } from '../teamColors.ts';
 import { TalentSettings } from './TalentSettings.tsx';
+import { ShotButton } from '../components/ShotButton.tsx';
 
 type Sort = 'name' | 'box' | 'perf';
 type Show = 'all' | 'rated' | 'todo';
@@ -648,6 +649,7 @@ function TeamModal({ data, layout, level, placed, unrated, outside, initialShow,
           <h2 id="tg-team-title">Your team</h2>
           <span className="muted small">{placed.length} of {data.roster.length} on the grid</span>
           <div className="spacer" />
+          <ShotButton within=".qp-drawer" what="this panel" compact />
           <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close" title="Close (Esc)">×</button>
         </header>
         <div className="tg-team-bar">

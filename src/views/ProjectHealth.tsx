@@ -15,6 +15,7 @@ import { SprintNow } from '../components/SprintNow.tsx';
 import { ProjectEditor } from '../components/ProjectEditor.tsx';
 import { DeliveredOvertimeTile, OvertimeTile, ProjectOvertime, ProjectOvertimeDetail } from '../components/ProjectOvertime.tsx';
 import { useProjectOvertime, type OvertimeState } from '../state/projectOvertime.ts';
+import { ShotButton } from '../components/ShotButton.tsx';
 
 const n = (x: number | null | undefined) => (x === null || x === undefined ? '—' : Number.isInteger(x) ? String(x) : x.toFixed(1));
 const pct = (x: number | null) => (x === null ? '—' : `${Math.round(x * 100)}%`);
@@ -298,6 +299,7 @@ function ProjectDrawer(props: {
             <button type="button" className="link small" onClick={onRemove}>Remove</button>
             <CopyButton />
           </div>
+          <ShotButton within=".qp-drawer" what="this panel" compact />
           <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close project details" title="Close (Esc)">×</button>
         </div>
         <div className="project-card-body project-drawer-body">

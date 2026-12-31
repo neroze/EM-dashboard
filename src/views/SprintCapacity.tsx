@@ -12,6 +12,7 @@ import { SprintBurnChart, type BurnRow } from '../components/SprintBurnChart.tsx
 import { SprintCalendar } from './SprintCalendar.tsx';
 import { sprintName } from '../format.ts';
 import { SPRINT_HOURS_PER_DAY } from '../../backend/domain/sprintReport.ts';
+import { ShotButton } from '../components/ShotButton.tsx';
 
 type Inflow = SprintReport['inflowChecks'][number];
 type Cap = NonNullable<SprintReport['capacity']>;
@@ -392,6 +393,7 @@ function PersonDrawer({ p, site, midSprint, focus, hist, today, span, onClose }:
           <h3 className="sr-drawer-name">{p.name}</h3>
           <span className="muted small">{p.tickets} ticket{p.tickets === 1 ? '' : 's'} in scope{!p.matched ? ' · not linked to BambooHR, leave unknown' : ''}</span>
           <div className="spacer" /><CopyButton />
+          <ShotButton within=".qp-drawer" what="this panel" compact />
           <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close" title="Close (Esc)">×</button>
         </div>
         <PersonDetails p={p} site={site} midSprint={midSprint} focus={focus} hist={hist} today={today} ot={otNow} />

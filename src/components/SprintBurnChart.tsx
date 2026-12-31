@@ -11,6 +11,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { SprintBurn } from '../api.ts';
 import { copyTable } from '../copy.ts';
 import { SPRINT_HOURS_PER_DAY } from '../../backend/domain/sprintReport.ts';
+import { smoothPath } from '../smoothPath.ts';
 
 /** a sprint's burn, plus its overtime when the caller has read it (null/absent: not read) */
 export type BurnRow = SprintBurn & { ot?: { hours: number; entries: number; pending: number } | null };
@@ -140,7 +141,7 @@ function LineChart({ rows, onPick }: { rows: BurnRow[]; onPick?: (i: number) => 
             const last = pts[pts.length - 1];
             return (
               <g key={l.k}>
-                <path d={pts.map(([px, py], i) => `${i ? 'L' : 'M'}${px},${py}`).join(' ')} fill="none" stroke={l.color} strokeWidth={2} strokeLinejoin="round" strokeDasharray={l.dash} />
+                <path d={smoothPath(pts.map(([px, py]) => [px, py]))} fill="none" stroke={l.color} strokeWidth={2} strokeLinejoin="round" strokeDasharray={l.dash} />
                 {pts.map(([px, py], i) => <circle key={i} cx={px} cy={py} r={hover === i ? 5 : 4} fill={l.color} stroke="var(--panel)" strokeWidth={2} />)}
                 {last && <text x={last[0] + 9} y={last[1] + 3} className="sbc-end">{l.label} {pc(l.v(rows[rows.length - 1]))}</text>}
               </g>

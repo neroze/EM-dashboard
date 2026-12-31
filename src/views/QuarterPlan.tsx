@@ -4,51 +4,60 @@
 // (approved + pending), estimates from Jira with a manual fallback.
 // Rules live in backend/domain/quarterPlan.ts. Leave is shown as days and
 // dates only — never the type.
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import { ProjectGraph } from '../components/ProjectGraph.tsx';
 import { planApi, type EstimateChange, type PersonFit, type PlanFlag, type PlanSettings, type ProjectFit, type QuarterPlanData, type Risk } from '../api.ts';
 import { Select } from '../components/Select.tsx';
 import { fmtRange, fmtShort, leaveRanges } from '../format.ts';
 import { holdPosition, restorePosition } from '../scrollAnchor.ts';
 import { TeamTag } from '../components/TeamColor.tsx';
+import { useUi } from '../state/filters.ts';
+import { ShotButton } from '../components/ShotButton.tsx';
 
 const QUARTER_KEY = 'leave-radar.quarter-plan.quarter';
 const n = (x: number) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
-// a load that rounds to 100% but isn't exactly 100% keeps a decimal, so it never reads as 100% beside "Over capacity"
+// a ratio that rounds to 100% but isn't exactly 100% keeps a decimal, so it never reads as 100% beside "Under capacity"
 const pct = (x: number | null) => {
   if (x === null) return 'no capacity';
   const v = x * 100;
   return Math.round(v) === 100 && Math.abs(v - 100) > 0.001 ? `${(Math.trunc(v * 10) / 10 === 100 ? v.toFixed(2) : (Math.trunc(v * 10) / 10).toFixed(1))}%` : `${Math.round(v)}%`;
 };
 const qLabel = (q: string) => { const m = /^(\d{4})-Q([1-4])$/.exec(q); return m ? `Q${m[2]} ${m[1]}` : q; };
-const RISK_WORD: Record<Risk, string> = { green: 'On track', amber: 'At risk', red: 'Over capacity' };
-type FitLike = Pick<ProjectFit, 'risk' | 'load' | 'members' | 'estimateSource'>;
+// the plan reads from the capacity side: how much of the estimate the capacity covers (= 1 ÷ load)
+const RISK_WORD: Record<Risk, string> = { green: 'Covered', amber: 'Nearly covered', red: 'Under capacity' };
+/** capacity ÷ estimate, from a load (estimate ÷ capacity): no capacity covers 0%; no work: null */
+const coverOf = (load: number | null): number | null => (load === null ? 0 : load <= 0 ? null : 1 / load);
+const cov = (load: number | null) => { const c = coverOf(load); return c === null ? '—' : pct(c); };
+type FitLike = Pick<ProjectFit, 'risk' | 'load' | 'members' | 'estimateSource' | 'gap'>;
 /** the risk's word for a project: no estimate is nothing to measure yet; work but no capacity is a staffing gap, not over-commitment */
 const fitWord = (p: FitLike) =>
-  p.estimateSource === null ? 'No estimate' : p.load === null ? (p.members.length ? 'No capacity' : 'Unstaffed') : RISK_WORD[p.risk];
+  p.estimateSource === null ? 'No estimate' : p.load === null ? (p.members.length ? 'No capacity' : 'Unstaffed')
+    : p.risk === 'red' ? `Under capacity · ${n(Math.abs(p.gap))} d short` : RISK_WORD[p.risk];
 const fitTip = (p: FitLike) =>
   p.estimateSource === null ? 'No estimate yet: link an estimated epic or enter a high-level estimate'
-    : p.load === null ? (p.members.length ? 'Has work, but its members have no capacity this quarter' : 'Has work, but no one is assigned: add members') : RISK_WORD[p.risk];
+    : p.load === null ? (p.members.length ? 'Has work, but its members have no capacity this quarter' : 'Has work, but no one is assigned: add members')
+    : `Capacity covers ${cov(p.load)} of the estimate${p.gap < 0 ? ` — ${n(Math.abs(p.gap))} d still to schedule` : ` — ${n(p.gap)} d to spare`}`;
 const FLAG_ICON: Record<PlanFlag['kind'], string> = {
   'over-capacity': '■', unstaffed: '○', 'at-risk': '▲', unestimated: '?', 'over-allocated': '%', 'sprint-dip': '↓', 'estimate-change': 'Δ',
 };
 const FLAG_WORD: Record<PlanFlag['kind'], string> = {
-  'over-capacity': 'Over capacity', unstaffed: 'Unstaffed', 'at-risk': 'At risk', unestimated: 'Unestimated epic', 'over-allocated': 'Over-allocated member',
+  'over-capacity': 'Under capacity', unstaffed: 'Unstaffed', 'at-risk': 'Nearly covered', unestimated: 'Unestimated epic', 'over-allocated': 'Over-allocated member',
   'sprint-dip': 'Sprint dip', 'estimate-change': 'Estimate change',
 };
 function readQuarter(): string | null { try { return localStorage.getItem(QUARTER_KEY); } catch { return null; } }
 function keepQuarter(q: string) { try { localStorage.setItem(QUARTER_KEY, q); } catch { /* not remembered */ } }
 
+/** `load` given: the badge shows the coverage it means */
 function RiskBadge({ risk, load, word, tip }: { risk: Risk; load?: number | null; word?: string; tip?: string }) {
-  return <span className={'band ' + risk} title={tip ?? word ?? RISK_WORD[risk]}>{load !== undefined ? pct(load) : word ?? RISK_WORD[risk]}</span>;
+  return <span className={'band ' + risk} title={tip ?? word ?? RISK_WORD[risk]}>{load !== undefined ? cov(load) : word ?? RISK_WORD[risk]}</span>;
 }
 function FitBadge({ p, load }: { p: ProjectFit; load?: boolean }) {
   if (p.estimateSource === null) return <span className="band grey" title={fitTip(p)}>{fitWord(p)}</span>;
   return <RiskBadge risk={p.risk} load={load && p.load !== null ? p.load : undefined} word={fitWord(p)} tip={fitTip(p)} />;
 }
-/** gap and load mean nothing without an estimate; load without capacity is what the risk explains */
+/** gap and coverage mean nothing without an estimate */
 const gapCell = (p: ProjectFit) => (p.estimateSource === null ? <span className="muted">—</span> : <>{p.gap > 0 ? '+' : ''}{n(p.gap)} d</>);
-const loadCell = (p: ProjectFit) => (p.estimateSource === null || p.load === null ? <span className="muted" title={fitTip(p)}>—</span> : pct(p.load));
+const coverCell = (p: ProjectFit) => (p.estimateSource === null ? <span className="muted" title={fitTip(p)}>—</span> : <span title={fitTip(p)}>{cov(p.load)}</span>);
 
 function JiraKey({ k, site }: { k: string; site: string | null }) {
   if (!site) return <>{k}</>;
@@ -94,8 +103,8 @@ function SettingsPanel({ s, onSave }: { s: PlanSettings; onSave: (p: Partial<Pla
     <div className="qp-settings">
       <label>Working days per sprint <NumField label="Working days per sprint" value={s.daysPerSprint} min={1} max={30} onSave={(v) => onSave({ daysPerSprint: v ?? undefined })} /></label>
       <label>Focus factor <NumField label="Focus factor" value={Math.round(s.focus * 100)} suffix="%" min={5} max={100} onSave={(v) => onSave({ focus: v === null ? undefined : v / 100 })} /></label>
-      <label>Green below <NumField label="Green below" value={Math.round(s.greenBelow * 100)} suffix="%" onSave={(v) => onSave({ greenBelow: v === null ? undefined : v / 100 })} /></label>
-      <label>Red above <NumField label="Red above" value={Math.round(s.redAbove * 100)} suffix="%" onSave={(v) => onSave({ redAbove: v === null ? undefined : v / 100 })} /></label>
+      <label title="Load = estimate ÷ capacity. Green below 90% load = capacity covers over 111% of the estimate">Green below <NumField label="Green below" value={Math.round(s.greenBelow * 100)} suffix="%" onSave={(v) => onSave({ greenBelow: v === null ? undefined : v / 100 })} /></label>
+      <label title="Load = estimate ÷ capacity. Red above 100% load = capacity covers less than the estimate">Red above <NumField label="Red above" value={Math.round(s.redAbove * 100)} suffix="%" onSave={(v) => onSave({ redAbove: v === null ? undefined : v / 100 })} /></label>
       <label>Capacity cap per person <NumField label="Capacity cap per person" value={s.capDays} suffix="d" min={1} max={1000} onSave={(v) => onSave({ capDays: v ?? undefined })} /></label>
       <label>Sprint dip over <NumField label="Sprint dip threshold" value={Math.round(s.dipPct * 100)} suffix="%" min={1} max={100} onSave={(v) => onSave({ dipPct: v === null ? undefined : v / 100 })} /></label>
       <span className="muted small">
@@ -106,7 +115,7 @@ function SettingsPanel({ s, onSave }: { s: PlanSettings; onSave: (p: Partial<Pla
   );
 }
 
-/** the Project fit table's totals: sums, and load / risk over the summed estimate and project capacity */
+/** the Project fit table's totals: sums, and coverage / risk over the summed estimate and project capacity */
 function FitTotals({ projects, s }: { projects: ProjectFit[]; s: PlanSettings }) {
   const sum = (f: (p: ProjectFit) => number) => Math.round(projects.reduce((a, p) => a + f(p), 0) * 100) / 100;
   const estimate = sum((p) => p.estimate), capacity = sum((p) => p.capacity), gap = Math.round((capacity - estimate) * 100) / 100;
@@ -123,11 +132,22 @@ function FitTotals({ projects, s }: { projects: ProjectFit[]; s: PlanSettings })
         <td className="num">{n(estimate)} d<div className="muted small">Jira {n(jira)} · Manual {n(manual)}{high > 0 && ` · High-level ${n(high)}`}</div></td>
         <td className="num">{n(capacity)} d</td>
         <td className={'num' + (gap < 0 ? ' warn-text' : '')}>{gap > 0 ? '+' : ''}{n(gap)} d</td>
-        <td className="num" title="Total estimate ÷ total project capacity (the team summary's overall load is over everyone's actual capacity instead)">{pct(load)}</td>
-        <td><RiskBadge risk={risk} /></td>
+        <td className="num" title="Total project capacity ÷ total estimate (the summary's overall coverage uses everyone's actual capacity instead)">{cov(load)}</td>
+        <td><RiskBadge risk={risk} word={risk === 'red' ? `Under capacity · ${n(Math.abs(gap))} d short` : undefined} /></td>
       </tr>
     </tfoot>
   );
+}
+
+// ---- project colours: one per project, kept by the quarter's project order (a filter never repaints one) ----
+const PROJECT_HUES = ['#257de0', '#f47230', '#00a888', '#d28e05', '#e24d8b', '#7b4bc4', '#0f9bb5', '#9a6b3f', '#6b8e23', '#5b6b8c'];
+const projectColour = (data: QuarterPlanData, id: string) => {
+  const i = data.projects.findIndex((p) => p.id === id);
+  return i < 0 ? 'var(--muted)' : PROJECT_HUES[i % PROJECT_HUES.length];
+};
+/** a project's colour swatch, beside its name */
+function ProjDot({ c }: { c: string }) {
+  return <i className="qp-pdot" style={{ background: c }} aria-hidden="true" />;
 }
 
 function ProjectDetail({ p, data, act, onClose }: { p: ProjectFit; data: QuarterPlanData; act: (f: () => Promise<unknown>) => Promise<void>; onClose: () => void }) {
@@ -148,6 +168,7 @@ function ProjectDetail({ p, data, act, onClose }: { p: ProjectFit; data: Quarter
         <input value={name} onChange={(e) => setName(e.target.value)} aria-label="Project name" className="qp-name-input"
           onBlur={() => { if (name.trim() && name.trim() !== p.name) void act(() => planApi.saveProject({ id: p.id, name })); }}
           onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
+        <ShotButton within=".qp-drawer" what="this panel" compact />
         <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close project details" title="Close (Esc)">×</button>
       </div>
       <div className="qp-drawer-stats">
@@ -283,7 +304,7 @@ function PersonSearch({ people, value, onChange, allocOf }: {
 }
 
 /** the project's details in a panel on the right; Esc or a click outside closes it */
-function ProjectDrawer({ children, onClose }: { children: ReactNode; onClose: () => void }) {
+function ProjectDrawer({ children, onClose, label = 'Project details' }: { children: ReactNode; onClose: () => void; label?: string }) {
   useEffect(() => {
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape' && !(e.target instanceof HTMLElement && e.target.closest('.qp-search'))) onClose(); };
     window.addEventListener('keydown', key);
@@ -291,7 +312,30 @@ function ProjectDrawer({ children, onClose }: { children: ReactNode; onClose: ()
   }, [onClose]);
   return (
     <div className="qp-drawer-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <aside className="qp-drawer" role="dialog" aria-label="Project details">{children}</aside>
+      <aside className="qp-drawer" role="dialog" aria-label={label}>{children}</aside>
+    </div>
+  );
+}
+
+/** a person's details in the side panel: who they are, their capacity at a glance, then their projects and sprints */
+function PersonPanel({ x, data, act, onOpenProject, onClose }: {
+  x: PersonFit; data: QuarterPlanData; act: (f: () => Promise<unknown>) => Promise<void>; onOpenProject: (id: string) => void; onClose: () => void;
+}) {
+  return (
+    <div className="qp-detail">
+      <div className="qp-drawer-head">
+        <h2 className="qp-person-name">{x.name}{x.team && <span className="muted small"> · {x.team}</span>}
+          {!x.known && <span className="muted small" title="Not in the selected teams: no leave known"> · not in your teams</span>}</h2>
+        <ShotButton within=".qp-drawer" what="this panel" compact />
+        <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close person details" title="Close (Esc)">×</button>
+      </div>
+      <div className="qp-drawer-stats">
+        <div><b>{n(x.actual)} d</b><span>Available{x.leave > 0 ? ` · ${n(x.leave)} d leave` : ''}</span></div>
+        <div className="qp-hl-stat"><b className={x.overAllocated ? 'warn-text' : undefined}>{n(x.allocated)} d</b><span>Allocated to {x.projects} project{x.projects === 1 ? '' : 's'}</span></div>
+        <div><b className={x.unallocated < 0 ? 'warn-text' : undefined}>{n(x.unallocated)} d</b><span>{x.unallocated < 0 ? 'Over-allocated' : 'Free'}</span></div>
+        <div><AllocCell pct={x.allocPct} allocated={x.allocated} available={x.actual} /><span>Allocation</span></div>
+      </div>
+      <PersonDetail x={x} data={data} act={act} onOpenProject={onOpenProject} />
     </div>
   );
 }
@@ -317,7 +361,7 @@ function PersonDetail({ x, data, act, onOpenProject }: {
             const f = fits.get(b.projectId);
             return (
               <tr key={b.projectId}>
-                <td><button type="button" className="link" onClick={() => onOpenProject(b.projectId)} title="Open the project's details">{b.name}</button></td>
+                <td><ProjDot c={projectColour(data, b.projectId)} /><button type="button" className="link" onClick={() => onOpenProject(b.projectId)} title="Open the project's details">{b.name}</button></td>
                 <td><NumField label={`${x.name}'s allocation on ${b.name}`} value={b.pct} suffix="%" min={1} max={100} step="1"
                   onSave={(v) => act(() => planApi.setMember(b.projectId, x.id, v))} /></td>
                 <td className="num">{n(b.days)} d</td>
@@ -414,7 +458,9 @@ function ChangeLog({ changes, site, onSeen }: { changes: EstimateChange[]; site:
 // ---- sortable tables -------------------------------------------------------------
 type SortDir = 'asc' | 'desc';
 interface SortState { key: string; dir: SortDir }
-type Col<T> = { key: string; label: string; num?: boolean; left?: boolean; value: (x: T) => number | string; title?: string };
+type Col<T> = { key: string; label: string; num?: boolean; left?: boolean; value: (x: T) => number | string; title?: string;
+  /** a key column: its header and cells are tinted (`qp-hl`) */
+  hl?: boolean };
 const RISK_RANK: Record<Risk, number> = { green: 0, amber: 1, red: 2 };
 /** a load for sorting: no capacity (null) sorts as the highest */
 const loadKey = (l: number | null) => (l === null ? Number.MAX_VALUE : l);
@@ -445,7 +491,7 @@ function sorted<T>(rows: T[], cols: Col<T>[], sort: SortState, tie: (x: T) => st
 function SortHead<T>({ cols, sort, onSort }: { cols: Col<T>[]; sort: SortState; onSort: (key: string, num: boolean) => void }) {
   return (
     <thead><tr>{cols.map((c) => (
-      <th key={c.key} className={c.num && !c.left ? 'num' : undefined} title={c.title} onClick={() => onSort(c.key, !!c.num)}
+      <th key={c.key} className={[c.num && !c.left ? 'num' : '', c.hl ? 'qp-hl' : ''].filter(Boolean).join(' ') || undefined} title={c.title} onClick={() => onSort(c.key, !!c.num)}
         aria-sort={sort.key === c.key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
         {c.label}{sort.key === c.key ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : ''}
       </th>
@@ -458,23 +504,54 @@ const FIT_COLS: Col<ProjectFit>[] = [
   { key: 'estimate', label: 'Total estimate', num: true, value: (p) => (p.estimateSource === null ? -1 : p.estimate), title: "The epics' estimates (Jira, else manual) once any has one; until then the project's high-level estimate" },
   { key: 'capacity', label: 'Project capacity', num: true, value: (p) => p.capacity, title: "Each member's actual capacity this quarter (after leave) × their allocation %" },
   { key: 'gap', label: 'Gap', num: true, value: (p) => (p.estimateSource === null ? Number.MAX_VALUE : p.gap), title: 'Project capacity − total estimate (— with no estimate)' },
-  { key: 'load', label: 'Load', num: true, value: (p) => (p.estimateSource === null ? -1 : loadKey(p.load)), title: 'Total estimate ÷ project capacity' },
+  { key: 'coverage', label: 'Coverage', num: true, value: (p) => (p.estimateSource === null ? Number.MAX_VALUE : coverOf(p.load) ?? Number.MAX_VALUE), title: 'Project capacity ÷ total estimate: how much of the work the planned capacity covers' },
   { key: 'risk', label: 'Risk', num: true, left: true, value: (p) => (p.estimateSource === null ? 0.5e6 : RISK_RANK[p.risk] * 1e6 + Math.min(loadKey(p.load), 1e5)) },
 ];
 const PEOPLE_COLS: Col<PersonFit>[] = [
   { key: 'name', label: 'Member', value: (x) => x.name.toLowerCase() },
   { key: 'team', label: 'Team', value: (x) => x.team.toLowerCase() },
-  { key: 'projects', label: 'Projects', num: true, value: (x) => x.projects },
-  { key: 'total', label: 'Total capacity', num: true, value: (x) => x.total },
-  { key: 'leave', label: 'Leave', num: true, value: (x) => x.leave },
-  { key: 'actual', label: 'Actual capacity', num: true, value: (x) => x.actual },
-  { key: 'alloc', label: 'Allocation total', num: true, value: (x) => x.allocPct },
-  { key: 'allocated', label: 'Allocated days', num: true, value: (x) => x.allocated, title: 'Project capacity summed over all their projects' },
-  { key: 'unallocated', label: 'Unallocated', num: true, value: (x) => x.unallocated },
+  { key: 'projects', label: 'Projects', num: true, value: (x) => x.projects, title: 'How many projects they are on' },
+  { key: 'total', label: 'Capacity', num: true, value: (x) => x.total, title: "The quarter's sprint days × focus, before leave" },
+  { key: 'leave', label: 'Leave', num: true, value: (x) => x.leave, title: 'Approved + pending leave in the quarter (weekdays)' },
+  { key: 'actual', label: 'Available', num: true, value: (x) => x.actual, title: 'Capacity after leave: what their allocations share out' },
+  { key: 'alloc', label: 'Allocation', num: true, value: (x) => x.allocPct, title: 'Their allocation % summed over their projects, and the days it takes of what is available. Over 100% = over-allocated' },
+  { key: 'allocated', label: 'Allocated', num: true, hl: true, value: (x) => x.allocated, title: 'Days given to projects: available × allocation %, summed' },
+  { key: 'unallocated', label: 'Free', num: true, value: (x) => x.unallocated, title: 'Available − allocated: days not on any project (negative = over-allocated)' },
   { key: 'capped', label: 'Capped capacity', num: true, value: (x) => x.capped, title: 'Capacity before leave (sprints × days × focus), at most the per-person cap (Planning settings). Leave is not taken out.' },
-  { key: 'unallocatedCapped', label: 'Unallocated (capped)', num: true, value: (x) => x.unallocatedCapped, title: 'Capped actual capacity − allocated days' },
-  { key: 'byProject', label: 'Allocated days by project', value: (x) => x.byProject.map((b) => b.name.toLowerCase()).sort().join(' '), title: 'Sorts by project name' },
+  { key: 'unallocatedCapped', label: 'Free (capped)', num: true, value: (x) => x.unallocatedCapped, title: 'Capped capacity − allocated days' },
+  { key: 'byProject', label: 'On projects', value: (x) => x.byProject.map((b) => b.name.toLowerCase()).sort().join(' '), title: 'Each project: days · share of their time. Sorts by project name' },
 ];
+
+/** a person's allocation, in words: over-allocated, fully allocated, or the days still free */
+function AllocCell({ pct, allocated, available }: { pct: number; allocated: number; available: number }) {
+  const over = pct > 100;
+  const free = Math.round((available - allocated) * 10) / 10;
+  const word = over ? `over by ${n(Math.abs(free))} d` : pct >= 100 ? 'fully allocated' : `${n(free)} d free`;
+  return (
+    <div className={'qp-alloc' + (over ? ' over' : pct >= 90 ? ' full' : '')} title={`${pct}% allocated · ${n(allocated)} of ${n(available)} d available`}>
+      <b>{pct}%{over && ' ⚠'}</b>
+      <span className="qp-alloc-bar" aria-hidden="true"><i style={{ width: `${Math.min(100, pct)}%` }} /></span>
+      <span className="small">{word}</span>
+    </div>
+  );
+}
+
+/** the Individual details summary: people, what's available, how much of it is allocated */
+function PeopleKpis({ people }: { people: PersonFit[] }) {
+  const sum = (f: (x: PersonFit) => number) => Math.round(people.reduce((a, x) => a + f(x), 0) * 10) / 10;
+  const avail = sum((x) => x.actual), alloc = sum((x) => x.allocated), leave = sum((x) => x.leave);
+  const over = people.filter((x) => x.overAllocated).length, multi = people.filter((x) => x.projects > 1).length;
+  const free = Math.round((avail - alloc) * 10) / 10;
+  return (
+    <div className="qp-graph-kpis">
+      <div><b>{people.length}</b><span>{people.length === 1 ? 'person' : 'people'} on projects · {multi} on more than one</span></div>
+      <div><b>{n(avail)} d</b><span>available after {n(leave)} d leave</span></div>
+      <div><b>{n(alloc)} <small>of</small> {n(avail)} d</b><span>allocated to projects{avail > 0 ? ` · ${Math.round((alloc / avail) * 100)}%` : ''}</span></div>
+      <div className={free < 0 ? 'warn' : ''}><b>{n(free)} d</b><span>{free < 0 ? 'over-allocated in total' : 'still free'}</span></div>
+      <div className={over ? 'warn' : ''}><b>{over}</b><span>{over === 1 ? 'person' : 'people'} over-allocated</span></div>
+    </div>
+  );
+}
 
 /** Individual details' totals: every day column summed, allocated days per project */
 function PeopleTotals({ people }: { people: PersonFit[] }) {
@@ -494,8 +571,8 @@ function PeopleTotals({ people }: { people: PersonFit[] }) {
         <td className="num">{n(sum((x) => x.total))} d</td>
         <td className="num">{n(sum((x) => x.leave))} d{pending > 0 && <div className="qp-pending small">{n(pending)} pending</div>}</td>
         <td className="num">{n(sum((x) => x.actual))} d</td>
-        <td className="num">{over > 0 ? <span className="warn-text small">{over} over 100%</span> : ''}</td>
-        <td className="num">{n(sum((x) => x.allocated))} d</td>
+        <td className="num">{(() => { const a = sum((x) => x.actual), d = sum((x) => x.allocated); return a > 0 ? <>{Math.round((d / a) * 100)}% of available{over > 0 && <div className="warn-text small">{over} over 100%</div>}</> : ''; })()}</td>
+        <td className="num qp-hl"><b>{n(sum((x) => x.allocated))} d</b><div className="muted small">of {n(sum((x) => x.actual))} d</div></td>
         <td className={'num' + (unallocated < 0 ? ' warn-text' : '')}>{n(unallocated)} d</td>
         <td className="num">{n(sum((x) => x.capped))} d</td>
         <td className={'num' + (sum((x) => x.unallocatedCapped) < 0 ? ' warn-text' : '')}>{n(sum((x) => x.unallocatedCapped))} d</td>
@@ -555,6 +632,14 @@ function TeamScope({ teams, value, onChange, counts }: { teams: string[]; value:
 export function QuarterPlanView({ version }: { version: number }) {
   const [quarter, setQuarter] = useState<string | null>(readQuarter);
   const [data, setData] = useState<QuarterPlanData | null>(null);
+  // the sidebar's Quarter plan › section: scroll to it once the plan is on screen (each pick, even the same one)
+  const { qpSec, qpNav } = useUi();
+  const loaded = !!data;
+  useEffect(() => {
+    if (!qpSec || !loaded) return;
+    const id = requestAnimationFrame(() => document.getElementById('qp-sec-' + qpSec)?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+    return () => cancelAnimationFrame(id);
+  }, [qpSec, qpNav, loaded]);
   const [err, setErr] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -593,6 +678,7 @@ export function QuarterPlanView({ version }: { version: number }) {
   }, []);
 
   const closeDrawer = useCallback(() => setOpenProject(null), []);
+  const closePersonDrawer = useCallback(() => setOpenPerson(null), []);
   const pick = (q: string) => { setQuarter(q); keepQuarter(q); setOpenProject(null); setOpenPerson(null); };
   const refresh = async () => {
     setBusy(true); setErr(null); setNote(null);
@@ -621,6 +707,7 @@ export function QuarterPlanView({ version }: { version: number }) {
   const shownP = new Set(shownProjects.map((p) => p.id)), shownX = new Set(shownPeople.map((x) => x.id));
   const openFlags = data.flags.filter((f) => !scoped || (f.projectId ? shownP.has(f.projectId) : f.personId ? shownX.has(f.personId) : true));
   const openFit = data.projects.find((p) => p.id === openProject) ?? null;
+  const openFitPerson = data.people.find((x) => x.id === openPerson) ?? null;
 
   return (
     <div className="cap-wrap qp">
@@ -655,13 +742,14 @@ export function QuarterPlanView({ version }: { version: number }) {
         <Card value={<>{n(t.projectCapacity)} <small>d</small></>} label="Project capacity"
           sub={<>allocated across {t.projects} project{t.projects === 1 ? '' : 's'} · {n(Math.round((t.actual - t.projectCapacity) * 100) / 100)} d unallocated</>} />
         <Card value={<>{t.gap > 0 ? '+' : ''}{n(t.gap)} <small>d</small></>} label="Gap (capacity − estimate)" risk={t.projectRisk}
-          sub={<>Project load {pct(t.projectLoad)} <RiskBadge risk={t.projectRisk} /></>} />
-        <Card value={pct(t.load)} label="Overall load" risk={t.risk} sub={<>estimate ÷ actual capacity <RiskBadge risk={t.risk} /></>} />
+          sub={<>Covers {cov(t.projectLoad)} of the estimate <RiskBadge risk={t.projectRisk} /></>} />
+        <Card value={cov(t.load)} label="Overall coverage" risk={t.risk} sub={<>actual capacity ÷ estimate <RiskBadge risk={t.risk} /></>} />
       </div>
 
       {openFlags.length > 0 && (
-        <section className="qp-section">
-          <h3 className="sec">Risk flags <span className="muted small">{openFlags.length}</span></h3>
+        <section className="qp-section" id="qp-sec-flags">
+          <h3 className="sec qp-sec-head">Risk flags <span className="muted small">{openFlags.length}</span>
+            <ShotButton target="qp-sec-flags" what="Risk flags" compact /></h3>
           <ul className="qp-flags">
             {openFlags.map((f, i) => (
               <li key={i} className={'qp-flag ' + f.kind}>
@@ -676,22 +764,23 @@ export function QuarterPlanView({ version }: { version: number }) {
         </section>
       )}
 
-      <section className="qp-section">
-        <h3 className="sec">Project fit</h3>
+      <section className="qp-section" id="qp-sec-fit">
+        <h3 className="sec qp-sec-head">Project fit
+          <ShotButton target="qp-sec-fit" what="Project fit" compact /></h3>
         <table className="list qp-table">
           <SortHead cols={FIT_COLS} sort={fitSort} onSort={onFitSort} />
           <tbody>
             {sorted(shownProjects, FIT_COLS, fitSort, (p) => p.name).map((p) => (
               <Fragment key={p.id}>
                 <tr className={'cap-team' + (openProject === p.id ? ' qp-selected' : '')} onClick={() => setOpenProject(openProject === p.id ? null : p.id)} aria-haspopup="dialog">
-                  <td><b>{p.name}</b> <span className="muted small">{p.members.length} member{p.members.length === 1 ? '' : 's'}</span>
+                  <td className="qp-pcell" style={{ '--pc': projectColour(data, p.id) } as CSSProperties}><ProjDot c={projectColour(data, p.id)} /><b>{p.name}</b> <span className="muted small">{p.members.length} member{p.members.length === 1 ? '' : 's'}</span>
                     {allTeams.length > 1 && p.members.length > 0 && <div className="qp-proj-teams">{teamsOfProject(p).map((tm) => <span key={tm} className="small">{tm === OTHER_TEAM ? <span className="muted">{tm}</span> : <TeamTag name={tm} plain />}</span>)}</div>}</td>
                   <td className="num">{p.epicCount}{p.unestimated > 0 && <span className="warn-text small"> ({p.unestimated} unestimated)</span>}</td>
                   <td className="num">{p.estimateSource === null ? <span className="qp-unest">No estimate</span> : `${n(p.estimate)} d`}
                     <div className="muted small">{p.highLevelInUse ? 'High-level estimate' : p.estimateSource === 'epics' ? `Jira ${n(p.jiraEstimate)} · Manual ${n(p.manualEstimate)}` : 'add a high-level estimate or epics'}</div></td>
                   <td className="num">{n(p.capacity)} d</td>
                   <td className={'num' + (p.gap < 0 && p.estimateSource !== null ? ' warn-text' : '')}>{gapCell(p)}</td>
-                  <td className="num">{loadCell(p)}</td>
+                  <td className="num">{coverCell(p)}</td>
                   <td><FitBadge p={p} /></td>
                 </tr>
               </Fragment>
@@ -711,36 +800,43 @@ export function QuarterPlanView({ version }: { version: number }) {
         </form>
       </section>
 
-      <section className="qp-section">
-        <h3 className="sec">Who works on what <span className="muted small">people ↔ projects · {shownProjects.length} project{shownProjects.length === 1 ? '' : 's'}</span></h3>
-        <ProjectGraph people={shownPeople} projects={shownProjects}
+      <section className="qp-section" id="qp-sec-who">
+        <h3 className="sec qp-sec-head">Who works on what <span className="muted small">who is on each project, and whether their capacity covers its estimate</span>
+          <ShotButton target="qp-sec-who" what="Who works on what" compact /></h3>
+        <ProjectGraph people={shownPeople} projects={shownProjects} colourOf={(id) => projectColour(data, id)}
           onProject={(id) => setOpenProject(id)}
-          onPerson={(id) => { setOpenPerson(id); requestAnimationFrame(() => document.getElementById('qp-person-' + id)?.scrollIntoView({ block: 'center', behavior: 'smooth' })); }} />
+          onPerson={(id) => { setOpenProject(null); setOpenPerson(id); }} />
       </section>
 
-      <section className="qp-section">
-        <h3 className="sec">Individual details</h3>
+      <section className="qp-section" id="qp-sec-people">
+        <h3 className="sec qp-sec-head">Individual details <span className="muted small">each person's capacity after leave, and how much of it is allocated to projects</span>
+          <ShotButton target="qp-sec-people" what="Individual details" compact /></h3>
+        {shownPeople.length > 0 && <PeopleKpis people={shownPeople} />}
         <table className="list qp-table">
           <SortHead cols={PEOPLE_COLS} sort={peopleSort} onSort={onPeopleSort} />
           <tbody>
             {sorted(shownPeople, PEOPLE_COLS, peopleSort, (x) => x.name).map((x) => (
               <Fragment key={x.id}>
-                <tr id={'qp-person-' + x.id} className="cap-team" onClick={() => setOpenPerson(openPerson === x.id ? null : x.id)} aria-expanded={openPerson === x.id}>
-                  <td><span className="caret" aria-hidden="true">{openPerson === x.id ? '▾' : '▸'}</span> {x.name}
+                <tr id={'qp-person-' + x.id} className={'cap-team' + (openPerson === x.id ? ' qp-selected' : '')} onClick={() => { setOpenProject(null); setOpenPerson(x.id); }} aria-haspopup="dialog">
+                  <td><button type="button" className="link qp-person-link" title={`Open ${x.name}'s details`}
+                    onClick={(e) => { e.stopPropagation(); setOpenProject(null); setOpenPerson(x.id); }}>{x.name}</button>
                     {!x.known && <span className="muted small" title="Not in the selected teams: no leave known"> · not in your teams</span>}</td>
                   <td className="small muted">{x.team || '—'}</td>
-                  <td className="num">{x.projects}</td>
+                  <td className="num"><span className={'qp-count' + (x.projects > 1 ? ' multi' : '')} title={`On ${x.projects} project${x.projects === 1 ? '' : 's'}`}>{x.projects}</span></td>
                   <td className="num">{n(x.total)} d</td>
                   <td className="num">{n(x.leave)} d{x.pending > 0 && <div className="qp-pending small">{n(x.pending)} pending</div>}</td>
                   <td className="num">{n(x.actual)} d</td>
-                  <td className={'num' + (x.overAllocated ? ' warn-text' : '')}>{x.allocPct}%{x.overAllocated && ' ⚠'}</td>
-                  <td className="num">{n(x.allocated)} d</td>
+                  <td className="num"><AllocCell pct={x.allocPct} allocated={x.allocated} available={x.actual} /></td>
+                  <td className="num qp-hl" title={`${n(x.allocated)} of ${n(x.actual)} d available go to projects`}><b className={x.overAllocated ? 'warn-text' : undefined}>{n(x.allocated)} d</b>
+                    <div className="muted small">of {n(x.actual)} d</div></td>
                   <td className={'num' + (x.unallocated < 0 ? ' warn-text' : '')}>{n(x.unallocated)} d</td>
                   <td className="num">{n(x.capped)} d</td>
                   <td className={'num' + (x.unallocatedCapped < 0 ? ' warn-text' : '')}>{n(x.unallocatedCapped)} d</td>
-                  <td className="small">{x.byProject.map((b) => `${b.name} ${n(b.days)} d (${b.pct}%)`).join(' · ')}</td>
+                  <td className="small"><div className="qp-chips">{x.byProject.map((b) => (
+                    <button key={b.projectId} type="button" className="qp-chip" style={{ '--pc': projectColour(data, b.projectId) } as CSSProperties} title={`${b.name}: ${b.pct}% of their time · ${n(b.days)} d — open the project`}
+                      onClick={(e) => { e.stopPropagation(); setOpenProject(b.projectId); }}>{b.name} <b>{n(b.days)} d</b> <span className="muted">{b.pct}%</span></button>
+                  ))}</div></td>
                 </tr>
-                {openPerson === x.id && <tr className="epic-detail"><td colSpan={12}><PersonDetail x={x} data={data} act={act} onOpenProject={setOpenProject} /></td></tr>}
               </Fragment>
             ))}
             {!shownPeople.length && <tr><td colSpan={12} className="muted">{scoped && data.people.length ? 'Nobody from the chosen teams is on a project.' : `Nobody is assigned to a project in ${data.label} yet.`}</td></tr>}
@@ -749,14 +845,21 @@ export function QuarterPlanView({ version }: { version: number }) {
         </table>
       </section>
 
+      {openFitPerson && !openFit && (
+        <ProjectDrawer onClose={closePersonDrawer} label={`${openFitPerson.name}'s details`}>
+          <PersonPanel key={openFitPerson.id} x={openFitPerson} data={data} act={act} onClose={closePersonDrawer}
+            onOpenProject={(id) => { setOpenPerson(null); setOpenProject(id); }} />
+        </ProjectDrawer>
+      )}
       {openFit && (
         <ProjectDrawer onClose={closeDrawer}>
           <ProjectDetail key={openFit.id} p={openFit} data={data} act={act} onClose={closeDrawer} />
         </ProjectDrawer>
       )}
 
-      <section className="qp-section">
-        <h3 className="sec">Estimate changes</h3>
+      <section className="qp-section" id="qp-sec-changes">
+        <h3 className="sec qp-sec-head">Estimate changes
+          <ShotButton target="qp-sec-changes" what="Estimate changes" compact /></h3>
         <ChangeLog changes={data.changes} site={data.jiraSite} onSeen={(id) => void act(() => planApi.markSeen(id))} />
       </section>
     </div>

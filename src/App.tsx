@@ -4,7 +4,7 @@ import { TOAST_EVENT } from './approve.ts';
 import { FilterBar } from './components/FilterBar.tsx';
 import { SummaryCards } from './components/SummaryCards.tsx';
 import { fmtAgo, fmtRange } from './format.ts';
-import { applyFilters, getState, openRelTab, readHash, setFilters, setState, useUi, type RelTab, type View } from './state/filters.ts';
+import { applyFilters, getState, openQpSection, openRelTab, readHash, setFilters, setState, useUi, type QpSection, type RelTab, type View } from './state/filters.ts';
 import type { CalendarData, CapacityPeriod, Dashboard, LeaveRecord, Lookups, SavedView, Status, Summary } from './types.ts';
 import { CalendarView } from './views/Calendar.tsx';
 import { DashboardView } from './views/Dashboard.tsx';
@@ -37,7 +37,7 @@ import { monthDays, ym } from './months.ts';
 /** the boards, in two groups: leave (BambooHR) and projects (Jira + leave) */
 const VIEW_GROUPS: ViewGroup[] = [
   { title: 'Leave', views: [{ id: 'dashboard', label: 'Dashboard' }, { id: 'myleaves', label: 'My Leaves' }, { id: 'longleave', label: 'Long leave' }, { id: 'calendar', label: 'Calendar' }, { id: 'list', label: 'List' }, { id: 'capacity', label: 'Capacity' }] },
-  { title: 'Projects', views: [{ id: 'overview', label: 'Overview' }, { id: 'projects', label: 'Projects' }, { id: 'people', label: 'People' }, { id: 'quarter', label: 'Quarter plan' }] },
+  { title: 'Projects', views: [{ id: 'overview', label: 'Overview' }, { id: 'projects', label: 'Projects' }, { id: 'people', label: 'People' }, { id: 'quarter', label: 'Quarter plan', subs: [{ id: 'fit', label: 'Project fit' }, { id: 'who', label: 'Who works on what' }, { id: 'people', label: 'Individual details' }, { id: 'changes', label: 'Estimate changes' }] }] },
   { title: 'Releases', views: [
     { id: 'release', label: 'Readiness', subs: [{ id: 'releases', label: 'Releases' }, { id: 'capacity', label: 'Capacity' }, { id: 'bugs', label: 'Bugs' }] },
     { id: 'bugs', label: 'Bug heatmap' },
@@ -360,8 +360,8 @@ export default function App() {
       )}
 
       <div className="body">
-        <SideNav groups={groups} view={ui.view} sub={ui.view === 'release' ? ui.relTab : undefined} nav={nav} keys={VIEW_KEYS}
-          onPick={(v, sub) => (v === 'release' && sub ? openRelTab(sub as RelTab) : setState({ view: v }))}
+        <SideNav groups={groups} view={ui.view} sub={ui.view === 'release' ? ui.relTab : ui.view === 'quarter' ? ui.qpSec ?? undefined : undefined} nav={nav} keys={VIEW_KEYS}
+          onPick={(v, sub) => (v === 'release' && sub ? openRelTab(sub as RelTab) : v === 'quarter' && sub ? openQpSection(sub as QpSection) : setState({ view: v, ...(v === 'quarter' ? { qpSec: null } : {}) }))}
           badge={(id) => id === 'projects' && offTrack > 0 ? <span className="band red tab-count" title="Projects off track">{offTrack}</span> : null} />
         <div className="content">
           {ui.view !== 'dashboard' && ui.view !== 'myleaves' && ui.view !== 'longleave' && ui.view !== 'projects' && ui.view !== 'people' && ui.view !== 'overview' && ui.view !== 'release' && ui.view !== 'talent' && ui.view !== 'quarter' && ui.view !== 'bugs' && ui.view !== 'sprint' && ui.view !== 'sprintperson' && <SummaryCards s={summary} range={fmtRange(f.from, f.to)}

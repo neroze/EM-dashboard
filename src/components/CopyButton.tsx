@@ -1,5 +1,6 @@
 import { useState, type MouseEvent } from 'react';
 import { copyElement } from '../copy.ts';
+import { ShotButton } from './ShotButton.tsx';
 
 /** copies the nearest [data-copy] container's data (see copy.ts) */
 export function CopyButton({ className, title }: { className?: string; title?: string }) {
@@ -11,10 +12,11 @@ export function CopyButton({ className, title }: { className?: string; title?: s
     try { await copyElement(root); setState('ok'); } catch { setState('err'); }
     setTimeout(() => setState('idle'), 1500);
   };
-  return (
-    <button type="button" className={'copy-btn' + (className ? ' ' + className : '') + (state === 'ok' ? ' ok' : '')} onClick={onClick}
+  return (<>
+    <button type="button" data-noshot className={'copy-btn' + (className ? ' ' + className : '') + (state === 'ok' ? ' ok' : '')} onClick={onClick}
       title={title ?? 'Copy this widget’s data as a bullet list — pastes as bullets into Confluence, Docs or Slack'}>
       {state === 'ok' ? '✓ Copied' : state === 'err' ? 'Copy failed' : '⧉ Copy'}
     </button>
-  );
+    <ShotButton within="[data-copy]" compact />
+  </>);
 }

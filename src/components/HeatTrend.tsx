@@ -26,6 +26,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { HeatRow, HeatView } from '../api.ts';
 import type { StatusCounts, StatusView } from '../../backend/domain/bugHeatmap.ts';
+import { smoothPath } from '../smoothPath.ts';
 
 const color = (slot: number) => (slot < 5 ? `var(--series-${slot + 1})` : 'var(--series-other)');
 
@@ -342,7 +343,7 @@ export function HeatTrend({ view, projectView, slotOf, label, selCol = null, onP
             {hover !== null && hover !== selCol && <rect x={x(hover) - slot / 2} y={T} width={slot} height={H - T - B} className="bt-band" />}
             {kind === 'line' && hover !== null && <line x1={x(hover)} x2={x(hover)} y1={T} y2={H - B} className="bt-cross" />}
             {kind === 'line' && series.map((s) => (
-              <polyline key={s.id} points={s.values.map((v, i) => `${x(i)},${y(v)}`).join(' ')} fill="none"
+              <path key={s.id} d={smoothPath(s.values.map((v, i) => [x(i), y(v)]))} fill="none"
                 stroke={color(s.slot)} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
             ))}
             {kind === 'line' && hover !== null && series.map((s) => <circle key={s.id} cx={x(hover)} cy={y(s.values[hover])} r={4} fill={color(s.slot)} className="bt-dot" />)}

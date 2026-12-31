@@ -7,6 +7,7 @@ import type { PersonSprintDetail } from '../api.ts';
 import { SprintBurnChart } from '../components/SprintBurnChart.tsx';
 import { Key, Section } from './SprintCapacity.tsx';
 import { QuarterOvertimeSection } from './Overtime.tsx';
+import { ShotButton } from '../components/ShotButton.tsx';
 
 type Q = NonNullable<PersonSprintDetail['quarter']>;
 type Kind = keyof Q['impact'];
@@ -180,6 +181,7 @@ function SprintTicketsDrawer({ s, name, site, accountId, matched, onClose }: { s
           </div>
           <div className="spacer" />
           {jql && site && <button type="button" onClick={open} title={jql}>Open in Jira ↗</button>}
+          <ShotButton within=".qp-drawer" what="this panel" compact />
           <button type="button" className="qp-drawer-x" onClick={onClose} aria-label="Close" title="Close (Esc)">×</button>
         </div>
         <div className="qp-drawer-stats">

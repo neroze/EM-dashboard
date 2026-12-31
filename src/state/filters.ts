@@ -11,6 +11,8 @@ export type Zoom = 'week' | 'sprint' | 'month';
 export type ListMode = 'range' | 'drafts';
 /** Release readiness: which part is showing (a sub-menu of the board in the sidebar) */
 export type RelTab = 'releases' | 'capacity' | 'bugs';
+/** the Quarter plan's sections the sidebar jumps to */
+export type QpSection = 'fit' | 'who' | 'people' | 'changes';
 const REL_TAB_KEY = 'leave-radar.release.tab';
 const isRelTab = (x: unknown): x is RelTab => x === 'releases' || x === 'capacity' || x === 'bugs';
 const VIEWS: readonly View[] = ['dashboard', 'myleaves', 'longleave', 'calendar', 'list', 'capacity', 'projects', 'people', 'overview', 'release', 'talent', 'quarter', 'bugs', 'sprint', 'sprintperson'];
@@ -28,6 +30,9 @@ export interface UiState {
   relTab: RelTab;
   /** bumps each time a Readiness part is picked (even the one showing): the board closes an open release epic */
   relNav: number;
+  /** the Quarter plan section last picked in the sidebar, and a bump per pick (scrolls to it, even when re-picked) */
+  qpSec: QpSection | null;
+  qpNav: number;
   filters: UiFilters;
 }
 
@@ -86,7 +91,7 @@ export function resolvePreset(preset: string, today: string, sprints: SprintInfo
 // ---- store ------------------------------------------------------------------
 
 let state: UiState = {
-  view: savedView(), zoom: 'sprint', sort: { key: 'startDate', dir: 'asc' }, listMode: 'drafts', relTab: savedRelTab(), relNav: 0,
+  view: savedView(), zoom: 'sprint', sort: { key: 'startDate', dir: 'asc' }, listMode: 'drafts', relTab: savedRelTab(), relNav: 0, qpSec: null, qpNav: 0,
   filters: defaultFilters(new Date().toISOString().slice(0, 10)),
 };
 const subs = new Set<() => void>();
@@ -135,6 +140,11 @@ function sanitize(f: Partial<UiFilters>): Partial<UiFilters> {
 export function openRelTab(t: RelTab) {
   try { localStorage.setItem(REL_TAB_KEY, t); } catch { /* not remembered */ }
   setState({ view: 'release', relTab: t, relNav: state.relNav + 1 });
+}
+
+/** open the Quarter plan at one of its sections */
+export function openQpSection(s: QpSection) {
+  setState({ view: 'quarter', qpSec: s, qpNav: state.qpNav + 1 });
 }
 
 // ---- URL hash ---------------------------------------------------------------

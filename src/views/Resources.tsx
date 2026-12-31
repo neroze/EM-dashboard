@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { api, type ResourceUsage } from '../api.ts';
 import { fmtAgo, fmtUptime } from '../format.ts';
 import type { ResourceSnapshot } from '../types.ts';
+import { smoothPath } from '../smoothPath.ts';
 
 export function ResourcesPanel({ onClose }: { onClose: () => void }) {
   const [u, setU] = useState<ResourceUsage | null>(null);
@@ -71,7 +72,7 @@ function Sparkline({ points }: { points: number[] }) {
   const span = Math.max(1, max - min);
   const step = W / 149; // 150 samples = 5 min at 2 s; newest at the right edge
   const x0 = W - (points.length - 1) * step;
-  const d = points.map((v, i) => `${i ? 'L' : 'M'}${(x0 + i * step).toFixed(1)},${(H - 6 - ((v - min) / span) * (H - 12)).toFixed(1)}`).join(' ');
+  const d = smoothPath(points.map((v, i) => [Math.round((x0 + i * step) * 10) / 10, Math.round((H - 6 - ((v - min) / span) * (H - 12)) * 10) / 10]));
   return (
     <div className="spark">
       <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" width="100%" height={H} role="img" aria-label="memory trend">

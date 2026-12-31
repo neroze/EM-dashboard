@@ -326,7 +326,7 @@ export function quarterView(input: {
   const projectCapacity = r2(fits.reduce((a, p) => a + p.capacity, 0));
   const projectLoad = loadOf(estimate, projectCapacity);
 
-  // a load that rounds to 100% but isn't exactly 100% keeps a decimal, so it never reads as 100% beside "Over capacity"
+  // a ratio that rounds to 100% but isn't exactly 100% keeps a decimal, so it never reads as 100% beside "Under capacity"
   const pct = (x: number | null) => {
     if (x === null) return 'no capacity';
     const v = x * 100;
@@ -337,8 +337,9 @@ export function quarterView(input: {
     if (p.load === null) flags.push({ kind: 'unstaffed', projectId: p.id, text: p.members.length
       ? `${p.name}: ${p.estimate} d of work, but its ${p.members.length === 1 ? 'member has' : `${p.members.length} members have`} no capacity this quarter`
       : `${p.name}: ${p.estimate} d of work and no one assigned — add members` });
-    else if (p.risk === 'red' && p.estimate > EPS) flags.push({ kind: 'over-capacity', projectId: p.id, text: `${p.name}: load ${pct(p.load)} — ${Math.abs(p.gap)} d over capacity` });
-    else if (p.risk === 'amber') flags.push({ kind: 'at-risk', projectId: p.id, text: `${p.name}: load ${pct(p.load)}` });
+    // read from the capacity side: how much of the estimate the planned capacity covers (1 ÷ load)
+    else if (p.risk === 'red' && p.estimate > EPS) flags.push({ kind: 'over-capacity', projectId: p.id, text: `${p.name}: capacity covers ${pct(1 / p.load!)} of the estimate — ${Math.abs(p.gap)} d still to schedule` });
+    else if (p.risk === 'amber') flags.push({ kind: 'at-risk', projectId: p.id, text: `${p.name}: capacity covers ${pct(1 / p.load!)} of the estimate — ${p.gap} d to spare` });
     if (p.estimateSource === null) flags.push({ kind: 'unestimated', projectId: p.id, text: `${p.name} has no estimate: link an estimated epic or enter a high-level estimate` });
     for (const e of p.epics) if (e.unestimated) flags.push({ kind: 'unestimated', projectId: p.id, epicKey: e.key, text: `${e.key}${e.summary ? ' ' + e.summary : ''} (${p.name}) has no Jira or manual estimate` });
     for (const sp of p.sprints) if (sp.dip) flags.push({ kind: 'sprint-dip', projectId: p.id, sprint: sp.name, text: `${p.name} loses ${Math.round(sp.lossPct * 100)}% of its capacity in ${sp.name} to leave` });
